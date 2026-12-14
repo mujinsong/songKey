@@ -220,3 +220,86 @@ func TestImpactAnalysisDownstreamUpstreamAndBoth(t *testing.T) {
 		t.Fatalf("expected error on invalid impact direction")
 	}
 }
+
+func TestDDLInlineReferencesAlterTableAndPostgresDialect(t *testing.T) {
+	ddl := `
+CREATE TABLE "public"."orgs" (
+  id SERIAL PRIMARY KEY,
+  org_code CHARACTER VARYING(64) NOT NULL UNIQUE DEFAULT 'can''t',
+  note TEXT CHECK (char_length(org_code) > 0)
+);
+
+CREATE TABLE "public"."members" (
+  id BIGSERIAL PRIMARY KEY,
+  org_id BIGINT NOT NULL REFERENCES orgs(id),
+  mentor_org_id BIGINT CONSTRAINT fk_mentor_org REFERENCES "public"."orgs" ("id"),
+  extra_ref BIGINT NOT NULL DEFAULT (1 + 2),
+  nickname VARCHAR(64) CHARACTER SET utf8mb4
+);
+
+ALTER TABLE ONLY "public"."members"
+  ADD CONSTRAINT "fk_members_extra" FOREIGN KEY (extra_ref) REFERENCES orgs(id);
+`
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+
+	res, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: ddl,
+	})
+	if err != nil {
+		t.Fatalf("ImportDDLWithStore failed: %v", err)
+	}
+	if len(res.SyncedTables) != 2 {
+		t.Fatalf("expected 2 tables, got %d (%v)", len(res.SyncedTables), res.SyncedTables)
+	}
+
+	// Verify CHARACTER VARYING(64) and CHARACTER SET stripping
+	orgCodeID := findDemoNodeID(t, store, "orgs", "org_code")
+	orgCodeNode, _ := store.MatchNode(ctx, &domain.Node{Id: orgCodeID})
+	if got := orgCodeNode.Nodes[0].Properties["type"]; got != "character varying(64)" {
+		t.Fatalf("expected type character varying(64), got %q", got)
+	}
+	nickID := findDemoNodeID(t, store, "members", "nickname")
+	nickNode, _ := store.MatchNode(ctx, &domain.Node{Id: nickID})
+	if got := nickNode.Nodes[0].Properties["type"]; got != "varchar(64)" {
+		t.Fatalf("expected type varchar(64), got %q", got)
+	}
+
+	// Verify inline REFERENCES (with & without space) + ALTER TABLE FKs all exist
+	relsRes, err := store.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "FK"})
+	if err != nil {
+		t.Fatalf("MatchRelation failed: %v", err)
+	}
+	if len(relsRes.Relations) != 6 {
+		t.Fatalf("expected 6 bidirectional FK relations (3 constraints), got %d", len(relsRes.Relations))
+	}
+
+	// Verify path traversal via ALTER TABLE FK works
+	extraID := findDemoNodeID(t, store, "members", "extra_ref")
+	pathRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartNode: []int64{extraID},
+		EndNode:   []int64{orgCodeID},
+		Max:       4,
+	})
+	if err != nil {
+		t.Fatalf("QueryPathWithStore failed: %v", err)
+	}
+	if len(pathRes.Paths) == 0 {
+		t.Fatalf("expected reachable path from members.extra_ref to orgs.org_code via ALTER TABLE FK")
+	}
+
+	// Verify standalone ALTER TABLE ADD FOREIGN KEY on already-imported tables works
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `ALTER TABLE orgs ADD FOREIGN KEY (id) REFERENCES members (id);`,
+	}); err != nil {
+		t.Fatalf("standalone ALTER TABLE DDL import failed: %v", err)
+	}
+
+	// Verify unquoteIdent handles doubled quotes cleanly
+	if got := unquoteIdent(`"a""b"`); got != `a"b` {
+		t.Fatalf("expected unquoteIdent doubled double-quote -> a\"b, got %q", got)
+	}
+	if got := unquoteIdent("`a``b`"); got != "a`b" {
+		t.Fatalf("expected unquoteIdent doubled backtick -> a`b, got %q", got)
+	}
+}

@@ -26,8 +26,12 @@ func TestValidateIdentifierAndIsEmpty(t *testing.T) {
 		}
 	}
 	for _, invalid := range []string{"", "1users", "users-1", "users; DROP TABLE", "a.b", strings.Repeat("a", 129)} {
-		if err := ValidateIdentifier(invalid); err == nil {
+		err := ValidateIdentifier(invalid)
+		if err == nil {
 			t.Fatalf("expected %q to be rejected", invalid)
+		}
+		if !errors.Is(err, ErrInvalidIdentifier) {
+			t.Fatalf("expected ErrInvalidIdentifier for %q, got %v", invalid, err)
 		}
 	}
 }
@@ -81,5 +85,16 @@ func TestGlobalErrorHandlerAndRequestLoggerMiddleware(t *testing.T) {
 	wGen := ut.PerformRequest(h.Engine, http.MethodGet, "/ok", nil)
 	if wGen.Result().Header.Get("X-Request-ID") == "" {
 		t.Fatalf("expected generated X-Request-ID")
+	}
+
+	wCRLF := ut.PerformRequest(h.Engine, http.MethodGet, "/ok", nil, ut.Header{Key: "X-Request-ID", Value: "bad\r\nid"})
+	gotCRLF := wCRLF.Result().Header.Get("X-Request-ID")
+	if gotCRLF == "" || strings.ContainsAny(gotCRLF, "\r\n") || gotCRLF == "bad\r\nid" {
+		t.Fatalf("expected unsafe X-Request-ID to be replaced, got %q", gotCRLF)
+	}
+
+	wLong := ut.PerformRequest(h.Engine, http.MethodGet, "/ok", nil, ut.Header{Key: "X-Request-ID", Value: strings.Repeat("x", 129)})
+	if got := wLong.Result().Header.Get("X-Request-ID"); len(got) == 129 || got == "" {
+		t.Fatalf("expected oversized X-Request-ID to be replaced, got len=%d", len(got))
 	}
 }

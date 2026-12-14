@@ -85,16 +85,41 @@ func SelectMinimalCoveringPaths(startIDs []int64, paths []domain.PathDetail) []d
 		}
 	}
 
+	startSet := make(map[int64]bool, len(startIDs))
+	for _, id := range startIDs {
+		startSet[id] = true
+	}
+
 	// Pass 2: if any selected path relies on additional incoming edges for degree > 1 nodes,
-	// greedily pull in the shortest unused paths until FilterPathsByDegree retains all target pairs.
+	// greedily pull in the shortest unused paths that satisfy under-satisfied nodes or missing pairs.
 	for len(selectedIdx) < len(paths) {
 		rawSub := make([]domain.RawPath, 0, len(selectedIdx))
+		seenEdges := make(map[string]bool)
+		inCount := make(map[int64]int)
+		selectedNodes := make(map[int64]domain.Node)
 		for _, idx := range selectedIdx {
+			p := paths[idx]
 			rawSub = append(rawSub, domain.RawPath{
-				Nodes:     paths[idx].Nodes,
-				Relations: paths[idx].Relations,
+				Nodes:     p.Nodes,
+				Relations: p.Relations,
 			})
+			for _, nd := range p.Nodes {
+				nd.Normalize()
+				selectedNodes[nd.Id] = nd
+			}
+			for _, rel := range p.Relations {
+				if rel.FromNode == nil || rel.ToNode == nil {
+					continue
+				}
+				k := edgeKey(rel)
+				if seenEdges[k] {
+					continue
+				}
+				seenEdges[k] = true
+				inCount[rel.ToNode.Id]++
+			}
 		}
+
 		filtered := FilterPathsByDegree(startIDs, rawSub)
 		subPairs := make(map[pairKey]bool)
 		for _, fp := range filtered.Paths {
@@ -106,19 +131,69 @@ func SelectMinimalCoveringPaths(startIDs []int64, paths []domain.PathDetail) []d
 			break
 		}
 
-		// Find missing target or under-satisfied node
-		added := false
-		for i := range paths {
-			if !used[i] {
-				used[i] = true
-				selectedIdx = append(selectedIdx, i)
-				added = true
-				break
+		underSatisfied := make(map[int64]bool)
+		for id, nd := range selectedNodes {
+			if !startSet[id] && inCount[id] < nd.EffectiveDegree() {
+				underSatisfied[id] = true
 			}
 		}
-		if !added {
+
+		chosen := -1
+		// Priority 1: unseen incoming edge into an under-satisfied node.
+		if len(underSatisfied) > 0 {
+			for i := range paths {
+				if used[i] {
+					continue
+				}
+				for idx, rel := range paths[i].Relations {
+					if seenEdges[edgeKey(rel)] {
+						continue
+					}
+					var toID int64 = -1
+					if rel.ToNode != nil {
+						toID = rel.ToNode.Id
+					} else if idx+1 < len(paths[i].Nodes) {
+						toID = paths[i].Nodes[idx+1].Id
+					}
+					if toID >= 0 && underSatisfied[toID] {
+						chosen = i
+						break
+					}
+				}
+				if chosen >= 0 {
+					break
+				}
+			}
+		}
+
+		// Priority 2: uncovered target (start, end) pair.
+		if chosen < 0 {
+			for i := range paths {
+				if used[i] || len(paths[i].Nodes) == 0 {
+					continue
+				}
+				pk := pairKey{start: paths[i].Nodes[0].Id, end: paths[i].Nodes[len(paths[i].Nodes)-1].Id}
+				if targetPairs[pk] && !subPairs[pk] {
+					chosen = i
+					break
+				}
+			}
+		}
+
+		// Priority 3: fallback to first unused path.
+		if chosen < 0 {
+			for i := range paths {
+				if !used[i] {
+					chosen = i
+					break
+				}
+			}
+		}
+		if chosen < 0 {
 			break
 		}
+		used[chosen] = true
+		selectedIdx = append(selectedIdx, chosen)
 	}
 
 	out := make([]domain.PathDetail, 0, len(selectedIdx))
@@ -316,7 +391,8 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 				toCol = "id"
 			}
 			sig := fmt.Sprintf("%s.%s=%s.%s", fromKey, fromCol, toKey, toCol)
-			if !seenCond[sig] {
+			revSig := fmt.Sprintf("%s.%s=%s.%s", toKey, toCol, fromKey, fromCol)
+			if !seenCond[sig] && !seenCond[revSig] {
 				seenCond[sig] = true
 				crossEdges = append(crossEdges, joinCondition{
 					leftAlias:  fromKey,
@@ -365,13 +441,11 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 				continue
 			}
 
-			var newKey, partnerKey string
+			var newKey string
 			if leftJoined {
 				newKey = edge.rightAlias
-				partnerKey = edge.leftAlias
 			} else {
 				newKey = edge.leftAlias
-				partnerKey = edge.rightAlias
 			}
 
 			var conds []joinCondition
@@ -379,8 +453,8 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 				if edgeUsed[j] {
 					continue
 				}
-				if (cand.leftAlias == partnerKey && cand.rightAlias == newKey) ||
-					(cand.rightAlias == partnerKey && cand.leftAlias == newKey) {
+				if (cand.leftAlias == newKey && joined[cand.rightAlias]) ||
+					(cand.rightAlias == newKey && joined[cand.leftAlias]) {
 					edgeUsed[j] = true
 					conds = append(conds, cand)
 				}

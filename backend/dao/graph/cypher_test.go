@@ -171,3 +171,27 @@ func TestSelectorGuardsRejectEmptyDeletes(t *testing.T) {
 		t.Fatalf("relation with FromNode selector must have selector")
 	}
 }
+
+func TestHydrateRelationsAndNeoPathToRawPath(t *testing.T) {
+	path := &neo4j.Path{
+		Nodes: []neo4j.Node{
+			{Id: 10, Labels: []string{"users"}, Props: map[string]any{"name": "id", "unique": true, "degree": int64(1)}},
+			{Id: 11, Labels: []string{"orders"}, Props: map[string]any{"name": "user_id", "unique": false, "degree": int64(2)}},
+		},
+		Relationships: []neo4j.Relationship{
+			{Id: 99, StartId: 10, EndId: 11, Type: "FK", Props: map[string]any{"unique": false}},
+		},
+	}
+
+	raw := NeoPathToRawPath(path)
+	if len(raw.Relations) != 1 {
+		t.Fatalf("expected 1 relation, got %d", len(raw.Relations))
+	}
+	rel := raw.Relations[0]
+	if rel.FromNode == nil || rel.FromNode.Label != "users" || rel.FromNode.Name != "id" || !rel.FromNode.IsUnique {
+		t.Fatalf("expected hydrated FromNode, got %+v", rel.FromNode)
+	}
+	if rel.ToNode == nil || rel.ToNode.Label != "orders" || rel.ToNode.Name != "user_id" || rel.ToNode.Degree != 2 {
+		t.Fatalf("expected hydrated ToNode, got %+v", rel.ToNode)
+	}
+}

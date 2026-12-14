@@ -331,4 +331,42 @@ func TestAllHTTPEndpointsWithMemoryStore(t *testing.T) {
 	if len(impResObj["impacted_tables"].([]any)) < 2 || len(impResObj["by_depth"].([]any)) == 0 {
 		t.Fatalf("unexpected impactAnalysis result: %+v", impResObj)
 	}
+
+	// 9. Validation HTTP 400 status, inline/ALTER DDL import, and Request-ID sanitization
+	badNodeCode, _ := performJSON(t, srv, http.MethodPost, "/matchNode", map[string]any{
+		"label": "users; DROP TABLE x",
+	})
+	if badNodeCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid identifier in /matchNode, got %d", badNodeCode)
+	}
+
+	badRelCode, _ := performJSON(t, srv, http.MethodPost, "/setRelation", map[string]any{
+		"id":         relID,
+		"properties": map[string]string{"bad-key": "1"},
+	})
+	if badRelCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid property key in /setRelation, got %d", badRelCode)
+	}
+
+	alterStore := memory.NewEmptyMemoryStore()
+	alterSrv := NewServer(&Dependencies{
+		Config: &config.Config{StorageMode: config.StorageModeMemory, ServerAddr: ":0"},
+		Graph:  alterStore,
+		RDS:    alterStore,
+	})
+	code, alterDDLResp := performJSON(t, alterSrv, http.MethodPost, "/importDdl", map[string]any{
+		"ddl": `
+			CREATE TABLE orgs (id BIGINT PRIMARY KEY, title VARCHAR(64));
+			CREATE TABLE repos (id BIGINT PRIMARY KEY, org_id BIGINT REFERENCES orgs(id), backup_org_id BIGINT);
+			ALTER TABLE repos ADD CONSTRAINT fk_backup_org FOREIGN KEY (backup_org_id) REFERENCES orgs(id);
+		`,
+	})
+	if code != http.StatusOK || len(alterDDLResp["attach"].(map[string]any)["result"].(map[string]any)["synced_tables"].([]any)) != 2 {
+		t.Fatalf("inline/ALTER /importDdl failed: code=%d body=%+v", code, alterDDLResp)
+	}
+
+	wCRLF := ut.PerformRequest(srv.Engine, http.MethodGet, "/health", nil, ut.Header{Key: "X-Request-ID", Value: "bad\nheader"})
+	if rid := wCRLF.Result().Header.Get("X-Request-ID"); rid == "" || strings.ContainsAny(rid, "\r\n") {
+		t.Fatalf("expected sanitized X-Request-ID header, got %q", rid)
+	}
 }

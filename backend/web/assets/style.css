@@ -691,14 +691,17 @@ body {
   cursor: move;
   user-select: none;
 }
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.4px;
-}
 
 .edge-line {
   fill: none;
   stroke-linecap: round;
+  cursor: pointer;
+}
+
+.edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 12;
   cursor: pointer;
 }
 

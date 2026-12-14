@@ -374,3 +374,210 @@ func TestExportAndImportGraphRoundTrip(t *testing.T) {
 		t.Fatalf("expected degree=2 preserved after import, got %+v", match.Nodes)
 	}
 }
+
+func TestSQLTriangleAllEdgesInOnAndDirectBidirectionalDedup(t *testing.T) {
+	// 1. Triangle/diamond: t3 connects to BOTH t1 (a) and t2 (b).
+	// When LEFT JOINing t3 last, both join edges with t1 and t2 must appear inside ON, NOT in WHERE.
+	triangle := GenerateSQLFromPathResult([]int64{1}, []int64{6}, &domain.PathQueryResult{
+		Paths: []domain.PathDetail{
+			{
+				Nodes: []domain.Node{
+					{Id: 1, Label: "a", Name: "id"},
+					{Id: 2, Label: "b", Name: "a_id"},
+					{Id: 3, Label: "b", Name: "id"},
+					{Id: 4, Label: "c", Name: "b_id"},
+				},
+				Relations: []domain.Relation{
+					{Id: 10, FromNode: &domain.Node{Id: 1}, ToNode: &domain.Node{Id: 2}, Type: "FK"},
+					{Id: 11, FromNode: &domain.Node{Id: 2}, ToNode: &domain.Node{Id: 3}, Type: "SAME_TABLE"},
+					{Id: 12, FromNode: &domain.Node{Id: 3}, ToNode: &domain.Node{Id: 4}, Type: "FK"},
+				},
+			},
+			{
+				Nodes: []domain.Node{
+					{Id: 1, Label: "a", Name: "id"},
+					{Id: 5, Label: "c", Name: "a_id"},
+					{Id: 6, Label: "c", Name: "val"},
+				},
+				Relations: []domain.Relation{
+					{Id: 13, FromNode: &domain.Node{Id: 1}, ToNode: &domain.Node{Id: 5}, Type: "FK"},
+					{Id: 14, FromNode: &domain.Node{Id: 5}, ToNode: &domain.Node{Id: 6}, Type: "SAME_TABLE"},
+				},
+			},
+		},
+	}, "LEFT")
+
+	// When joining c as the 3rd table after a and b, wait: order is a (t0), b (t1), c (t2) or a, c, b depending on path order;
+	// either way all bridge edges go into ON rather than WHERE.
+	wherePart := ""
+	if idx := strings.Index(triangle.SQL, "\nWHERE "); idx >= 0 {
+		wherePart = triangle.SQL[idx:]
+	}
+	if strings.Contains(wherePart, "AND") {
+		t.Fatalf("expected extra triangle join condition in ON, not leaked into WHERE:\n%s", triangle.SQL)
+	}
+	if !strings.Contains(triangle.SQL, " AND ") {
+		t.Fatalf("expected combined ON ... AND ... condition for closing triangle:\n%s", triangle.SQL)
+	}
+
+	// 2. Direct Nodes/Relations fallback with bidirectional edges must not emit duplicate ON conditions
+	directRes, err := GenerateSQLWithStore(context.Background(), memory.NewEmptyMemoryStore(), &domain.GenerateSQLRequest{
+		JoinType: "LEFT",
+		Nodes: []domain.Node{
+			{Id: 1, Label: "users", Name: "id"},
+			{Id: 2, Label: "orders", Name: "user_id"},
+		},
+		Relations: []domain.Relation{
+			{Id: 1, FromNode: &domain.Node{Id: 1}, ToNode: &domain.Node{Id: 2}, Type: "FK"},
+			{Id: 2, FromNode: &domain.Node{Id: 2}, ToNode: &domain.Node{Id: 1}, Type: "FK"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("GenerateSQLWithStore failed: %v", err)
+	}
+	if strings.Contains(directRes.SQL, " AND ") {
+		t.Fatalf("expected bidirectional edges in direct mode to deduplicate ON condition, got:\n%s", directRes.SQL)
+	}
+}
+
+func TestMinimalCoveringPathsSmartPass2ExcludesUnrelatedDetour(t *testing.T) {
+	p1 := domain.PathDetail{
+		Nodes: []domain.Node{
+			{Id: 1, Label: "s1", Name: "id", Degree: 1},
+			{Id: 10, Label: "direct", Name: "s1_id", Degree: 1},
+			{Id: 9, Label: "t", Name: "val", Degree: 1},
+		},
+		Relations: []domain.Relation{
+			{Id: 101, FromNode: &domain.Node{Id: 1}, ToNode: &domain.Node{Id: 10}, Type: "FK"},
+			{Id: 102, FromNode: &domain.Node{Id: 10}, ToNode: &domain.Node{Id: 9}, Type: "FK"},
+		},
+	}
+	p2 := domain.PathDetail{
+		Nodes: []domain.Node{
+			{Id: 2, Label: "s2", Name: "id", Degree: 1},
+			{Id: 5, Label: "c", Name: "k", Degree: 2},
+			{Id: 9, Label: "t", Name: "val", Degree: 1},
+		},
+		Relations: []domain.Relation{
+			{Id: 103, FromNode: &domain.Node{Id: 2}, ToNode: &domain.Node{Id: 5}, Type: "FK"},
+			{Id: 104, FromNode: &domain.Node{Id: 5}, ToNode: &domain.Node{Id: 9}, Type: "FK"},
+		},
+	}
+	pUnrelatedDetour := domain.PathDetail{
+		Nodes: []domain.Node{
+			{Id: 1, Label: "s1", Name: "id", Degree: 1},
+			{Id: 3, Label: "detour", Name: "s1_id", Degree: 1},
+			{Id: 9, Label: "t", Name: "val", Degree: 1},
+		},
+		Relations: []domain.Relation{
+			{Id: 105, FromNode: &domain.Node{Id: 1}, ToNode: &domain.Node{Id: 3}, Type: "FK"},
+			{Id: 106, FromNode: &domain.Node{Id: 3}, ToNode: &domain.Node{Id: 9}, Type: "FK"},
+		},
+	}
+	pFeedC := domain.PathDetail{
+		Nodes: []domain.Node{
+			{Id: 1, Label: "s1", Name: "id", Degree: 1},
+			{Id: 5, Label: "c", Name: "k", Degree: 2},
+			{Id: 9, Label: "t", Name: "val", Degree: 1},
+		},
+		Relations: []domain.Relation{
+			{Id: 107, FromNode: &domain.Node{Id: 1}, ToNode: &domain.Node{Id: 5}, Type: "FK"},
+			{Id: 104, FromNode: &domain.Node{Id: 5}, ToNode: &domain.Node{Id: 9}, Type: "FK"},
+		},
+	}
+
+	selected := SelectMinimalCoveringPaths([]int64{1, 2}, []domain.PathDetail{p1, p2, pUnrelatedDetour, pFeedC})
+	if len(selected) != 3 {
+		t.Fatalf("expected 3 paths (excluding unrelated detour), got %d", len(selected))
+	}
+	for _, p := range selected {
+		for _, n := range p.Nodes {
+			if n.Label == "detour" {
+				t.Fatalf("smart Pass 2 should have skipped unrelated detour table")
+			}
+		}
+	}
+}
+
+func TestMemoryStoreHardeningFixes(t *testing.T) {
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+
+	n1Res, _ := store.CreateNode(ctx, &domain.Node{Label: "users", Name: "id", IsUnique: true})
+	n2Res, _ := store.CreateNode(ctx, &domain.Node{Label: "orders", Name: "user_id"})
+	n3Res, _ := store.CreateNode(ctx, &domain.Node{Label: "items", Name: "order_id"})
+	id1 := n1Res.Nodes[0].Id
+	id2 := n2Res.Nodes[0].Id
+	id3 := n3Res.Nodes[0].Id
+
+	relRes, _ := store.CreateRelation(ctx, &domain.Relation{
+		FromNode:   &domain.Node{Id: id1},
+		ToNode:     &domain.Node{Id: id2},
+		Type:       "FK",
+		Properties: map[string]string{"note": "orig"},
+	})
+	relID := relRes.Relations[0].Id
+	_, _ = store.CreateRelation(ctx, &domain.Relation{
+		FromNode: &domain.Node{Id: id2},
+		ToNode:   &domain.Node{Id: id3},
+		Type:     "FK",
+	})
+
+	// 1. Duplicate startIDs in QueryRawPaths must not duplicate paths
+	paths, err := store.QueryRawPaths(ctx, []int64{id1, id1}, []int64{id2}, 1, 3, 10)
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("expected 1 deduplicated path for duplicate startIDs, got %d (err=%v)", len(paths), err)
+	}
+
+	// 2. Cancelled context aborts QueryRawPaths
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := store.QueryRawPaths(canceledCtx, []int64{id1}, []int64{id2}, 1, 3, 10); err == nil {
+		t.Fatalf("expected cancelled context error from QueryRawPaths")
+	}
+
+	// 3. SetNode and SetRelation are atomic on invalid property key
+	if _, err := store.SetNode(ctx, &domain.Node{
+		Id:         id1,
+		Label:      "users",
+		Properties: map[string]string{"good_key": "ok", "bad-key": "boom"},
+	}); err == nil {
+		t.Fatalf("expected validation error on bad-key")
+	}
+	checkN1, _ := store.MatchNode(ctx, &domain.Node{Id: id1})
+	if _, leaked := checkN1.Nodes[0].Properties["good_key"]; leaked {
+		t.Fatalf("SetNode partially mutated stored node properties on validation error")
+	}
+
+	if _, err := store.SetRelation(ctx, &domain.Relation{
+		Id:         relID,
+		Properties: map[string]string{"good_rel": "ok", "bad-key": "boom"},
+	}); err == nil {
+		t.Fatalf("expected validation error on relation bad-key")
+	}
+	checkR, _ := store.MatchRelation(ctx, &domain.Relation{Id: relID})
+	if _, leaked := checkR.Relations[0].Properties["good_rel"]; leaked {
+		t.Fatalf("SetRelation partially mutated stored relation properties on validation error")
+	}
+
+	// 4. MatchRelation uses live node metadata after SetNode and respects FromNode.Name / Degree selectors
+	if _, err := store.SetNode(ctx, &domain.Node{Id: id1, Label: "users", Name: "account_id", Degree: 2}); err != nil {
+		t.Fatalf("SetNode failed: %v", err)
+	}
+	liveMatch, err := store.MatchRelation(ctx, &domain.Relation{Id: -1, FromNode: &domain.Node{Id: -1, Name: "account_id"}})
+	if err != nil || len(liveMatch.Relations) != 1 || liveMatch.Relations[0].Id != relID {
+		t.Fatalf("expected MatchRelation by updated FromNode.Name to find rel %d only, got %+v (err=%v)", relID, liveMatch, err)
+	}
+	noneMatch, err := store.MatchRelation(ctx, &domain.Relation{Id: -1, FromNode: &domain.Node{Id: -1, Name: "nonexistent_field"}})
+	if err != nil || len(noneMatch.Relations) != 0 {
+		t.Fatalf("expected 0 relations matching FromNode.Name=nonexistent_field, got %d (err=%v)", len(noneMatch.Relations), err)
+	}
+
+	// 5. DeleteRelations with FromNode.Name selector deletes only the matching relation
+	delRes, err := store.DeleteRelations(ctx, &domain.DeleteRelationsRequest{
+		Relations: []*domain.Relation{{Id: -1, FromNode: &domain.Node{Id: -1, Name: "nonexistent_field"}}},
+	})
+	if err != nil || len(delRes.Relations) != 0 {
+		t.Fatalf("expected 0 deleted relations for non-matching Name selector, got %d (err=%v)", len(delRes.Relations), err)
+	}
+}

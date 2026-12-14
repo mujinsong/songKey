@@ -43,25 +43,40 @@ func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, err
 	var tables []schemaTableInput
 	var fks []domain.ForeignKeyInfo
 	tableSeen := make(map[string]bool)
+	tableIdxByName := make(map[string]int)
 
 	for _, stmt := range stmts {
 		ti, tableFKs, ok, err := parseCreateTableStatement(stmt)
 		if err != nil {
 			return nil, nil, err
 		}
-		if !ok {
+		if ok {
+			if tableSeen[ti.Table] {
+				continue
+			}
+			tableSeen[ti.Table] = true
+			tableIdxByName[ti.Table] = len(tables)
+			tables = append(tables, ti)
+			fks = append(fks, tableFKs...)
 			continue
 		}
-		if tableSeen[ti.Table] {
-			continue
+
+		if alterTbl, alterFKs, okAlter := parseAlterTableForeignKeys(stmt); okAlter {
+			fks = append(fks, alterFKs...)
+			if idx, exists := tableIdxByName[alterTbl]; exists {
+				for _, fk := range alterFKs {
+					for fi := range tables[idx].Fields {
+						if tables[idx].Fields[fi].Field == fk.ColumnName && tables[idx].Fields[fi].Key == "" {
+							tables[idx].Fields[fi].Key = "MUL"
+						}
+					}
+				}
+			}
 		}
-		tableSeen[ti.Table] = true
-		tables = append(tables, ti)
-		fks = append(fks, tableFKs...)
 	}
 
-	if len(tables) == 0 {
-		return nil, nil, fmt.Errorf("no valid CREATE TABLE statements found in DDL")
+	if len(tables) == 0 && len(fks) == 0 {
+		return nil, nil, fmt.Errorf("no valid CREATE TABLE or ALTER TABLE FOREIGN KEY statements found in DDL")
 	}
 	return tables, fks, nil
 }
@@ -190,14 +205,24 @@ func splitSQLStatements(sql string) []string {
 				i++
 				cur.WriteByte(sql[i])
 			} else if ch == '"' {
-				inDouble = false
+				if i+1 < n && sql[i+1] == '"' {
+					i++
+					cur.WriteByte(sql[i])
+				} else {
+					inDouble = false
+				}
 			}
 			continue
 		}
 		if inBacktick {
 			cur.WriteByte(ch)
 			if ch == '`' {
-				inBacktick = false
+				if i+1 < n && sql[i+1] == '`' {
+					i++
+					cur.WriteByte(sql[i])
+				} else {
+					inBacktick = false
+				}
 			}
 			continue
 		}
@@ -331,41 +356,10 @@ func parseCreateTableStatement(stmt string) (schemaTableInput, []domain.ForeignK
 			continue
 
 		case upper1 == "FOREIGN" && upper2 == "KEY":
-			localCols, afterLocal := extractFirstParenIdentListWithPos(work)
-			refIdx := findKeywordOutsideQuotes(work[afterLocal:], "REFERENCES")
-			if refIdx >= 0 {
-				refTail := strings.TrimSpace(work[afterLocal+refIdx+len("REFERENCES"):])
-				rawRefTable, afterRefTbl := readTableIdent(refTail, 0)
-				refTable := cleanTableIdent(rawRefTable)
-				refCols := extractFirstParenIdentList(refTail[afterRefTbl:])
-				if err := myUtils.ValidateIdentifier(refTable); err == nil {
-					for i, lcol := range localCols {
-						if err := myUtils.ValidateIdentifier(lcol); err != nil {
-							continue
-						}
-						rcol := "id"
-						if i < len(refCols) && refCols[i] != "" {
-							rcol = refCols[i]
-						} else if len(refCols) == 1 && refCols[0] != "" {
-							rcol = refCols[0]
-						}
-						if err := myUtils.ValidateIdentifier(rcol); err != nil {
-							continue
-						}
-						cname := constraintName
-						if cname == "" {
-							cname = fmt.Sprintf("fk_%s_%s", tableName, lcol)
-						}
-						fks = append(fks, domain.ForeignKeyInfo{
-							TableName:            tableName,
-							ColumnName:           lcol,
-							ReferencedTableName:  refTable,
-							ReferencedColumnName: rcol,
-							ConstraintName:       cname,
-						})
-						mulSet[lcol] = true
-					}
-				}
+			parsedFKs, localCols := parseForeignKeyClause(tableName, constraintName, work)
+			fks = append(fks, parsedFKs...)
+			for _, lcol := range localCols {
+				mulSet[lcol] = true
 			}
 			continue
 
@@ -444,6 +438,142 @@ func parseCreateTableStatement(stmt string) (schemaTableInput, []domain.ForeignK
 	return schemaTableInput{Table: tableName, Fields: fields}, fks, true, nil
 }
 
+func parseForeignKeyClause(tableName, constraintName, work string) ([]domain.ForeignKeyInfo, []string) {
+	localCols, afterLocal := extractFirstParenIdentListWithPos(work)
+	refIdx := findKeywordOutsideQuotes(work[afterLocal:], "REFERENCES")
+	if refIdx < 0 {
+		return nil, nil
+	}
+	refTail := strings.TrimSpace(work[afterLocal+refIdx+len("REFERENCES"):])
+	rawRefTable, afterRefTbl := readTableIdent(refTail, 0)
+	refTable := cleanTableIdent(rawRefTable)
+	refCols := extractFirstParenIdentList(refTail[afterRefTbl:])
+	if err := myUtils.ValidateIdentifier(refTable); err != nil {
+		return nil, nil
+	}
+
+	var fks []domain.ForeignKeyInfo
+	var validLocal []string
+	for i, lcol := range localCols {
+		if err := myUtils.ValidateIdentifier(lcol); err != nil {
+			continue
+		}
+		rcol := "id"
+		if i < len(refCols) && refCols[i] != "" {
+			rcol = refCols[i]
+		} else if len(refCols) == 1 && refCols[0] != "" {
+			rcol = refCols[0]
+		}
+		if err := myUtils.ValidateIdentifier(rcol); err != nil {
+			continue
+		}
+		cname := constraintName
+		if cname == "" {
+			cname = fmt.Sprintf("fk_%s_%s", tableName, lcol)
+		}
+		fks = append(fks, domain.ForeignKeyInfo{
+			TableName:            tableName,
+			ColumnName:           lcol,
+			ReferencedTableName:  refTable,
+			ReferencedColumnName: rcol,
+			ConstraintName:       cname,
+		})
+		validLocal = append(validLocal, lcol)
+	}
+	return fks, validLocal
+}
+
+func parseAlterTableForeignKeys(stmt string) (string, []domain.ForeignKeyInfo, bool) {
+	trimmed := strings.TrimSpace(stmt)
+	if trimmed == "" {
+		return "", nil, false
+	}
+
+	pos := 0
+	tok, nextPos := readWordOrQuoted(trimmed, pos)
+	if !strings.EqualFold(tok, "ALTER") {
+		return "", nil, false
+	}
+	pos = nextPos
+	tok, nextPos = readWordOrQuoted(trimmed, pos)
+	if !strings.EqualFold(tok, "TABLE") {
+		return "", nil, false
+	}
+	pos = nextPos
+
+	// Optional PostgreSQL ONLY keyword
+	savePos := pos
+	tok, nextPos = readWordOrQuoted(trimmed, pos)
+	if strings.EqualFold(tok, "ONLY") {
+		pos = nextPos
+	} else {
+		pos = savePos
+	}
+
+	rawTable, pos := readTableIdent(trimmed, pos)
+	tableName := cleanTableIdent(rawTable)
+	if tableName == "" {
+		return "", nil, false
+	}
+	if err := myUtils.ValidateIdentifier(tableName); err != nil {
+		return "", nil, false
+	}
+
+	rest := strings.TrimSpace(trimmed[pos:])
+	if rest == "" {
+		return "", nil, false
+	}
+
+	actions := splitTopLevelComma(rest)
+	var out []domain.ForeignKeyInfo
+	for _, act := range actions {
+		work := strings.TrimSpace(act)
+		w1, np1 := readWordOrQuoted(work, 0)
+		if !strings.EqualFold(w1, "ADD") {
+			continue
+		}
+		rem := strings.TrimSpace(work[np1:])
+		constraintName := ""
+		cw, cp1 := readWordOrQuoted(rem, 0)
+		if strings.EqualFold(cw, "CONSTRAINT") {
+			cNameTok, cp2 := readWordOrQuoted(rem, cp1)
+			constraintName = unquoteIdent(cNameTok)
+			rem = strings.TrimSpace(rem[cp2:])
+		}
+		kw1, kwEnd1 := readWordOrQuoted(rem, 0)
+		kw2, _ := readWordOrQuoted(rem, kwEnd1)
+		if strings.EqualFold(kw1, "FOREIGN") && strings.EqualFold(kw2, "KEY") {
+			parsedFKs, _ := parseForeignKeyClause(tableName, constraintName, rem)
+			out = append(out, parsedFKs...)
+		}
+	}
+	if len(out) == 0 {
+		return "", nil, false
+	}
+	return tableName, out, true
+}
+
+func readSchemaTableFromTokens(tokens []sqlTok, startIdx int) (string, int) {
+	if startIdx >= len(tokens) {
+		return "", startIdx
+	}
+	raw := tokens[startIdx].raw
+	next := startIdx + 1
+	if strings.HasSuffix(raw, ".") && next < len(tokens) {
+		raw += tokens[next].raw
+		next++
+	} else if next < len(tokens) && tokens[next].raw == "." {
+		if next+1 < len(tokens) {
+			raw += "." + tokens[next+1].raw
+			next += 2
+		}
+	} else if next < len(tokens) && strings.HasPrefix(tokens[next].raw, ".") {
+		raw += tokens[next].raw
+		next++
+	}
+	return cleanTableIdent(raw), next
+}
+
 func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo, isPK, isUni bool, fk *domain.ForeignKeyInfo) {
 	fi = domain.FieldInfo{
 		Field: colName,
@@ -458,25 +588,39 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 	typeStopWords := map[string]bool{
 		"NOT": true, "NULL": true, "DEFAULT": true, "AUTO_INCREMENT": true,
 		"PRIMARY": true, "UNIQUE": true, "COMMENT": true, "COLLATE": true,
-		"CHARACTER": true, "CHARSET": true, "GENERATED": true, "AS": true,
-		"ON": true, "REFERENCES": true, "CHECK": true,
+		"CHARSET": true, "GENERATED": true, "AS": true,
+		"ON": true, "REFERENCES": true, "CHECK": true, "CONSTRAINT": true,
 	}
 
 	var typeParts []string
 	i := 0
 	for i < len(tokens) {
 		up := strings.ToUpper(tokens[i].raw)
+		if up == "CHARACTER" && i+1 < len(tokens) && strings.ToUpper(tokens[i+1].raw) == "SET" {
+			break
+		}
 		if typeStopWords[up] {
 			break
 		}
-		typeParts = append(typeParts, tokens[i].raw)
+		if strings.HasPrefix(tokens[i].raw, "(") && len(typeParts) > 0 {
+			typeParts[len(typeParts)-1] += tokens[i].raw
+		} else {
+			typeParts = append(typeParts, tokens[i].raw)
+		}
 		i++
 	}
 	fi.Type = strings.ToLower(strings.Join(typeParts, " "))
 
+	inlineConstraintName := ""
 	for i < len(tokens) {
 		up := strings.ToUpper(tokens[i].raw)
 		switch up {
+		case "CONSTRAINT":
+			if i+1 < len(tokens) {
+				inlineConstraintName = unquoteIdent(tokens[i+1].raw)
+				i += 2
+				continue
+			}
 		case "NOT":
 			if i+1 < len(tokens) && strings.ToUpper(tokens[i+1].raw) == "NULL" {
 				fi.Null = "NO"
@@ -486,12 +630,14 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 		case "NULL":
 			fi.Null = "YES"
 		case "PRIMARY":
+			inlineConstraintName = ""
 			if i+1 < len(tokens) && strings.ToUpper(tokens[i+1].raw) == "KEY" {
 				isPK = true
 				i += 2
 				continue
 			}
 		case "UNIQUE":
+			inlineConstraintName = ""
 			isUni = true
 			if i+1 < len(tokens) && (strings.ToUpper(tokens[i+1].raw) == "KEY" || strings.ToUpper(tokens[i+1].raw) == "INDEX") {
 				i += 2
@@ -511,30 +657,38 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 				i += 2
 				continue
 			}
-		case "REFERENCES":
-			if i+1 < len(tokens) {
-				refTable := cleanTableIdent(tokens[i+1].raw)
-				refCol := "id"
-				if i+2 < len(tokens) && strings.HasPrefix(tokens[i+2].raw, "(") {
-					cols := extractFirstParenIdentList(tokens[i+2].raw)
-					if len(cols) > 0 {
-						refCol = cols[0]
-					}
-					i += 3
-				} else {
-					i += 2
-				}
-				if myUtils.ValidateIdentifier(refTable) == nil && myUtils.ValidateIdentifier(refCol) == nil {
-					fk = &domain.ForeignKeyInfo{
-						TableName:            tableName,
-						ColumnName:           colName,
-						ReferencedTableName:  refTable,
-						ReferencedColumnName: refCol,
-						ConstraintName:       fmt.Sprintf("fk_%s_%s", tableName, colName),
-					}
-				}
+		case "CHECK":
+			inlineConstraintName = ""
+			if i+1 < len(tokens) && strings.HasPrefix(tokens[i+1].raw, "(") {
+				i += 2
 				continue
 			}
+		case "REFERENCES":
+			refTable, nextIdx := readSchemaTableFromTokens(tokens, i+1)
+			refCol := "id"
+			if nextIdx < len(tokens) && strings.HasPrefix(tokens[nextIdx].raw, "(") {
+				cols := extractFirstParenIdentList(tokens[nextIdx].raw)
+				if len(cols) > 0 {
+					refCol = cols[0]
+				}
+				nextIdx++
+			}
+			cname := inlineConstraintName
+			if cname == "" {
+				cname = fmt.Sprintf("fk_%s_%s", tableName, colName)
+			}
+			inlineConstraintName = ""
+			if refTable != "" && myUtils.ValidateIdentifier(refTable) == nil && myUtils.ValidateIdentifier(refCol) == nil {
+				fk = &domain.ForeignKeyInfo{
+					TableName:            tableName,
+					ColumnName:           colName,
+					ReferencedTableName:  refTable,
+					ReferencedColumnName: refCol,
+					ConstraintName:       cname,
+				}
+			}
+			i = nextIdx
+			continue
 		}
 		i++
 	}
@@ -585,6 +739,10 @@ func tokenizeOutsideQuotes(s string) []sqlTok {
 				}
 				if s[i] == '"' {
 					i++
+					if i < n && s[i] == '"' {
+						i++
+						continue
+					}
 					break
 				}
 				i++
@@ -608,12 +766,7 @@ func tokenizeOutsideQuotes(s string) []sqlTok {
 			end := findMatchingParen(s, i)
 			if end >= 0 {
 				i = end + 1
-				// Attach parenthesized precision/options to preceding type token if immediately adjacent or type modifier
-				if len(out) > 0 {
-					out[len(out)-1].raw += s[start:i]
-				} else {
-					out = append(out, sqlTok{raw: s[start:i]})
-				}
+				out = append(out, sqlTok{raw: s[start:i]})
 			} else {
 				i++
 				out = append(out, sqlTok{raw: s[start:i]})
@@ -692,8 +845,11 @@ func cleanTableIdent(raw string) string {
 
 func unquoteIdent(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) >= 2 && ((s[0] == '`' && s[len(s)-1] == '`') || (s[0] == '"' && s[len(s)-1] == '"')) {
-		return s[1 : len(s)-1]
+	if len(s) >= 2 && s[0] == '`' && s[len(s)-1] == '`' {
+		return strings.ReplaceAll(s[1:len(s)-1], "``", "`")
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		return strings.ReplaceAll(s[1:len(s)-1], `""`, `"`)
 	}
 	return s
 }
@@ -715,17 +871,18 @@ func unquoteStringLiteral(s string) string {
 }
 
 func findMatchingParen(s string, openIdx int) int {
+	n := len(s)
 	depth := 0
 	inSingle := false
 	inDouble := false
 	inBacktick := false
-	for i := openIdx; i < len(s); i++ {
+	for i := openIdx; i < n; i++ {
 		ch := s[i]
 		if inSingle {
-			if ch == '\\' && i+1 < len(s) {
+			if ch == '\\' && i+1 < n {
 				i++
 			} else if ch == '\'' {
-				if i+1 < len(s) && s[i+1] == '\'' {
+				if i+1 < n && s[i+1] == '\'' {
 					i++
 				} else {
 					inSingle = false
@@ -734,16 +891,24 @@ func findMatchingParen(s string, openIdx int) int {
 			continue
 		}
 		if inDouble {
-			if ch == '\\' && i+1 < len(s) {
+			if ch == '\\' && i+1 < n {
 				i++
 			} else if ch == '"' {
-				inDouble = false
+				if i+1 < n && s[i+1] == '"' {
+					i++
+				} else {
+					inDouble = false
+				}
 			}
 			continue
 		}
 		if inBacktick {
 			if ch == '`' {
-				inBacktick = false
+				if i+1 < n && s[i+1] == '`' {
+					i++
+				} else {
+					inBacktick = false
+				}
 			}
 			continue
 		}
@@ -797,14 +962,24 @@ func splitTopLevelComma(body string) []string {
 				i++
 				cur.WriteByte(body[i])
 			} else if ch == '"' {
-				inDouble = false
+				if i+1 < len(body) && body[i+1] == '"' {
+					i++
+					cur.WriteByte(body[i])
+				} else {
+					inDouble = false
+				}
 			}
 			continue
 		}
 		if inBacktick {
 			cur.WriteByte(ch)
 			if ch == '`' {
-				inBacktick = false
+				if i+1 < len(body) && body[i+1] == '`' {
+					i++
+					cur.WriteByte(body[i])
+				} else {
+					inBacktick = false
+				}
 			}
 			continue
 		}
@@ -871,32 +1046,45 @@ func extractFirstParenIdentListWithPos(s string) ([]string, int) {
 }
 
 func findKeywordOutsideQuotes(s, kw string) int {
+	n := len(s)
 	upperS := strings.ToUpper(s)
 	upperKW := strings.ToUpper(kw)
 	inSingle := false
 	inDouble := false
 	inBacktick := false
-	for i := 0; i < len(s); i++ {
+	for i := 0; i < n; i++ {
 		ch := s[i]
 		if inSingle {
-			if ch == '\\' && i+1 < len(s) {
+			if ch == '\\' && i+1 < n {
 				i++
 			} else if ch == '\'' {
-				inSingle = false
+				if i+1 < n && s[i+1] == '\'' {
+					i++
+				} else {
+					inSingle = false
+				}
 			}
 			continue
 		}
 		if inDouble {
-			if ch == '\\' && i+1 < len(s) {
+			if ch == '\\' && i+1 < n {
 				i++
 			} else if ch == '"' {
-				inDouble = false
+				if i+1 < n && s[i+1] == '"' {
+					i++
+				} else {
+					inDouble = false
+				}
 			}
 			continue
 		}
 		if inBacktick {
 			if ch == '`' {
-				inBacktick = false
+				if i+1 < n && s[i+1] == '`' {
+					i++
+				} else {
+					inBacktick = false
+				}
 			}
 			continue
 		}

@@ -37,11 +37,33 @@
       opts.body = JSON.stringify(body);
     }
     const resp = await fetch(path, opts);
-    const data = await resp.json();
+    const text = await resp.text();
+    let data = {};
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (_) {
+        throw new Error(`HTTP ${resp.status}: ${text.slice(0, 160)}`);
+      }
+    }
     if (!resp.ok || (data.status_code && data.status_code !== 200)) {
-      throw new Error(data.status_msg || `HTTP ${resp.status}`);
+      throw new Error(data.status_msg || data.message || `HTTP ${resp.status}`);
     }
     return data;
+  }
+
+  function parsePropertiesJSON(raw) {
+    const trimmed = (raw || "").trim();
+    if (!trimmed) return {};
+    const parsed = JSON.parse(trimmed);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("属性必须是 JSON 对象（例如 {\"comment\":\"说明\"}）");
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      out[k] = v === null || v === undefined ? "" : String(v);
+    }
+    return out;
   }
 
   function nodeDisplay(n) {
@@ -84,6 +106,21 @@
       const g = (res.attach && res.attach.result) || { Nodes: [], Relations: [] };
       state.nodes = g.Nodes || [];
       state.relations = g.Relations || [];
+
+      const validNodeIds = new Set(state.nodes.map((n) => n.id));
+      state.startIds = state.startIds.filter((id) => validNodeIds.has(id));
+      state.endIds = state.endIds.filter((id) => validNodeIds.has(id));
+      if (state.lastQueryResult) {
+        const resultNodes = state.lastQueryResult.Nodes || [];
+        const hasMissingResultNode = resultNodes.some((n) => !validNodeIds.has(n.id));
+        const hasMissingPathNode = (state.lastQueryResult.paths || []).some((p) =>
+          (p.nodes || []).some((n) => !validNodeIds.has(n.id))
+        );
+        if (hasMissingResultNode || hasMissingPathNode) {
+          resetQueryOutput();
+        }
+      }
+
       canvas.setData(state.nodes, state.relations, relayout);
       if (relayout) {
         canvas.fitToView();
@@ -91,6 +128,23 @@
       refreshNodeSelectors();
       updateStats();
       renderChips();
+      syncHighlights();
+
+      if (state.selectedNode) {
+        const latestNode = state.nodes.find((n) => n.id === state.selectedNode.id);
+        if (latestNode) {
+          showNodeInspector(latestNode);
+        } else {
+          clearInspector();
+        }
+      } else if (state.selectedRel) {
+        const latestRel = state.relations.find((r) => r.id === state.selectedRel.id);
+        if (latestRel) {
+          showRelationInspector(latestRel);
+        } else {
+          clearInspector();
+        }
+      }
     } catch (err) {
       showToast("加载图谱失败: " + err.message, true);
     }
@@ -116,7 +170,8 @@
   }
 
   function updateStats() {
-    $("pill-counts").textContent = `表 ${state.tables.length} · 节点 ${state.nodes.length} · 关系 ${state.relations.length}`;
+    const tableCount = new Set(state.nodes.map((n) => n.label).filter(Boolean)).size;
+    $("pill-counts").textContent = `表 ${tableCount} · 节点 ${state.nodes.length} · 关系 ${state.relations.length}`;
   }
 
   function refreshNodeSelectors() {
@@ -437,6 +492,23 @@
     $("inspector-empty").style.display = "block";
   }
 
+  function clearHighlights() {
+    state.lastQueryResult = null;
+    document.querySelectorAll(".path-card").forEach((c) => c.classList.remove("active"));
+    $("btn-show-combined-sql").style.display = "none";
+    const impactBox = $("impact-summary-box");
+    if (impactBox) {
+      impactBox.style.display = "none";
+      impactBox.textContent = "";
+    }
+    canvas.setHighlights({
+      startIds: state.startIds,
+      endIds: state.endIds,
+      pathNodeIds: [],
+      pathRelIds: [],
+    });
+  }
+
   function bindUI() {
     // Tabs
     document.querySelectorAll(".tab").forEach((btn) => {
@@ -472,6 +544,10 @@
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
       showToast("SVG 图谱已导出");
+    };
+    $("btn-clear-highlight").onclick = () => {
+      clearHighlights();
+      showToast("画布高亮已清除");
     };
     $("toggle-same-table").onchange = (e) => canvas.setShowSameTable(e.target.checked);
 
@@ -514,7 +590,21 @@
     $("btn-copy-sql").onclick = async () => {
       const txt = $("sql-output").textContent;
       try {
-        await navigator.clipboard.writeText(txt);
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(txt);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = txt;
+          ta.style.position = "fixed";
+          ta.style.left = "-9999px";
+          document.body.appendChild(ta);
+          ta.select();
+          const ok = document.execCommand("copy");
+          document.body.removeChild(ta);
+          if (!ok) {
+            throw new Error("copy command failed");
+          }
+        }
         showToast("SQL 已复制到剪贴板");
       } catch (_) {
         showToast("请手动选中 SQL 文本框复制", true);
@@ -615,14 +705,11 @@
     $("form-create-node").onsubmit = async (e) => {
       e.preventDefault();
       let props = {};
-      const rawProps = $("create-node-props").value.trim();
-      if (rawProps) {
-        try {
-          props = JSON.parse(rawProps);
-        } catch (err) {
-          showToast("扩展属性不是合法 JSON", true);
-          return;
-        }
+      try {
+        props = parsePropertiesJSON($("create-node-props").value);
+      } catch (err) {
+        showToast("扩展属性格式不正确: " + err.message, true);
+        return;
       }
       const name = $("create-node-name").value.trim();
       props.name = name;
@@ -716,17 +803,18 @@
         const originId = r.origin ? r.origin.id : state.selectedNode.id;
 
         canvas.setHighlights({
-          startIds: direction === "downstream" ? [originId] : [],
+          startIds: direction === "upstream" ? [] : [originId],
           endIds: direction === "upstream" ? [originId] : [],
           pathNodeIds: nodes.map((n) => n.id),
           pathRelIds: rels.map((x) => x.id),
         });
 
+        const dirLabel = direction === "downstream" ? "下游影响" : direction === "upstream" ? "上游溯源" : "双向关联";
         const tables = (r.impacted_tables || []).join(", ") || "无其他表";
         const depthDesc = (r.by_depth || []).map((g) => `D${g.depth}:${(g.nodes || []).length}字段`).join(" · ");
         const box = $("impact-summary-box");
         box.style.display = "block";
-        box.textContent = `${direction === "downstream" ? "下游影响" : "上游溯源"}：波及表 [${tables}]；共 ${Math.max(0, nodes.length - 1)} 个关联字段${depthDesc ? " (" + depthDesc + ")" : ""}`;
+        box.textContent = `${dirLabel}：波及表 [${tables}]；共 ${Math.max(0, nodes.length - 1)} 个关联字段${depthDesc ? " (" + depthDesc + ")" : ""}`;
         showToast("影响分析已高亮显示在画布");
       } catch (err) {
         showToast("影响分析失败: " + err.message, true);
@@ -734,18 +822,25 @@
     };
     $("btn-insp-impact-down").onclick = () => runImpact("downstream");
     $("btn-insp-impact-up").onclick = () => runImpact("upstream");
+    $("btn-insp-impact-both").onclick = () => runImpact("both");
+    $("btn-insp-clear-highlight").onclick = () => {
+      clearHighlights();
+      showToast("已清除高亮");
+    };
 
     $("form-edit-node").onsubmit = async (e) => {
       e.preventDefault();
       let props = {};
       try {
-        props = JSON.parse($("edit-node-props").value || "{}");
-      } catch (_) {
-        showToast("属性 JSON 格式不正确", true);
+        props = parsePropertiesJSON($("edit-node-props").value);
+      } catch (err) {
+        showToast("属性 JSON 格式不正确: " + err.message, true);
         return;
       }
       const name = $("edit-node-name").value.trim();
+      const deg = parseInt($("edit-node-degree").value || "1", 10);
       props.name = name;
+      props.degree = String(deg);
       try {
         await api("/setNode", "POST", [
           {
@@ -753,7 +848,7 @@
             label: $("edit-node-label").value.trim(),
             name,
             unique: $("edit-node-unique").checked,
-            degree: parseInt($("edit-node-degree").value || "1", 10),
+            degree: deg,
             properties: props,
           },
         ]);
@@ -781,9 +876,9 @@
       e.preventDefault();
       let props = {};
       try {
-        props = JSON.parse($("edit-rel-props").value || "{}");
-      } catch (_) {
-        showToast("关系属性 JSON 格式不正确", true);
+        props = parsePropertiesJSON($("edit-rel-props").value);
+      } catch (err) {
+        showToast("关系属性 JSON 格式不正确: " + err.message, true);
         return;
       }
       try {

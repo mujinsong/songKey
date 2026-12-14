@@ -121,6 +121,8 @@ func QueryPathWithStore(ctx context.Context, store dao.GraphStore, query *domain
 	limit := query.Limit
 	if limit <= 0 {
 		limit = 200
+	} else if limit > 1000 {
+		limit = 1000
 	}
 
 	rawPaths, err := store.QueryRawPaths(ctx, startIDs, endIDs, minHops, maxHops, limit)

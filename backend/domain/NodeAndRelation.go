@@ -41,7 +41,7 @@ func (n *Node) Normalize() {
 		if v, ok := n.Properties["name"]; ok && v != "" {
 			n.Name = v
 		}
-	} else if _, ok := n.Properties["name"]; !ok {
+	} else {
 		n.Properties["name"] = n.Name
 	}
 

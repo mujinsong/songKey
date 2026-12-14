@@ -6,6 +6,7 @@ import (
 	"log"
 	"songKey/constants"
 	"songKey/domain"
+	"songKey/myUtils"
 	"songKey/services"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -46,6 +47,10 @@ func (h *Handler) MatchRelation(ctx context.Context, c *app.RequestContext) {
 	res, err := services.MatchRelationWithStore(ctx, h.Graph, rel)
 	if err != nil {
 		log.Println("MatchRelation-Fail:", err)
+		if errors.Is(err, myUtils.ErrInvalidIdentifier) {
+			respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
+			return
+		}
 		respondErr(c, consts.StatusInternalServerError, constants.ERROR, err.Error())
 		return
 	}
@@ -66,6 +71,10 @@ func (h *Handler) SetRelation(ctx context.Context, c *app.RequestContext) {
 	res, err := services.SetRelationWithStore(ctx, h.Graph, rel)
 	if err != nil {
 		log.Println("SetRelation-Fail:", err)
+		if errors.Is(err, myUtils.ErrInvalidIdentifier) {
+			respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
+			return
+		}
 		respondErr(c, consts.StatusInternalServerError, constants.ERROR, err.Error())
 		return
 	}
@@ -86,7 +95,7 @@ func (h *Handler) DeleteRelations(ctx context.Context, c *app.RequestContext) {
 	res, err := services.DeleteRelationsWithStore(ctx, h.Graph, req)
 	if err != nil {
 		log.Println("DeleteRelations-Fail:", err)
-		if errors.Is(err, domain.ErrEmptySelector) {
+		if errors.Is(err, domain.ErrEmptySelector) || errors.Is(err, myUtils.ErrInvalidIdentifier) {
 			respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
 			return
 		}

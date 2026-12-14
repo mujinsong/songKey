@@ -41,10 +41,11 @@
 
       this.pan = { x: 40, y: 40 };
       this.zoom = 1;
-      this.draggingNodeId = null;
+      this.draggingNode = null;
       this.draggingTable = null;
       this.panning = false;
       this.didPan = false;
+      this.suppressNextClick = false;
       this.dragStart = { x: 0, y: 0 };
 
       this._initSvgDefs();
@@ -98,6 +99,10 @@
       });
 
       this.svg.addEventListener("click", (e) => {
+        if (this.suppressNextClick) {
+          this.suppressNextClick = false;
+          return;
+        }
         if ((e.target === this.svg || e.target === this.container) && !this.didPan) {
           if (this.callbacks.onClearSelection) {
             this.callbacks.onClearSelection();
@@ -106,18 +111,34 @@
       });
 
       window.addEventListener("mousemove", (e) => {
-        if (this.draggingNodeId !== null) {
+        if (this.draggingNode !== null) {
+          const dist = Math.hypot(
+            e.clientX - this.draggingNode.startClientX,
+            e.clientY - this.draggingNode.startClientY
+          );
+          if (!this.draggingNode.moved && dist <= 3) {
+            return;
+          }
+          this.draggingNode.moved = true;
           const rect = this.container.getBoundingClientRect();
           const wx = (e.clientX - rect.left - this.pan.x) / this.zoom;
           const wy = (e.clientY - rect.top - this.pan.y) / this.zoom;
-          this.positions.set(this.draggingNodeId, {
-            x: wx - NODE_W / 2,
-            y: wy - NODE_H / 2,
+          this.positions.set(this.draggingNode.id, {
+            x: wx - this.draggingNode.offsetX,
+            y: wy - this.draggingNode.offsetY,
           });
           this.render();
           return;
         }
         if (this.draggingTable !== null) {
+          const dist = Math.hypot(
+            e.clientX - this.draggingTable.startClientX,
+            e.clientY - this.draggingTable.startClientY
+          );
+          if (!this.draggingTable.moved && dist <= 3) {
+            return;
+          }
+          this.draggingTable.moved = true;
           const rect = this.container.getBoundingClientRect();
           const wx = (e.clientX - rect.left - this.pan.x) / this.zoom;
           const wy = (e.clientY - rect.top - this.pan.y) / this.zoom;
@@ -149,7 +170,10 @@
       });
 
       window.addEventListener("mouseup", () => {
-        this.draggingNodeId = null;
+        if ((this.draggingNode && this.draggingNode.moved) || (this.draggingTable && this.draggingTable.moved)) {
+          this.suppressNextClick = true;
+        }
+        this.draggingNode = null;
         this.draggingTable = null;
         this.panning = false;
       });
@@ -187,19 +211,65 @@
         this.nodeMap.set(n.id, n);
       }
 
+      // Drop stale coordinates for deleted nodes
+      for (const id of Array.from(this.positions.keys())) {
+        if (!this.nodeMap.has(id)) {
+          this.positions.delete(id);
+        }
+      }
+
       if (relayout || this.positions.size === 0) {
         this.computeLayout();
       } else {
-        // Layout only newly added nodes if positions already exist
-        let missing = false;
+        const missingByTable = new Map();
         for (const n of this.nodes) {
           if (!this.positions.has(n.id)) {
-            missing = true;
-            break;
+            const tbl = n.label || "default";
+            if (!missingByTable.has(tbl)) missingByTable.set(tbl, []);
+            missingByTable.get(tbl).push(n);
           }
         }
-        if (missing) {
-          this.computeLayout();
+        if (missingByTable.size > 0) {
+          const tableBounds = new Map();
+          let canvasMaxX = 20;
+          let hasPositioned = false;
+          for (const n of this.nodes) {
+            const pos = this.positions.get(n.id);
+            if (!pos) continue;
+            hasPositioned = true;
+            canvasMaxX = Math.max(canvasMaxX, pos.x + NODE_W + TABLE_PAD_X);
+            const tbl = n.label || "default";
+            if (!tableBounds.has(tbl)) {
+              tableBounds.set(tbl, { minX: pos.x, maxY: pos.y + NODE_H });
+            } else {
+              const b = tableBounds.get(tbl);
+              b.minX = Math.min(b.minX, pos.x);
+              b.maxY = Math.max(b.maxY, pos.y + NODE_H);
+            }
+          }
+
+          const sortedMissingTables = Array.from(missingByTable.keys()).sort();
+          for (const tbl of sortedMissingTables) {
+            const fields = missingByTable.get(tbl).sort((a, b) => a.id - b.id);
+            if (tableBounds.has(tbl)) {
+              const b = tableBounds.get(tbl);
+              let curY = b.maxY + NODE_GAP_Y;
+              for (const n of fields) {
+                this.positions.set(n.id, { x: b.minX, y: curY });
+                curY += NODE_H + NODE_GAP_Y;
+              }
+              b.maxY = curY - NODE_GAP_Y;
+            } else {
+              const baseX = hasPositioned ? canvasMaxX + GRID_GAP_X + TABLE_PAD_X : 20 + TABLE_PAD_X;
+              let curY = 20 + TABLE_HEADER_H;
+              for (const n of fields) {
+                this.positions.set(n.id, { x: baseX, y: curY });
+                curY += NODE_H + NODE_GAP_Y;
+              }
+              hasPositioned = true;
+              canvasMaxX = baseX + NODE_W + TABLE_PAD_X;
+            }
+          }
         }
       }
       this.render();
@@ -347,10 +417,18 @@
 
         const startTableDrag = (e) => {
           e.stopPropagation();
+          this.suppressNextClick = false;
           const rect = this.container.getBoundingClientRect();
           const wx = (e.clientX - rect.left - this.pan.x) / this.zoom;
           const wy = (e.clientY - rect.top - this.pan.y) / this.zoom;
-          this.draggingTable = { table: tbl, lastX: wx, lastY: wy };
+          this.draggingTable = {
+            table: tbl,
+            lastX: wx,
+            lastY: wy,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            moved: false,
+          };
         };
         groupRect.addEventListener("mousedown", startTableDrag);
         title.addEventListener("mousedown", startTableDrag);
@@ -359,15 +437,8 @@
         this.layerGroups.appendChild(title);
       }
 
-      // 2. Render Edges
-      const pairCounts = new Map();
-      for (const rel of this.relations) {
-        if (!rel.from_node || !rel.to_node) continue;
-        const k = [rel.from_node.id, rel.to_node.id].sort().join("-");
-        pairCounts.set(k, (pairCounts.get(k) || 0) + 1);
-      }
-      const pairSeen = new Map();
-
+      // 2. Render Edges (filter visible first so pair counts reflect drawn edges)
+      const visibleRelations = [];
       for (const rel of this.relations) {
         if (!rel.from_node || !rel.to_node) continue;
         const isHighlighted = this.highlightRelSet.has(rel.id);
@@ -375,35 +446,78 @@
         if (!this.showSameTable && rel.type === "SAME_TABLE" && !isHighlighted && !isSelected) {
           continue;
         }
-
         const p1 = this.positions.get(rel.from_node.id);
         const p2 = this.positions.get(rel.to_node.id);
         if (!p1 || !p2) continue;
+        visibleRelations.push({ rel, isHighlighted, isSelected, p1, p2 });
+      }
 
-        const c1 = { x: p1.x + NODE_W / 2, y: p1.y + NODE_H / 2 };
-        const c2 = { x: p2.x + NODE_W / 2, y: p2.y + NODE_H / 2 };
+      const pairCounts = new Map();
+      for (const item of visibleRelations) {
+        const a = item.rel.from_node.id;
+        const b = item.rel.to_node.id;
+        if (a === b) continue;
+        const k = a < b ? `${a}-${b}` : `${b}-${a}`;
+        pairCounts.set(k, (pairCounts.get(k) || 0) + 1);
+      }
+      const pairSeen = new Map();
 
-        // Anchor points at node border
-        const dx = c2.x - c1.x;
-        const dy = c2.y - c1.y;
-        const startPt = this._rectAnchor(c1, dx, dy);
-        const endPt = this._rectAnchor(c2, -dx, -dy);
+      for (const item of visibleRelations) {
+        const { rel, isHighlighted, isSelected, p1, p2 } = item;
+        const a = rel.from_node.id;
+        const b = rel.to_node.id;
 
-        const pairKey = [rel.from_node.id, rel.to_node.id].sort().join("-");
-        const idx = pairSeen.get(pairKey) || 0;
-        pairSeen.set(pairKey, idx + 1);
-        const total = pairCounts.get(pairKey) || 1;
-        const curveOffset = total > 1 ? (idx % 2 === 0 ? 22 : -22) : (rel.type === "SAME_TABLE" ? -18 : 12);
+        let pathD;
+        let lx;
+        let ly;
+        let labelAnchor = "middle";
 
-        const mx = (startPt.x + endPt.x) / 2;
-        const my = (startPt.y + endPt.y) / 2;
-        const len = Math.hypot(dx, dy) || 1;
-        const nx = (-dy / len) * curveOffset;
-        const ny = (dx / len) * curveOffset;
-        const cx = mx + nx;
-        const cy = my + ny;
+        if (a === b) {
+          const x0 = p1.x + NODE_W;
+          const y0 = p1.y + NODE_H * 0.28;
+          const x1 = p1.x + NODE_W;
+          const y1 = p1.y + NODE_H * 0.72;
+          const c1x = x0 + 46;
+          const c1y = y0 - 24;
+          const c2x = x1 + 46;
+          const c2y = y1 + 24;
+          pathD = `M ${x0.toFixed(1)} ${y0.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)} ${c2x.toFixed(1)} ${c2y.toFixed(1)} ${x1.toFixed(1)} ${y1.toFixed(1)}`;
+          lx = x0 + 38;
+          ly = p1.y + NODE_H / 2 + 3;
+          labelAnchor = "start";
+        } else {
+          const c1 = { x: p1.x + NODE_W / 2, y: p1.y + NODE_H / 2 };
+          const c2 = { x: p2.x + NODE_W / 2, y: p2.y + NODE_H / 2 };
 
-        const pathD = `M ${startPt.x.toFixed(1)} ${startPt.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${endPt.x.toFixed(1)} ${endPt.y.toFixed(1)}`;
+          const dx = c2.x - c1.x;
+          const dy = c2.y - c1.y;
+          const startPt = this._rectAnchor(c1, dx, dy);
+          const endPt = this._rectAnchor(c2, -dx, -dy);
+
+          // Canonical direction ensures opposing edges curve on opposite sides rather than overlapping
+          const forward = a < b;
+          const cdx = forward ? dx : -dx;
+          const cdy = forward ? dy : -dy;
+          const clen = Math.hypot(cdx, cdy) || 1;
+
+          const pairKey = a < b ? `${a}-${b}` : `${b}-${a}`;
+          const idx = pairSeen.get(pairKey) || 0;
+          pairSeen.set(pairKey, idx + 1);
+          const total = pairCounts.get(pairKey) || 1;
+          const curveOffset = total > 1 ? (idx - (total - 1) / 2) * 34 : (rel.type === "SAME_TABLE" ? -18 : 12);
+
+          const mx = (startPt.x + endPt.x) / 2;
+          const my = (startPt.y + endPt.y) / 2;
+          const nx = (-cdy / clen) * curveOffset;
+          const ny = (cdx / clen) * curveOffset;
+          const cx = mx + nx;
+          const cy = my + ny;
+
+          pathD = `M ${startPt.x.toFixed(1)} ${startPt.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${endPt.x.toFixed(1)} ${endPt.y.toFixed(1)}`;
+          lx = (startPt.x + 2 * cx + endPt.x) / 4;
+          ly = (startPt.y + 2 * cy + endPt.y) / 4 - 4;
+        }
+
         let cls = "edge-line edge-fk";
         let marker = "url(#arrow-default)";
         if (rel.type === "SAME_TABLE") {
@@ -422,26 +536,33 @@
           marker = "url(#arrow-selected)";
         }
 
+        const onEdgeClick = (e) => {
+          e.stopPropagation();
+          if (this.callbacks.onSelectRelation) {
+            this.callbacks.onSelectRelation(rel);
+          }
+        };
+
         const edgeEl = createEl("path", {
           d: pathD,
           class: cls,
           "marker-end": marker,
         });
-        edgeEl.addEventListener("click", (e) => {
-          e.stopPropagation();
-          if (this.callbacks.onSelectRelation) {
-            this.callbacks.onSelectRelation(rel);
-          }
-        });
+        edgeEl.addEventListener("click", onEdgeClick);
         this.layerEdges.appendChild(edgeEl);
 
+        const hitEl = createEl("path", {
+          d: pathD,
+          class: "edge-hit",
+        });
+        hitEl.addEventListener("click", onEdgeClick);
+        this.layerEdges.appendChild(hitEl);
+
         if (rel.type !== "SAME_TABLE" || isHighlighted || isSelected) {
-          const lx = (startPt.x + 2 * cx + endPt.x) / 4;
-          const ly = (startPt.y + 2 * cy + endPt.y) / 4;
           const lbl = createEl("text", {
             x: lx,
-            y: ly - 4,
-            "text-anchor": "middle",
+            y: ly,
+            "text-anchor": labelAnchor,
             class: isHighlighted ? "edge-label highlight" : "edge-label",
           });
           lbl.textContent = rel.type || "REL";
@@ -477,10 +598,26 @@
 
         rect.addEventListener("mousedown", (e) => {
           e.stopPropagation();
-          this.draggingNodeId = n.id;
+          this.suppressNextClick = false;
+          const containerRect = this.container.getBoundingClientRect();
+          const wx = (e.clientX - containerRect.left - this.pan.x) / this.zoom;
+          const wy = (e.clientY - containerRect.top - this.pan.y) / this.zoom;
+          const curPos = this.positions.get(n.id) || pos;
+          this.draggingNode = {
+            id: n.id,
+            offsetX: wx - curPos.x,
+            offsetY: wy - curPos.y,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            moved: false,
+          };
         });
         rect.addEventListener("click", (e) => {
           e.stopPropagation();
+          if (this.suppressNextClick) {
+            this.suppressNextClick = false;
+            return;
+          }
           if (this.callbacks.onSelectNode) {
             this.callbacks.onSelectNode(n);
           }
@@ -533,6 +670,7 @@
       const h = Math.max(200, Math.ceil(maxY - minY));
 
       const clone = this.svg.cloneNode(true);
+      clone.querySelectorAll(".edge-hit").forEach((el) => el.remove());
       clone.setAttribute("xmlns", SVG_NS);
       clone.setAttribute("width", String(w));
       clone.setAttribute("height", String(h));
@@ -562,6 +700,7 @@
         ".edge-same { stroke: #334155; stroke-width: 1.1; stroke-dasharray: 4 3; }",
         ".edge-inferred { stroke: #0891b2; stroke-width: 1.5; stroke-dasharray: 6 3; }",
         ".edge-highlight { stroke: #818cf8; stroke-width: 3; stroke-dasharray: 8 4; }",
+        ".edge-selected { stroke: #f472b6; stroke-width: 3; }",
         ".edge-label { font-size: 9.5px; fill: #64748b; }",
         ".edge-label.highlight { fill: #c7d2fe; font-weight: 700; }",
         ".node-rect { fill: #1e293b; stroke: #475569; stroke-width: 1.4; rx: 7; }",
@@ -570,6 +709,8 @@
         ".node-rect.path-node { stroke: #818cf8; stroke-width: 2.4; fill: #262f52; }",
         ".node-rect.start-node { stroke: #10b981; stroke-width: 2.6; fill: #0f2f26; }",
         ".node-rect.end-node { stroke: #f59e0b; stroke-width: 2.6; fill: #33230c; }",
+        ".node-rect.selected { stroke: #f472b6; stroke-width: 2.8; }",
+        ".node-rect.dimmed { opacity: 0.25; }",
         ".node-title { fill: #f1f5f9; font-size: 12px; font-weight: 600; }",
         ".node-meta { fill: #94a3b8; font-size: 10px; }",
       ].join("\n");

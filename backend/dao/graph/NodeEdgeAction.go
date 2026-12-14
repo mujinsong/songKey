@@ -142,6 +142,7 @@ func NeoPathToRawPath(path *neo4j.Path) domain.RawPath {
 	for i := range path.Relationships {
 		raw.Relations = append(raw.Relations, ConvertNeoRelationship(&path.Relationships[i]))
 	}
+	HydrateRelations(raw.Nodes, raw.Relations)
 	return raw
 }
 
@@ -193,7 +194,41 @@ func NeoResToResultWithCtx(ctx context.Context, res *neo4j.ResultWithContext, un
 			ConsumeNeoValue(values, uniqueNodeMp, uniquePathMp, &result)
 		}
 	}
+	HydrateRelations(result.Nodes, result.Relations)
 	return &result, nil
+}
+
+// HydrateRelations enriches relation FromNode and ToNode endpoints using full node records matched by ID.
+func HydrateRelations(nodes []domain.Node, relations []domain.Relation) {
+	if len(nodes) == 0 || len(relations) == 0 {
+		return
+	}
+	nodeByID := make(map[int64]domain.Node, len(nodes))
+	for _, nd := range nodes {
+		nd.Normalize()
+		nodeByID[nd.Id] = nd
+	}
+	copyNode := func(n domain.Node) *domain.Node {
+		props := make(map[string]string, len(n.Properties))
+		for k, v := range n.Properties {
+			props[k] = v
+		}
+		n.Properties = props
+		n.Normalize()
+		return &n
+	}
+	for i := range relations {
+		if relations[i].FromNode != nil {
+			if full, ok := nodeByID[relations[i].FromNode.Id]; ok {
+				relations[i].FromNode = copyNode(full)
+			}
+		}
+		if relations[i].ToNode != nil {
+			if full, ok := nodeByID[relations[i].ToNode.Id]; ok {
+				relations[i].ToNode = copyNode(full)
+			}
+		}
+	}
 }
 
 // ConsumeNeoValue extracts Neo4j nodes, relationships, and paths from a single record field value.

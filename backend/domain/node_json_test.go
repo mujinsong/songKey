@@ -52,3 +52,16 @@ func TestRelationUnmarshalDefaultsAndZeroID(t *testing.T) {
 		t.Fatalf("expected explicit relation Id=0 preserved, got %d", zeroRel.Id)
 	}
 }
+
+func TestNodeNormalizeSynchronizesExplicitName(t *testing.T) {
+	nd := &Node{
+		Id:         1,
+		Label:      "users",
+		Name:       "new_email",
+		Properties: map[string]string{"name": "old_email"},
+	}
+	nd.Normalize()
+	if nd.Properties["name"] != "new_email" {
+		t.Fatalf("expected Properties[name] updated to new_email, got %q", nd.Properties["name"])
+	}
+}

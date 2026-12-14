@@ -2,12 +2,16 @@ package myUtils
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
 	"songKey/domain"
 	"strings"
 )
+
+// ErrInvalidIdentifier indicates an invalid Cypher or SQL identifier.
+var ErrInvalidIdentifier = errors.New("invalid identifier")
 
 var validIdentRegexp = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
@@ -20,7 +24,7 @@ func IsEmpty(str string) bool {
 // matches ^[a-zA-Z_][a-zA-Z0-9_]*$ and has length <= 128.
 func ValidateIdentifier(ident string) error {
 	if ident == "" || len(ident) > 128 || !validIdentRegexp.MatchString(ident) {
-		return fmt.Errorf("invalid identifier %q: must match ^[a-zA-Z_][a-zA-Z0-9_]*$", ident)
+		return fmt.Errorf("%w %q: must match ^[a-zA-Z_][a-zA-Z0-9_]*$", ErrInvalidIdentifier, ident)
 	}
 	return nil
 }

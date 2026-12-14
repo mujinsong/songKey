@@ -426,6 +426,7 @@ func (s *Neo4jStore) GetAllGraph(ctx context.Context) (*domain.Result, error) {
 			return nil, err
 		}
 
+		HydrateRelations(nodesRes.Nodes, relsRes.Relations)
 		return &domain.Result{
 			Nodes:     nodesRes.Nodes,
 			Relations: relsRes.Relations,
@@ -455,6 +456,8 @@ func (s *Neo4jStore) QueryRawPaths(ctx context.Context, startIDs, endIDs []int64
 	}
 	if limit <= 0 {
 		limit = 200
+	} else if limit > 1000 {
+		limit = 1000
 	}
 
 	hopRange := fmt.Sprintf("%d..%d", minHops, maxHops)

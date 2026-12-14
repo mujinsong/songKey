@@ -305,42 +305,94 @@ func (s *MemoryStore) CreateNode(ctx context.Context, node *domain.Node) (*domai
 	}, nil
 }
 
+func validateNodeFilter(n *domain.Node) error {
+	if n == nil {
+		return nil
+	}
+	if n.Label != "" {
+		if err := myUtils.ValidateIdentifier(n.Label); err != nil {
+			return err
+		}
+	}
+	for k := range n.Properties {
+		if k == "unique" || k == "degree" {
+			continue
+		}
+		if err := myUtils.ValidateIdentifier(k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateRelationFilter(r *domain.Relation) error {
+	if r == nil {
+		return nil
+	}
+	if r.Type != "" {
+		if err := myUtils.ValidateIdentifier(r.Type); err != nil {
+			return err
+		}
+	}
+	for k := range r.Properties {
+		if k == "unique" {
+			continue
+		}
+		if err := myUtils.ValidateIdentifier(k); err != nil {
+			return err
+		}
+	}
+	if err := validateNodeFilter(r.FromNode); err != nil {
+		return err
+	}
+	return validateNodeFilter(r.ToNode)
+}
+
 func (s *MemoryStore) SetNode(ctx context.Context, node *domain.Node) (*domain.Result, error) {
 	if node == nil || node.Id < 0 {
 		return nil, fmt.Errorf("valid node id >= 0 is required")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	existing, ok := s.nodes[node.Id]
-	if !ok {
-		return &domain.Result{Nodes: make([]domain.Node, 0), Relations: make([]domain.Relation, 0)}, nil
-	}
-	if node.Label != "" {
-		if err := myUtils.ValidateIdentifier(node.Label); err != nil {
+	incoming := cloneNode(*node)
+	if incoming.Label != "" {
+		if err := myUtils.ValidateIdentifier(incoming.Label); err != nil {
 			return nil, err
 		}
-		existing.Label = node.Label
 	}
-	existing.IsUnique = node.IsUnique
-	node.Normalize()
-	if node.Degree > 0 {
-		existing.Degree = node.Degree
-	}
-	if node.Name != "" {
-		existing.Name = node.Name
-	}
-	for k, v := range node.Properties {
-		if k == "unique" {
+	for k := range incoming.Properties {
+		if k == "unique" || k == "degree" {
 			continue
 		}
 		if err := myUtils.ValidateIdentifier(k); err != nil {
 			return nil, err
 		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cur, ok := s.nodes[incoming.Id]
+	if !ok {
+		return &domain.Result{Nodes: make([]domain.Node, 0), Relations: make([]domain.Relation, 0)}, nil
+	}
+	existing := cloneNode(cur)
+	if incoming.Label != "" {
+		existing.Label = incoming.Label
+	}
+	existing.IsUnique = incoming.IsUnique
+	if incoming.Degree > 0 {
+		existing.Degree = incoming.Degree
+	}
+	if incoming.Name != "" {
+		existing.Name = incoming.Name
+	}
+	for k, v := range incoming.Properties {
+		if k == "unique" || k == "degree" {
+			continue
+		}
 		existing.Properties[k] = v
 	}
 	existing.Normalize()
-	s.nodes[node.Id] = existing
+	s.nodes[incoming.Id] = existing
 	return &domain.Result{
 		Nodes:     []domain.Node{cloneNode(existing)},
 		Relations: make([]domain.Relation, 0),
@@ -348,22 +400,28 @@ func (s *MemoryStore) SetNode(ctx context.Context, node *domain.Node) (*domain.R
 }
 
 func (s *MemoryStore) MatchNode(ctx context.Context, node *domain.Node) (*domain.Result, error) {
+	var filter *domain.Node
+	if node != nil {
+		if err := validateNodeFilter(node); err != nil {
+			return nil, err
+		}
+		cp := cloneNode(*node)
+		filter = &cp
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	var matched []domain.Node
-	var ids []int64
+	ids := make([]int64, 0, len(s.nodes))
 	for id := range s.nodes {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 
-	if node != nil {
-		node.Normalize()
-	}
 	for _, id := range ids {
 		candidate := s.nodes[id]
-		if matchesNodeFilter(candidate, node) {
+		if matchesNodeFilter(candidate, filter) {
 			matched = append(matched, cloneNode(candidate))
 		}
 	}
@@ -383,6 +441,9 @@ func matchesNodeFilter(candidate domain.Node, filter *domain.Node) bool {
 	if filter.Label != "" && candidate.Label != filter.Label {
 		return false
 	}
+	if filter.Name != "" && candidate.DisplayName() != filter.Name {
+		return false
+	}
 	if filter.IsUnique && !candidate.IsUnique {
 		return false
 	}
@@ -391,6 +452,12 @@ func matchesNodeFilter(candidate domain.Node, filter *domain.Node) bool {
 	}
 	for k, v := range filter.Properties {
 		if k == "unique" || k == "degree" {
+			continue
+		}
+		if k == "name" {
+			if candidate.DisplayName() != v {
+				return false
+			}
 			continue
 		}
 		if candidate.Properties[k] != v {
@@ -404,19 +471,34 @@ func (s *MemoryStore) DeleteNodes(ctx context.Context, nodes []*domain.Node) (*d
 	if len(nodes) == 0 {
 		return nil, domain.ErrEmptySelector
 	}
+	filters := make([]*domain.Node, 0, len(nodes))
 	for _, filter := range nodes {
 		if !filter.HasSelector() {
 			return nil, domain.ErrEmptySelector
 		}
+		if err := validateNodeFilter(filter); err != nil {
+			return nil, err
+		}
+		cp := cloneNode(*filter)
+		filters = append(filters, &cp)
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	ids := make([]int64, 0, len(s.nodes))
+	for id := range s.nodes {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
 	deleted := make([]domain.Node, 0)
-	for _, filter := range nodes {
-		filter.Normalize()
-		for id, candidate := range s.nodes {
+	for _, filter := range filters {
+		for _, id := range ids {
+			candidate, exists := s.nodes[id]
+			if !exists {
+				continue
+			}
 			if matchesNodeFilter(candidate, filter) {
 				deleted = append(deleted, cloneNode(candidate))
 				delete(s.nodes, id)
@@ -480,10 +562,14 @@ func (s *MemoryStore) CreateRelation(ctx context.Context, relation *domain.Relat
 }
 
 func (s *MemoryStore) MatchRelation(ctx context.Context, relation *domain.Relation) (*domain.Result, error) {
+	if err := validateRelationFilter(relation); err != nil {
+		return nil, err
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	var ids []int64
+	ids := make([]int64, 0, len(s.relations))
 	for id := range s.relations {
 		ids = append(ids, id)
 	}
@@ -494,7 +580,7 @@ func (s *MemoryStore) MatchRelation(ctx context.Context, relation *domain.Relati
 	nodes := make([]domain.Node, 0)
 	for _, id := range ids {
 		rel := s.relations[id]
-		if matchesRelationFilter(rel, relation) {
+		if matchesRelationFilter(rel, s.nodes, relation) {
 			cr := cloneRelation(rel, s.nodes)
 			rels = append(rels, cr)
 			if cr.FromNode != nil && !nodeSeen[cr.FromNode.Id] {
@@ -510,7 +596,17 @@ func (s *MemoryStore) MatchRelation(ctx context.Context, relation *domain.Relati
 	return &domain.Result{Nodes: nodes, Relations: rels}, nil
 }
 
-func matchesRelationFilter(candidate domain.Relation, filter *domain.Relation) bool {
+func resolveLiveNode(ep *domain.Node, nodes map[int64]domain.Node) (domain.Node, bool) {
+	if ep == nil {
+		return domain.Node{}, false
+	}
+	if n, ok := nodes[ep.Id]; ok {
+		return cloneNode(n), true
+	}
+	return cloneNode(*ep), true
+}
+
+func matchesRelationFilter(candidate domain.Relation, nodes map[int64]domain.Node, filter *domain.Relation) bool {
 	if filter == nil {
 		return true
 	}
@@ -523,13 +619,23 @@ func matchesRelationFilter(candidate domain.Relation, filter *domain.Relation) b
 	if filter.ToNodeIsUnique && !candidate.ToNodeIsUnique {
 		return false
 	}
-	if filter.FromNode != nil && (filter.FromNode.Id >= 0 || filter.FromNode.Label != "" || len(filter.FromNode.Properties) > 0 || filter.FromNode.IsUnique) {
-		if candidate.FromNode == nil || !matchesNodeFilter(*candidate.FromNode, filter.FromNode) {
+	if filter.FromNode != nil && filter.FromNode.HasSelector() {
+		liveFrom, ok := resolveLiveNode(candidate.FromNode, nodes)
+		if !ok {
+			return false
+		}
+		fnFilter := cloneNode(*filter.FromNode)
+		if !matchesNodeFilter(liveFrom, &fnFilter) {
 			return false
 		}
 	}
-	if filter.ToNode != nil && (filter.ToNode.Id >= 0 || filter.ToNode.Label != "" || len(filter.ToNode.Properties) > 0 || filter.ToNode.IsUnique) {
-		if candidate.ToNode == nil || !matchesNodeFilter(*candidate.ToNode, filter.ToNode) {
+	if filter.ToNode != nil && filter.ToNode.HasSelector() {
+		liveTo, ok := resolveLiveNode(candidate.ToNode, nodes)
+		if !ok {
+			return false
+		}
+		tnFilter := cloneNode(*filter.ToNode)
+		if !matchesNodeFilter(liveTo, &tnFilter) {
 			return false
 		}
 	}
@@ -548,6 +654,15 @@ func (s *MemoryStore) SetRelation(ctx context.Context, relation *domain.Relation
 	if relation == nil || relation.Id < 0 {
 		return nil, fmt.Errorf("valid relation id >= 0 is required")
 	}
+	for k := range relation.Properties {
+		if k == "unique" {
+			continue
+		}
+		if err := myUtils.ValidateIdentifier(k); err != nil {
+			return nil, err
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -555,16 +670,18 @@ func (s *MemoryStore) SetRelation(ctx context.Context, relation *domain.Relation
 	if !ok {
 		return &domain.Result{Nodes: make([]domain.Node, 0), Relations: make([]domain.Relation, 0)}, nil
 	}
-	existing.ToNodeIsUnique = relation.ToNodeIsUnique || (relation.ToNode != nil && relation.ToNode.IsUnique)
+	props := make(map[string]string, len(existing.Properties)+len(relation.Properties))
+	for k, v := range existing.Properties {
+		props[k] = v
+	}
 	for k, v := range relation.Properties {
 		if k == "unique" {
 			continue
 		}
-		if err := myUtils.ValidateIdentifier(k); err != nil {
-			return nil, err
-		}
-		existing.Properties[k] = v
+		props[k] = v
 	}
+	existing.Properties = props
+	existing.ToNodeIsUnique = relation.ToNodeIsUnique || (relation.ToNode != nil && relation.ToNode.IsUnique)
 	s.relations[relation.Id] = existing
 	return &domain.Result{
 		Nodes:     make([]domain.Node, 0),
@@ -585,6 +702,9 @@ func (s *MemoryStore) DeleteRelations(ctx context.Context, req *domain.DeleteRel
 		if !filter.HasSelector() {
 			return nil, domain.ErrEmptySelector
 		}
+		if err := validateRelationFilter(filter); err != nil {
+			return nil, err
+		}
 	}
 
 	s.mu.Lock()
@@ -597,11 +717,23 @@ func (s *MemoryStore) DeleteRelations(ctx context.Context, req *domain.DeleteRel
 			delete(s.relations, id)
 		}
 	}
-	for _, filter := range req.Relations {
-		for id, rel := range s.relations {
-			if matchesRelationFilter(rel, filter) {
-				deleted = append(deleted, cloneRelation(rel, s.nodes))
-				delete(s.relations, id)
+	if len(req.Relations) > 0 {
+		relIDs := make([]int64, 0, len(s.relations))
+		for id := range s.relations {
+			relIDs = append(relIDs, id)
+		}
+		sort.Slice(relIDs, func(i, j int) bool { return relIDs[i] < relIDs[j] })
+
+		for _, filter := range req.Relations {
+			for _, id := range relIDs {
+				rel, exists := s.relations[id]
+				if !exists {
+					continue
+				}
+				if matchesRelationFilter(rel, s.nodes, filter) {
+					deleted = append(deleted, cloneRelation(rel, s.nodes))
+					delete(s.relations, id)
+				}
 			}
 		}
 	}
@@ -654,6 +786,12 @@ func (s *MemoryStore) QueryRawPaths(ctx context.Context, startIDs, endIDs []int6
 	}
 	if limit <= 0 {
 		limit = 200
+	} else if limit > 1000 {
+		limit = 1000
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	s.mu.RLock()
@@ -684,8 +822,17 @@ func (s *MemoryStore) QueryRawPaths(ctx context.Context, startIDs, endIDs []int6
 		pathRels  []domain.Relation
 	}
 
-	queue := make([]bfsState, 0, len(startIDs))
-	for _, startID := range startIDs {
+	startSeen := make(map[int64]bool, len(startIDs))
+	uniqueStarts := make([]int64, 0, len(startIDs))
+	for _, id := range startIDs {
+		if !startSeen[id] {
+			startSeen[id] = true
+			uniqueStarts = append(uniqueStarts, id)
+		}
+	}
+
+	queue := make([]bfsState, 0, len(uniqueStarts))
+	for _, startID := range uniqueStarts {
 		startNode, ok := s.nodes[startID]
 		if !ok {
 			continue
@@ -698,8 +845,19 @@ func (s *MemoryStore) QueryRawPaths(ctx context.Context, startIDs, endIDs []int6
 		})
 	}
 
+	const maxExpandedStates = 200000
+	expanded := 0
 	var results []domain.RawPath
 	for len(queue) > 0 && len(results) < limit {
+		if expanded%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		expanded++
+		if expanded > maxExpandedStates {
+			break
+		}
 		cur := queue[0]
 		queue = queue[1:]
 

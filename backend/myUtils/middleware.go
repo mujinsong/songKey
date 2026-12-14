@@ -28,9 +28,22 @@ func generateRequestID() string {
 	return fmt.Sprintf("req-%d-%d", time.Now().UnixNano(), seq)
 }
 
+func sanitizeRequestID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 128 {
+		return ""
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] >= 0x7f {
+			return ""
+		}
+	}
+	return trimmed
+}
+
 // RequestLoggerMiddleware attaches or forwards X-Request-ID and emits structured access logs.
 func RequestLoggerMiddleware(ctx context.Context, c *app.RequestContext) {
-	reqID := strings.TrimSpace(string(c.GetHeader("X-Request-ID")))
+	reqID := sanitizeRequestID(string(c.GetHeader("X-Request-ID")))
 	if reqID == "" {
 		reqID = generateRequestID()
 	}
