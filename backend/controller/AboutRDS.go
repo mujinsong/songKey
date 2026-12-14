@@ -98,3 +98,18 @@ func (h *Handler) SyncRdsToGraph(ctx context.Context, c *app.RequestContext) {
 	}
 	respondOK(c, "success", utils.H{"result": res})
 }
+
+func (h *Handler) ImportDDL(ctx context.Context, c *app.RequestContext) {
+	req := &domain.ImportDDLRequest{}
+	if err := c.BindJSON(req); err != nil {
+		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "传参错误，bind解析失败: "+err.Error())
+		return
+	}
+	res, err := services.ImportDDLWithStore(ctx, h.Graph, req)
+	if err != nil {
+		log.Println("ImportDDL-err:", err)
+		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
+		return
+	}
+	respondOK(c, "success", utils.H{"result": res})
+}

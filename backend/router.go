@@ -84,16 +84,18 @@ func RegisterRoutes(r *server.Hertz, deps *Dependencies) {
 	r.POST("/setRelation", h.SetRelation)
 	r.POST("/deleteRelations", h.DeleteRelations)
 
-	// Path & SQL routes
+	// Path, SQL & Impact routes
 	r.POST("/queryPath", h.QueryPath)
 	r.POST("/generateSql", h.GenerateSQL)
+	r.POST("/impactAnalysis", h.ImpactAnalysis)
 
-	// RDS metadata & sync routes (preserving original /ChangeRdsDb alias)
+	// RDS metadata, DDL & sync routes (preserving original /ChangeRdsDb alias)
 	r.GET("/getTableMessage", h.GetTableMes)
 	r.POST("/getFieldMessage", h.GetFieldMes)
 	r.GET("/ChangeRdsDb", h.ChangeRdsDb)
 	r.GET("/changeRdsDb", h.ChangeRdsDb)
 	r.POST("/syncRdsToGraph", h.SyncRdsToGraph)
+	r.POST("/importDdl", h.ImportDDL)
 
 	// Embedded Web UI
 	registerWebRoutes(r)

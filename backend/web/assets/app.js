@@ -218,6 +218,7 @@
     const min = parseInt($("input-min-hops").value || "1", 10);
     const max = parseInt($("input-max-hops").value || "8", 10);
     const joinType = $("select-join-type").value;
+    const dialect = $("select-dialect").value;
 
     try {
       const res = await api("/queryPath", "POST", {
@@ -227,6 +228,7 @@
         max,
         is_direct: false,
         join_type: joinType,
+        dialect,
       });
       const result = (res.attach && res.attach.result) || {};
       state.lastQueryResult = result;
@@ -397,6 +399,8 @@
     $("inspector-node").style.display = "block";
 
     $("insp-node-badge").textContent = `节点 #${node.id} · ${node.label}`;
+    $("impact-summary-box").style.display = "none";
+    $("impact-summary-box").textContent = "";
     $("edit-node-id").value = String(node.id);
     $("edit-node-label").value = node.label || "";
     $("edit-node-name").value = node.name || (node.properties && node.properties.name) || "";
@@ -456,6 +460,19 @@
     $("btn-relayout").onclick = () => loadGraph(true);
     $("btn-zoom-in").onclick = () => canvas.zoomBy(1.2);
     $("btn-zoom-out").onclick = () => canvas.zoomBy(0.82);
+    $("btn-export-svg").onclick = () => {
+      const svgText = canvas.exportSVG();
+      const blob = new Blob([svgText], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `songkey-graph-${new Date().toISOString().slice(0, 10)}.svg`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast("SVG 图谱已导出");
+    };
     $("toggle-same-table").onchange = (e) => canvas.setShowSameTable(e.target.checked);
 
     // Start / End chip controls
@@ -685,6 +702,39 @@
       }
     };
 
+    const runImpact = async (direction) => {
+      if (!state.selectedNode) return;
+      try {
+        const res = await api("/impactAnalysis", "POST", {
+          node_id: state.selectedNode.id,
+          direction,
+          max_depth: 4,
+        });
+        const r = (res.attach && res.attach.result) || {};
+        const nodes = r.nodes || [];
+        const rels = r.relations || [];
+        const originId = r.origin ? r.origin.id : state.selectedNode.id;
+
+        canvas.setHighlights({
+          startIds: direction === "downstream" ? [originId] : [],
+          endIds: direction === "upstream" ? [originId] : [],
+          pathNodeIds: nodes.map((n) => n.id),
+          pathRelIds: rels.map((x) => x.id),
+        });
+
+        const tables = (r.impacted_tables || []).join(", ") || "无其他表";
+        const depthDesc = (r.by_depth || []).map((g) => `D${g.depth}:${(g.nodes || []).length}字段`).join(" · ");
+        const box = $("impact-summary-box");
+        box.style.display = "block";
+        box.textContent = `${direction === "downstream" ? "下游影响" : "上游溯源"}：波及表 [${tables}]；共 ${Math.max(0, nodes.length - 1)} 个关联字段${depthDesc ? " (" + depthDesc + ")" : ""}`;
+        showToast("影响分析已高亮显示在画布");
+      } catch (err) {
+        showToast("影响分析失败: " + err.message, true);
+      }
+    };
+    $("btn-insp-impact-down").onclick = () => runImpact("downstream");
+    $("btn-insp-impact-up").onclick = () => runImpact("upstream");
+
     $("form-edit-node").onsubmit = async (e) => {
       e.preventDefault();
       let props = {};
@@ -804,6 +854,55 @@
         await loadGraph(true);
       } catch (err) {
         showToast("同步失败: " + err.message, true);
+      }
+    };
+
+    // DDL Import tab actions
+    $("btn-fill-sample-ddl").onclick = () => {
+      $("ddl-input").value = [
+        "CREATE TABLE departments (",
+        "  id BIGINT PRIMARY KEY AUTO_INCREMENT,",
+        "  dept_name VARCHAR(64) NOT NULL UNIQUE COMMENT '部门名称'",
+        ");",
+        "",
+        "CREATE TABLE employees (",
+        "  id BIGINT PRIMARY KEY AUTO_INCREMENT,",
+        "  dept_id BIGINT NOT NULL,",
+        "  full_name VARCHAR(64) NOT NULL,",
+        "  CONSTRAINT fk_emp_dept FOREIGN KEY (dept_id) REFERENCES departments(id)",
+        ");",
+        "",
+        "CREATE TABLE project_members (",
+        "  emp_id BIGINT NOT NULL,",
+        "  project_id BIGINT NOT NULL,",
+        "  role_title VARCHAR(64) NOT NULL,",
+        "  PRIMARY KEY (emp_id, project_id),",
+        "  FOREIGN KEY (emp_id) REFERENCES employees(id)",
+        ");",
+      ].join("\n");
+    };
+
+    $("btn-import-ddl").onclick = async () => {
+      const ddl = $("ddl-input").value.trim();
+      if (!ddl) {
+        showToast("请先输入 CREATE TABLE DDL 语句", true);
+        return;
+      }
+      try {
+        const res = await api("/importDdl", "POST", {
+          ddl,
+          import_foreign_keys: $("ddl-opt-fk").checked,
+          link_table_fields: $("ddl-opt-intra").checked,
+          infer_relations: $("ddl-opt-infer").checked,
+        });
+        const r = (res.attach && res.attach.result) || {};
+        const box = $("ddl-result-box");
+        box.style.display = "block";
+        box.textContent = `DDL 导入成功：表 ${(r.synced_tables || []).length} 张 (${(r.synced_tables || []).join(", ")})，节点 ${r.node_count} 个，关系 ${r.relation_count} 条`;
+        showToast("DDL 解析并导入成功");
+        await loadGraph(true);
+      } catch (err) {
+        showToast("DDL 导入失败: " + err.message, true);
       }
     };
   }

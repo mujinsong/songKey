@@ -10,6 +10,11 @@ import (
 	"strings"
 )
 
+type schemaTableInput struct {
+	Table  string
+	Fields []domain.FieldInfo
+}
+
 // GetFieldMes fetches column metadata for the specified tables using global.RDS.
 func GetFieldMes(tables []string) map[string][]domain.FieldInfo {
 	res, err := GetFieldMesWithStore(context.Background(), global.RDS, tables)
@@ -79,8 +84,48 @@ func SyncRDSToGraphWithStore(ctx context.Context, rdsStore dao.RDSStore, graphSt
 		tables = allTables
 	}
 
+	tableInputs := make([]schemaTableInput, 0, len(tables))
+	for _, table := range tables {
+		fields, err := rdsStore.GetFields(ctx, table)
+		if err != nil {
+			return nil, fmt.Errorf("fetch fields for table %q: %w", table, err)
+		}
+		tableInputs = append(tableInputs, schemaTableInput{
+			Table:  table,
+			Fields: fields,
+		})
+	}
+
+	var fks []domain.ForeignKeyInfo
+	if importFK {
+		var err error
+		fks, err = rdsStore.GetForeignKeys(ctx, tables)
+		if err != nil {
+			return nil, fmt.Errorf("fetch foreign keys: %w", err)
+		}
+	}
+
+	return syncSchemaToGraph(ctx, graphStore, rdsStore.CurrentDB(), tableInputs, fks, importFK, linkTable, req.InferRelations)
+}
+
+func syncSchemaToGraph(
+	ctx context.Context,
+	graphStore dao.GraphStore,
+	databaseName string,
+	tableInputs []schemaTableInput,
+	fks []domain.ForeignKeyInfo,
+	importFK bool,
+	linkTable bool,
+	inferRelations bool,
+) (*domain.SyncRDSResult, error) {
+	if graphStore == nil {
+		return nil, fmt.Errorf("graph store is not initialized")
+	}
+
+	tables := make([]string, 0, len(tableInputs))
+	fieldsByTable := make(map[string][]domain.FieldInfo, len(tableInputs))
+	tablePKs := make(map[string][]domain.FieldInfo, len(tableInputs))
 	nodeByKey := make(map[string]domain.Node)
-	fieldsByTable := make(map[string][]domain.FieldInfo, len(tables))
 	syncedNodes := make([]domain.Node, 0)
 	syncedRels := make([]domain.Relation, 0)
 	relSeen := make(map[string]bool)
@@ -97,12 +142,10 @@ func SyncRDSToGraphWithStore(ctx context.Context, rdsStore dao.RDSStore, graphSt
 	}
 
 	// 1. Sync field nodes for each table (respecting composite primary keys)
-	tablePKs := make(map[string][]domain.FieldInfo, len(tables))
-	for _, table := range tables {
-		fields, err := rdsStore.GetFields(ctx, table)
-		if err != nil {
-			return nil, fmt.Errorf("fetch fields for table %q: %w", table, err)
-		}
+	for _, ti := range tableInputs {
+		table := ti.Table
+		fields := ti.Fields
+		tables = append(tables, table)
 		fieldsByTable[table] = fields
 
 		var pks []domain.FieldInfo
@@ -208,10 +251,6 @@ func SyncRDSToGraphWithStore(ctx context.Context, rdsStore dao.RDSStore, graphSt
 
 	// 3. Import declared foreign keys
 	if importFK {
-		fks, err := rdsStore.GetForeignKeys(ctx, tables)
-		if err != nil {
-			return nil, fmt.Errorf("fetch foreign keys: %w", err)
-		}
 		for _, fk := range fks {
 			src, okSrc := lookupNode(fk.TableName, fk.ColumnName)
 			dst, okDst := lookupNode(fk.ReferencedTableName, fk.ReferencedColumnName)
@@ -235,7 +274,7 @@ func SyncRDSToGraphWithStore(ctx context.Context, rdsStore dao.RDSStore, graphSt
 	}
 
 	// 4. Optional heuristic FK inference based on *_id naming conventions
-	if req.InferRelations {
+	if inferRelations {
 		tableSet := make(map[string]bool, len(tables))
 		for _, t := range tables {
 			tableSet[t] = true
@@ -274,7 +313,7 @@ func SyncRDSToGraphWithStore(ctx context.Context, rdsStore dao.RDSStore, graphSt
 	}
 
 	return &domain.SyncRDSResult{
-		Database:      rdsStore.CurrentDB(),
+		Database:      databaseName,
 		SyncedTables:  tables,
 		NodeCount:     len(syncedNodes),
 		RelationCount: len(syncedRels),

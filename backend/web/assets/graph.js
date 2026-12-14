@@ -42,6 +42,7 @@
       this.pan = { x: 40, y: 40 };
       this.zoom = 1;
       this.draggingNodeId = null;
+      this.draggingTable = null;
       this.panning = false;
       this.didPan = false;
       this.dragStart = { x: 0, y: 0 };
@@ -116,6 +117,25 @@
           this.render();
           return;
         }
+        if (this.draggingTable !== null) {
+          const rect = this.container.getBoundingClientRect();
+          const wx = (e.clientX - rect.left - this.pan.x) / this.zoom;
+          const wy = (e.clientY - rect.top - this.pan.y) / this.zoom;
+          const dx = wx - this.draggingTable.lastX;
+          const dy = wy - this.draggingTable.lastY;
+          this.draggingTable.lastX = wx;
+          this.draggingTable.lastY = wy;
+          for (const n of this.nodes) {
+            if ((n.label || "default") === this.draggingTable.table) {
+              const p = this.positions.get(n.id);
+              if (p) {
+                this.positions.set(n.id, { x: p.x + dx, y: p.y + dy });
+              }
+            }
+          }
+          this.render();
+          return;
+        }
         if (this.panning) {
           const nextX = e.clientX - this.dragStart.x;
           const nextY = e.clientY - this.dragStart.y;
@@ -130,6 +150,7 @@
 
       window.addEventListener("mouseup", () => {
         this.draggingNodeId = null;
+        this.draggingTable = null;
         this.panning = false;
       });
 
@@ -310,21 +331,31 @@
         const gy = b.minY - TABLE_HEADER_H;
         const gw = b.maxX - b.minX + TABLE_PAD_X * 2;
         const gh = b.maxY - b.minY + TABLE_HEADER_H + TABLE_PAD_BOTTOM;
-        this.layerGroups.appendChild(
-          createEl("rect", {
-            x: gx,
-            y: gy,
-            width: gw,
-            height: gh,
-            class: "table-group-rect",
-          })
-        );
+        const groupRect = createEl("rect", {
+          x: gx,
+          y: gy,
+          width: gw,
+          height: gh,
+          class: "table-group-rect",
+        });
         const title = createEl("text", {
           x: gx + 12,
           y: gy + 19,
           class: "table-group-title",
         });
         title.textContent = tbl;
+
+        const startTableDrag = (e) => {
+          e.stopPropagation();
+          const rect = this.container.getBoundingClientRect();
+          const wx = (e.clientX - rect.left - this.pan.x) / this.zoom;
+          const wy = (e.clientY - rect.top - this.pan.y) / this.zoom;
+          this.draggingTable = { table: tbl, lastX: wx, lastY: wy };
+        };
+        groupRect.addEventListener("mousedown", startTableDrag);
+        title.addEventListener("mousedown", startTableDrag);
+
+        this.layerGroups.appendChild(groupRect);
         this.layerGroups.appendChild(title);
       }
 
@@ -467,6 +498,15 @@
         const metaText = badges.join(" · ");
         meta.textContent = metaText.length > 26 ? metaText.slice(0, 25) + "…" : metaText;
 
+        const tooltip = createEl("title");
+        const tipParts = [`${n.label}.${fieldName}`];
+        if (n.properties && n.properties.type) tipParts.push(`type: ${n.properties.type}`);
+        if (n.unique) tipParts.push("unique");
+        if (deg > 1) tipParts.push(`degree: ${deg}`);
+        if (n.properties && n.properties.comment) tipParts.push(n.properties.comment);
+        tooltip.textContent = tipParts.join(" | ");
+
+        g.appendChild(tooltip);
         g.appendChild(rect);
         g.appendChild(title);
         g.appendChild(meta);
@@ -474,6 +514,68 @@
       }
 
       this._applyTransform();
+    }
+
+    exportSVG() {
+      let minX = 0, minY = 0, maxX = 800, maxY = 600;
+      if (this.nodes.length > 0) {
+        minX = Infinity; minY = Infinity; maxX = -Infinity; maxY = -Infinity;
+        for (const n of this.nodes) {
+          const p = this.positions.get(n.id);
+          if (!p) continue;
+          minX = Math.min(minX, p.x - TABLE_PAD_X - 24);
+          minY = Math.min(minY, p.y - TABLE_HEADER_H - 24);
+          maxX = Math.max(maxX, p.x + NODE_W + TABLE_PAD_X + 24);
+          maxY = Math.max(maxY, p.y + NODE_H + TABLE_PAD_BOTTOM + 24);
+        }
+      }
+      const w = Math.max(200, Math.ceil(maxX - minX));
+      const h = Math.max(200, Math.ceil(maxY - minY));
+
+      const clone = this.svg.cloneNode(true);
+      clone.setAttribute("xmlns", SVG_NS);
+      clone.setAttribute("width", String(w));
+      clone.setAttribute("height", String(h));
+      clone.setAttribute("viewBox", `${Math.floor(minX)} ${Math.floor(minY)} ${w} ${h}`);
+
+      const vp = clone.querySelector("#graph-viewport");
+      if (vp) {
+        vp.setAttribute("transform", "translate(0, 0) scale(1)");
+      }
+
+      const bg = createEl("rect", {
+        x: Math.floor(minX),
+        y: Math.floor(minY),
+        width: w,
+        height: h,
+        fill: "#0b1120",
+      });
+      clone.insertBefore(bg, clone.firstChild);
+
+      const styleEl = createEl("style");
+      styleEl.textContent = [
+        "text { font-family: -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif; }",
+        ".table-group-rect { fill: rgba(30,41,59,0.72); stroke: #334155; stroke-width: 1.2; rx: 10; }",
+        ".table-group-title { fill: #94a3b8; font-size: 12px; font-weight: 700; }",
+        ".edge-line { fill: none; stroke-linecap: round; }",
+        ".edge-fk { stroke: #475569; stroke-width: 1.6; }",
+        ".edge-same { stroke: #334155; stroke-width: 1.1; stroke-dasharray: 4 3; }",
+        ".edge-inferred { stroke: #0891b2; stroke-width: 1.5; stroke-dasharray: 6 3; }",
+        ".edge-highlight { stroke: #818cf8; stroke-width: 3; stroke-dasharray: 8 4; }",
+        ".edge-label { font-size: 9.5px; fill: #64748b; }",
+        ".edge-label.highlight { fill: #c7d2fe; font-weight: 700; }",
+        ".node-rect { fill: #1e293b; stroke: #475569; stroke-width: 1.4; rx: 7; }",
+        ".node-rect.unique { stroke: #38bdf8; }",
+        ".node-rect.deg-high { stroke: #ec4899; stroke-width: 1.8; }",
+        ".node-rect.path-node { stroke: #818cf8; stroke-width: 2.4; fill: #262f52; }",
+        ".node-rect.start-node { stroke: #10b981; stroke-width: 2.6; fill: #0f2f26; }",
+        ".node-rect.end-node { stroke: #f59e0b; stroke-width: 2.6; fill: #33230c; }",
+        ".node-title { fill: #f1f5f9; font-size: 12px; font-weight: 600; }",
+        ".node-meta { fill: #94a3b8; font-size: 10px; }",
+      ].join("\n");
+      clone.insertBefore(styleEl, clone.firstChild);
+
+      return new XMLSerializer().serializeToString(clone);
     }
 
     _rectAnchor(center, dx, dy) {

@@ -159,7 +159,7 @@ body {
 
 .tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   border-bottom: 1px solid var(--border);
   background: var(--panel-alt);
 }
@@ -314,6 +314,12 @@ body {
   background: rgba(245, 158, 11, 0.16);
   color: #fcd34d;
   border-color: rgba(245, 158, 11, 0.4);
+}
+
+.btn-cyan {
+  background: rgba(6, 182, 212, 0.16);
+  color: #67e8f9;
+  border-color: rgba(6, 182, 212, 0.4);
 }
 
 .btn-xs {
@@ -674,10 +680,17 @@ body {
   stroke: #334155;
   stroke-width: 1.2;
   rx: 10;
+  cursor: move;
 }
 
 .table-group-title {
   fill: #94a3b8;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  cursor: move;
+  user-select: none;
+}
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.4px;

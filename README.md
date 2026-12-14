@@ -268,12 +268,14 @@ cd backend && go run .
 | | `POST /matchRelation` | 按关系类型、起止节点条件或属性检索关系 |
 | | `POST /setRelation` | 按关系 `id` 更新属性与 `to_node_is_unique` |
 | | `POST /deleteRelations` | 按 `ids` 数组或 `relations` 条件删除边（空条件返回 `400`） |
-| **路径与 SQL** | `POST /queryPath` | 按数字 ID 或 `"表.字段"` 查询入度可达路径，返回推导步骤与 SQL |
-| | `POST /generateSql` | 基于起终点或直接传入子图生成 `LEFT`/`INNER JOIN` SQL |
-| **RDS 同步** | `GET /getTableMessage` | 获取当前 MySQL 数据库的全部表名 |
+| **路径与 SQL** | `POST /queryPath` | 按数字 ID 或 `"表.字段"` 查询入度可达路径，支持 `mysql`/`postgres`/`ansi` SQL 方言 |
+| | `POST /generateSql` | 基于起终点或直接传入子图生成多方言 `LEFT`/`INNER JOIN` SQL |
+| | `POST /impactAnalysis` | 按节点 ID 或 `"表.字段"` 进行上下游影响分析（返回受影响表与分层跳数） |
+| **RDS 与 DDL** | `GET /getTableMessage` | 获取当前 MySQL 数据库的全部表名 |
 | | `POST /getFieldMessage` | 查询指定表数组（如 `["users","orders"]`）的字段结构 |
 | | `GET /ChangeRdsDb?dbName=xxx` | 线程安全切换 MySQL 数据库（兼容别名 `/changeRdsDb`） |
 | | `POST /syncRdsToGraph` | 一键同步指定表或全库字段、表内连通、外键与逻辑推断边 |
+| | `POST /importDdl` | 离线解析 `CREATE TABLE` SQL DDL（含复合主键与外键）并幂等导入图谱 |
 
 ### `curl` 实战示例
 
@@ -332,14 +334,15 @@ curl -s -X POST http://localhost:8090/importGraph \
 访问 `http://localhost:8090/` 即可打开内嵌三栏控制台：
 
 1. **左侧功能面板**：
-   - **路径 & SQL**：支持多选起点/终点字段（或一键运行预置演示场景），设置跳数范围与 `LEFT`/`INNER JOIN`，点击任一路径卡片可在画布高亮该路径并切换查看该条路径专属 SQL（支持「综合 SQL」恢复与「复制 SQL」）。
+   - **路径 & SQL**：支持多选起点/终点字段（或一键运行预置演示场景），设置跳数范围、`LEFT`/`INNER JOIN` 与 **SQL 方言**（`MySQL` / `PostgreSQL` / `ANSI`），点击任一路径卡片可在画布高亮该路径并切换查看该条路径专属 SQL（支持「综合 SQL」恢复与「复制 SQL」）。
    - **节点 & 关系**：可视化创建字段节点与关系，支持「同时创建反向边（双向外键）」。
-   - **MySQL 同步**：切换数据库、点击表名预览字段类型、勾选表并配置外键/表内连通/`*_id` 推断后一键同步。
+   - **MySQL**：切换数据库、点击表名预览字段类型、勾选表并配置外键/表内连通/`*_id` 推断后一键同步。
+   - **DDL 导入**：无需直连数据库，直接粘贴 `CREATE TABLE` DDL（或点击「填入示例」）即可自动解析列、复合主键 `degree` 与外键关系并导入图谱。
 2. **中央交互式 SVG 画布**：
-   - 按表名自动分簇展示字段，高亮标识 `UNI`（唯一键）与 `deg > 1`（复合入度）；
-   - 支持滚轮缩放、拖拽背景平移、单独拖拽节点、按关键字搜索高亮、隐藏/显示表内 `SAME_TABLE` 连线，以及顶部 **导出 JSON / 导入 JSON** 快照迁移。
+   - 按表名自动分簇展示字段，高亮标识 `UNI`（唯一键）与 `deg > 1`（复合入度），悬浮字段可查看类型与注释详情；
+   - 支持滚轮缩放、拖拽背景平移、**拖拽单节点或按表卡片整表拖拽**、按关键字搜索高亮、隐藏/显示表内 `SAME_TABLE` 连线，以及 **导出 SVG** 与顶部 **导出 JSON / 导入 JSON** 快照迁移。
 3. **右侧属性检查器**：
-   - 点击画布节点或连线即可快速「设为起点 / 设为终点 / 设为连线端点」，或直接修改 `label`、`name`、`unique`、`degree` 与 JSON 属性并删除；点击画布空白或按 `Esc` 取消选中。
+   - 点击画布节点或连线即可快速「设为起点 / 设为终点 / 设为连线端点」，支持一键触发 **下游影响 / 上游溯源** 并在画布高亮受影响字段与波及表清单，或直接修改 `label`、`name`、`unique`、`degree` 与 JSON 属性并删除；点击画布空白或按 `Esc` 取消选中。
 
 ---
 

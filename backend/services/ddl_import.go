@@ -1,0 +1,921 @@
+package services
+
+import (
+	"context"
+	"fmt"
+	"songKey/dao"
+	"songKey/domain"
+	"songKey/myUtils"
+	"strings"
+)
+
+// ImportDDLWithStore parses SQL CREATE TABLE DDL statements and idempotently imports them into graphStore.
+func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *domain.ImportDDLRequest) (*domain.SyncRDSResult, error) {
+	if graphStore == nil {
+		return nil, fmt.Errorf("graph store is not initialized")
+	}
+	if req == nil || strings.TrimSpace(req.DDL) == "" {
+		return nil, fmt.Errorf("ddl must not be empty")
+	}
+
+	importFK := true
+	if req.ImportForeignKeys != nil {
+		importFK = *req.ImportForeignKeys
+	}
+	linkTable := true
+	if req.LinkTableFields != nil {
+		linkTable = *req.LinkTableFields
+	}
+
+	tables, fks, err := ParseMySQLDDL(req.DDL)
+	if err != nil {
+		return nil, err
+	}
+
+	return syncSchemaToGraph(ctx, graphStore, "ddl", tables, fks, importFK, linkTable, req.InferRelations)
+}
+
+// ParseMySQLDDL parses CREATE TABLE statements (MySQL dialect) into table metadata and foreign keys.
+func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, error) {
+	cleaned := stripSQLComments(ddl)
+	stmts := splitSQLStatements(cleaned)
+
+	var tables []schemaTableInput
+	var fks []domain.ForeignKeyInfo
+	tableSeen := make(map[string]bool)
+
+	for _, stmt := range stmts {
+		ti, tableFKs, ok, err := parseCreateTableStatement(stmt)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			continue
+		}
+		if tableSeen[ti.Table] {
+			continue
+		}
+		tableSeen[ti.Table] = true
+		tables = append(tables, ti)
+		fks = append(fks, tableFKs...)
+	}
+
+	if len(tables) == 0 {
+		return nil, nil, fmt.Errorf("no valid CREATE TABLE statements found in DDL")
+	}
+	return tables, fks, nil
+}
+
+func stripSQLComments(sql string) string {
+	var b strings.Builder
+	b.Grow(len(sql))
+	n := len(sql)
+	inSingle := false
+	inDouble := false
+	inBacktick := false
+
+	for i := 0; i < n; i++ {
+		ch := sql[i]
+
+		if inSingle {
+			b.WriteByte(ch)
+			if ch == '\\' && i+1 < n {
+				i++
+				b.WriteByte(sql[i])
+			} else if ch == '\'' {
+				if i+1 < n && sql[i+1] == '\'' {
+					i++
+					b.WriteByte(sql[i])
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if inDouble {
+			b.WriteByte(ch)
+			if ch == '\\' && i+1 < n {
+				i++
+				b.WriteByte(sql[i])
+			} else if ch == '"' {
+				if i+1 < n && sql[i+1] == '"' {
+					i++
+					b.WriteByte(sql[i])
+				} else {
+					inDouble = false
+				}
+			}
+			continue
+		}
+		if inBacktick {
+			b.WriteByte(ch)
+			if ch == '`' {
+				if i+1 < n && sql[i+1] == '`' {
+					i++
+					b.WriteByte(sql[i])
+				} else {
+					inBacktick = false
+				}
+			}
+			continue
+		}
+
+		// Block comment /* ... */
+		if ch == '/' && i+1 < n && sql[i+1] == '*' {
+			end := strings.Index(sql[i+2:], "*/")
+			if end >= 0 {
+				i += 2 + end + 1
+				b.WriteByte(' ')
+				continue
+			}
+			break
+		}
+		// Line comment -- ... or # ...
+		if ch == '#' || (ch == '-' && i+1 < n && sql[i+1] == '-' && (i+2 >= n || isSpace(sql[i+2]))) {
+			nl := strings.IndexByte(sql[i:], '\n')
+			if nl >= 0 {
+				i += nl
+				b.WriteByte('\n')
+				continue
+			}
+			break
+		}
+
+		switch ch {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '`':
+			inBacktick = true
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+func isSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func splitSQLStatements(sql string) []string {
+	var out []string
+	var cur strings.Builder
+	inSingle := false
+	inDouble := false
+	inBacktick := false
+	depth := 0
+	n := len(sql)
+
+	for i := 0; i < n; i++ {
+		ch := sql[i]
+		if inSingle {
+			cur.WriteByte(ch)
+			if ch == '\\' && i+1 < n {
+				i++
+				cur.WriteByte(sql[i])
+			} else if ch == '\'' {
+				if i+1 < n && sql[i+1] == '\'' {
+					i++
+					cur.WriteByte(sql[i])
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if inDouble {
+			cur.WriteByte(ch)
+			if ch == '\\' && i+1 < n {
+				i++
+				cur.WriteByte(sql[i])
+			} else if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inBacktick {
+			cur.WriteByte(ch)
+			if ch == '`' {
+				inBacktick = false
+			}
+			continue
+		}
+
+		switch ch {
+		case '\'':
+			inSingle = true
+			cur.WriteByte(ch)
+		case '"':
+			inDouble = true
+			cur.WriteByte(ch)
+		case '`':
+			inBacktick = true
+			cur.WriteByte(ch)
+		case '(':
+			depth++
+			cur.WriteByte(ch)
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+			cur.WriteByte(ch)
+		case ';':
+			if depth == 0 {
+				if s := strings.TrimSpace(cur.String()); s != "" {
+					out = append(out, s)
+				}
+				cur.Reset()
+			} else {
+				cur.WriteByte(ch)
+			}
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	if s := strings.TrimSpace(cur.String()); s != "" {
+		out = append(out, s)
+	}
+	return out
+}
+
+func parseCreateTableStatement(stmt string) (schemaTableInput, []domain.ForeignKeyInfo, bool, error) {
+	trimmed := strings.TrimSpace(stmt)
+	if trimmed == "" {
+		return schemaTableInput{}, nil, false, nil
+	}
+
+	pos := 0
+	tok, nextPos := readWordOrQuoted(trimmed, pos)
+	if !strings.EqualFold(tok, "CREATE") {
+		return schemaTableInput{}, nil, false, nil
+	}
+	pos = nextPos
+	tok, nextPos = readWordOrQuoted(trimmed, pos)
+	if strings.EqualFold(tok, "TEMPORARY") {
+		pos = nextPos
+		tok, nextPos = readWordOrQuoted(trimmed, pos)
+	}
+	if !strings.EqualFold(tok, "TABLE") {
+		return schemaTableInput{}, nil, false, nil
+	}
+	pos = nextPos
+
+	// Optional IF NOT EXISTS
+	savePos := pos
+	t1, p1 := readWordOrQuoted(trimmed, pos)
+	t2, p2 := readWordOrQuoted(trimmed, p1)
+	t3, p3 := readWordOrQuoted(trimmed, p2)
+	if strings.EqualFold(t1, "IF") && strings.EqualFold(t2, "NOT") && strings.EqualFold(t3, "EXISTS") {
+		pos = p3
+	} else {
+		pos = savePos
+	}
+
+	rawTable, pos := readTableIdent(trimmed, pos)
+	tableName := cleanTableIdent(rawTable)
+	if tableName == "" {
+		return schemaTableInput{}, nil, false, fmt.Errorf("missing table name in CREATE TABLE statement")
+	}
+	if err := myUtils.ValidateIdentifier(tableName); err != nil {
+		return schemaTableInput{}, nil, false, fmt.Errorf("invalid table name %q in DDL: %w", tableName, err)
+	}
+
+	openIdx := strings.IndexByte(trimmed[pos:], '(')
+	if openIdx < 0 {
+		// e.g. CREATE TABLE x LIKE y — ignore without failing
+		return schemaTableInput{}, nil, false, nil
+	}
+	bodyStart := pos + openIdx + 1
+	closeIdx := findMatchingParen(trimmed, pos+openIdx)
+	if closeIdx < 0 {
+		return schemaTableInput{}, nil, false, fmt.Errorf("unclosed parenthesis in CREATE TABLE %s", tableName)
+	}
+	body := trimmed[bodyStart:closeIdx]
+
+	items := splitTopLevelComma(body)
+	var fields []domain.FieldInfo
+	fieldIdx := make(map[string]int)
+	pkSet := make(map[string]bool)
+	uniqueSet := make(map[string]bool)
+	mulSet := make(map[string]bool)
+	var fks []domain.ForeignKeyInfo
+
+	for _, item := range items {
+		clause := strings.TrimSpace(item)
+		if clause == "" {
+			continue
+		}
+
+		// Strip optional CONSTRAINT <name>
+		constraintName := ""
+		work := clause
+		w1, np1 := readWordOrQuoted(work, 0)
+		if strings.EqualFold(w1, "CONSTRAINT") {
+			cNameTok, np2 := readWordOrQuoted(work, np1)
+			constraintName = unquoteIdent(cNameTok)
+			work = strings.TrimSpace(work[np2:])
+		}
+
+		kw1, kwEnd1 := readWordOrQuoted(work, 0)
+		kw2, _ := readWordOrQuoted(work, kwEnd1)
+		upper1 := strings.ToUpper(kw1)
+		upper2 := strings.ToUpper(kw2)
+
+		switch {
+		case upper1 == "PRIMARY" && upper2 == "KEY":
+			cols := extractFirstParenIdentList(work)
+			for _, col := range cols {
+				pkSet[col] = true
+			}
+			continue
+
+		case upper1 == "FOREIGN" && upper2 == "KEY":
+			localCols, afterLocal := extractFirstParenIdentListWithPos(work)
+			refIdx := findKeywordOutsideQuotes(work[afterLocal:], "REFERENCES")
+			if refIdx >= 0 {
+				refTail := strings.TrimSpace(work[afterLocal+refIdx+len("REFERENCES"):])
+				rawRefTable, afterRefTbl := readTableIdent(refTail, 0)
+				refTable := cleanTableIdent(rawRefTable)
+				refCols := extractFirstParenIdentList(refTail[afterRefTbl:])
+				if err := myUtils.ValidateIdentifier(refTable); err == nil {
+					for i, lcol := range localCols {
+						if err := myUtils.ValidateIdentifier(lcol); err != nil {
+							continue
+						}
+						rcol := "id"
+						if i < len(refCols) && refCols[i] != "" {
+							rcol = refCols[i]
+						} else if len(refCols) == 1 && refCols[0] != "" {
+							rcol = refCols[0]
+						}
+						if err := myUtils.ValidateIdentifier(rcol); err != nil {
+							continue
+						}
+						cname := constraintName
+						if cname == "" {
+							cname = fmt.Sprintf("fk_%s_%s", tableName, lcol)
+						}
+						fks = append(fks, domain.ForeignKeyInfo{
+							TableName:            tableName,
+							ColumnName:           lcol,
+							ReferencedTableName:  refTable,
+							ReferencedColumnName: rcol,
+							ConstraintName:       cname,
+						})
+						mulSet[lcol] = true
+					}
+				}
+			}
+			continue
+
+		case upper1 == "UNIQUE":
+			cols := extractFirstParenIdentList(work)
+			if len(cols) == 1 {
+				uniqueSet[cols[0]] = true
+			} else {
+				for _, c := range cols {
+					mulSet[c] = true
+				}
+			}
+			continue
+
+		case upper1 == "KEY" || upper1 == "INDEX" || upper1 == "FULLTEXT" || upper1 == "SPATIAL":
+			if upper1 == "KEY" || upper1 == "INDEX" {
+				cols := extractFirstParenIdentList(work)
+				if len(cols) > 0 {
+					mulSet[cols[0]] = true
+				}
+			}
+			continue
+
+		case upper1 == "CHECK":
+			continue
+		}
+
+		// Column definition
+		colTok, restStart := readWordOrQuoted(clause, 0)
+		colName := unquoteIdent(colTok)
+		if colName == "" {
+			continue
+		}
+		if err := myUtils.ValidateIdentifier(colName); err != nil {
+			return schemaTableInput{}, nil, false, fmt.Errorf("invalid column name %q in table %s: %w", colName, tableName, err)
+		}
+
+		rest := strings.TrimSpace(clause[restStart:])
+		fi, inlinePK, inlineUni, inlineFK := parseColumnDefinition(tableName, colName, rest)
+		if inlinePK {
+			pkSet[colName] = true
+			fi.Null = "NO"
+		}
+		if inlineUni {
+			uniqueSet[colName] = true
+		}
+		if inlineFK != nil {
+			fks = append(fks, *inlineFK)
+			mulSet[colName] = true
+		}
+		fieldIdx[colName] = len(fields)
+		fields = append(fields, fi)
+	}
+
+	if len(fields) == 0 {
+		return schemaTableInput{}, nil, false, fmt.Errorf("table %q contains no parseable columns", tableName)
+	}
+
+	for col := range mulSet {
+		if idx, ok := fieldIdx[col]; ok && fields[idx].Key == "" {
+			fields[idx].Key = "MUL"
+		}
+	}
+	for col := range uniqueSet {
+		if idx, ok := fieldIdx[col]; ok {
+			fields[idx].Key = "UNI"
+		}
+	}
+	for col := range pkSet {
+		if idx, ok := fieldIdx[col]; ok {
+			fields[idx].Key = "PRI"
+			fields[idx].Null = "NO"
+		}
+	}
+
+	return schemaTableInput{Table: tableName, Fields: fields}, fks, true, nil
+}
+
+func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo, isPK, isUni bool, fk *domain.ForeignKeyInfo) {
+	fi = domain.FieldInfo{
+		Field: colName,
+		Null:  "YES",
+	}
+
+	tokens := tokenizeOutsideQuotes(rest)
+	if len(tokens) == 0 {
+		return fi, false, false, nil
+	}
+
+	typeStopWords := map[string]bool{
+		"NOT": true, "NULL": true, "DEFAULT": true, "AUTO_INCREMENT": true,
+		"PRIMARY": true, "UNIQUE": true, "COMMENT": true, "COLLATE": true,
+		"CHARACTER": true, "CHARSET": true, "GENERATED": true, "AS": true,
+		"ON": true, "REFERENCES": true, "CHECK": true,
+	}
+
+	var typeParts []string
+	i := 0
+	for i < len(tokens) {
+		up := strings.ToUpper(tokens[i].raw)
+		if typeStopWords[up] {
+			break
+		}
+		typeParts = append(typeParts, tokens[i].raw)
+		i++
+	}
+	fi.Type = strings.ToLower(strings.Join(typeParts, " "))
+
+	for i < len(tokens) {
+		up := strings.ToUpper(tokens[i].raw)
+		switch up {
+		case "NOT":
+			if i+1 < len(tokens) && strings.ToUpper(tokens[i+1].raw) == "NULL" {
+				fi.Null = "NO"
+				i += 2
+				continue
+			}
+		case "NULL":
+			fi.Null = "YES"
+		case "PRIMARY":
+			if i+1 < len(tokens) && strings.ToUpper(tokens[i+1].raw) == "KEY" {
+				isPK = true
+				i += 2
+				continue
+			}
+		case "UNIQUE":
+			isUni = true
+			if i+1 < len(tokens) && (strings.ToUpper(tokens[i+1].raw) == "KEY" || strings.ToUpper(tokens[i+1].raw) == "INDEX") {
+				i += 2
+				continue
+			}
+		case "AUTO_INCREMENT":
+			fi.Extra = "auto_increment"
+		case "COMMENT":
+			if i+1 < len(tokens) {
+				fi.Comment = unquoteStringLiteral(tokens[i+1].raw)
+				i += 2
+				continue
+			}
+		case "DEFAULT":
+			if i+1 < len(tokens) {
+				fi.Default = unquoteStringLiteral(tokens[i+1].raw)
+				i += 2
+				continue
+			}
+		case "REFERENCES":
+			if i+1 < len(tokens) {
+				refTable := cleanTableIdent(tokens[i+1].raw)
+				refCol := "id"
+				if i+2 < len(tokens) && strings.HasPrefix(tokens[i+2].raw, "(") {
+					cols := extractFirstParenIdentList(tokens[i+2].raw)
+					if len(cols) > 0 {
+						refCol = cols[0]
+					}
+					i += 3
+				} else {
+					i += 2
+				}
+				if myUtils.ValidateIdentifier(refTable) == nil && myUtils.ValidateIdentifier(refCol) == nil {
+					fk = &domain.ForeignKeyInfo{
+						TableName:            tableName,
+						ColumnName:           colName,
+						ReferencedTableName:  refTable,
+						ReferencedColumnName: refCol,
+						ConstraintName:       fmt.Sprintf("fk_%s_%s", tableName, colName),
+					}
+				}
+				continue
+			}
+		}
+		i++
+	}
+	return fi, isPK, isUni, fk
+}
+
+type sqlTok struct {
+	raw string
+}
+
+func tokenizeOutsideQuotes(s string) []sqlTok {
+	var out []sqlTok
+	n := len(s)
+	i := 0
+	for i < n {
+		for i < n && isSpace(s[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		switch s[i] {
+		case '\'':
+			i++
+			for i < n {
+				if s[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if s[i] == '\'' {
+					i++
+					if i < n && s[i] == '\'' {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			out = append(out, sqlTok{raw: s[start:i]})
+		case '"':
+			i++
+			for i < n {
+				if s[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if s[i] == '"' {
+					i++
+					break
+				}
+				i++
+			}
+			out = append(out, sqlTok{raw: s[start:i]})
+		case '`':
+			i++
+			for i < n {
+				if s[i] == '`' {
+					i++
+					if i < n && s[i] == '`' {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			out = append(out, sqlTok{raw: s[start:i]})
+		case '(':
+			end := findMatchingParen(s, i)
+			if end >= 0 {
+				i = end + 1
+				// Attach parenthesized precision/options to preceding type token if immediately adjacent or type modifier
+				if len(out) > 0 {
+					out[len(out)-1].raw += s[start:i]
+				} else {
+					out = append(out, sqlTok{raw: s[start:i]})
+				}
+			} else {
+				i++
+				out = append(out, sqlTok{raw: s[start:i]})
+			}
+		default:
+			for i < n && !isSpace(s[i]) && s[i] != '(' && s[i] != '\'' && s[i] != '"' && s[i] != '`' {
+				i++
+			}
+			out = append(out, sqlTok{raw: s[start:i]})
+		}
+	}
+	return out
+}
+
+func readWordOrQuoted(s string, pos int) (string, int) {
+	n := len(s)
+	for pos < n && isSpace(s[pos]) {
+		pos++
+	}
+	if pos >= n {
+		return "", pos
+	}
+	if s[pos] == '`' || s[pos] == '"' {
+		quote := s[pos]
+		start := pos
+		pos++
+		for pos < n {
+			if s[pos] == quote {
+				pos++
+				if pos < n && s[pos] == quote {
+					pos++
+					continue
+				}
+				break
+			}
+			pos++
+		}
+		return s[start:pos], pos
+	}
+	start := pos
+	for pos < n && !isSpace(s[pos]) && s[pos] != '(' && s[pos] != ')' && s[pos] != ',' && s[pos] != ';' && s[pos] != '.' {
+		pos++
+	}
+	if pos == start && pos < n {
+		pos++
+	}
+	return s[start:pos], pos
+}
+
+func readTableIdent(s string, pos int) (string, int) {
+	first, p1 := readWordOrQuoted(s, pos)
+	if first == "" {
+		return "", p1
+	}
+	if p1 < len(s) && s[p1] == '.' {
+		second, p2 := readWordOrQuoted(s, p1+1)
+		return first + "." + second, p2
+	}
+	// Handle optional spaces before dot
+	tmp := p1
+	for tmp < len(s) && isSpace(s[tmp]) {
+		tmp++
+	}
+	if tmp < len(s) && s[tmp] == '.' {
+		second, p2 := readWordOrQuoted(s, tmp+1)
+		return first + "." + second, p2
+	}
+	return first, p1
+}
+
+func cleanTableIdent(raw string) string {
+	parts := strings.Split(strings.TrimSpace(raw), ".")
+	last := parts[len(parts)-1]
+	return unquoteIdent(last)
+}
+
+func unquoteIdent(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '`' && s[len(s)-1] == '`') || (s[0] == '"' && s[len(s)-1] == '"')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func unquoteStringLiteral(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		inner := s[1 : len(s)-1]
+		inner = strings.ReplaceAll(inner, "''", "'")
+		inner = strings.ReplaceAll(inner, `\'`, "'")
+		return inner
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		inner := s[1 : len(s)-1]
+		inner = strings.ReplaceAll(inner, `\"`, `"`)
+		return inner
+	}
+	return s
+}
+
+func findMatchingParen(s string, openIdx int) int {
+	depth := 0
+	inSingle := false
+	inDouble := false
+	inBacktick := false
+	for i := openIdx; i < len(s); i++ {
+		ch := s[i]
+		if inSingle {
+			if ch == '\\' && i+1 < len(s) {
+				i++
+			} else if ch == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if inDouble {
+			if ch == '\\' && i+1 < len(s) {
+				i++
+			} else if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inBacktick {
+			if ch == '`' {
+				inBacktick = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '`':
+			inBacktick = true
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func splitTopLevelComma(body string) []string {
+	var out []string
+	var cur strings.Builder
+	depth := 0
+	inSingle := false
+	inDouble := false
+	inBacktick := false
+
+	for i := 0; i < len(body); i++ {
+		ch := body[i]
+		if inSingle {
+			cur.WriteByte(ch)
+			if ch == '\\' && i+1 < len(body) {
+				i++
+				cur.WriteByte(body[i])
+			} else if ch == '\'' {
+				if i+1 < len(body) && body[i+1] == '\'' {
+					i++
+					cur.WriteByte(body[i])
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if inDouble {
+			cur.WriteByte(ch)
+			if ch == '\\' && i+1 < len(body) {
+				i++
+				cur.WriteByte(body[i])
+			} else if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inBacktick {
+			cur.WriteByte(ch)
+			if ch == '`' {
+				inBacktick = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+			cur.WriteByte(ch)
+		case '"':
+			inDouble = true
+			cur.WriteByte(ch)
+		case '`':
+			inBacktick = true
+			cur.WriteByte(ch)
+		case '(':
+			depth++
+			cur.WriteByte(ch)
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+			cur.WriteByte(ch)
+		case ',':
+			if depth == 0 {
+				out = append(out, cur.String())
+				cur.Reset()
+			} else {
+				cur.WriteByte(ch)
+			}
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	if s := strings.TrimSpace(cur.String()); s != "" {
+		out = append(out, s)
+	}
+	return out
+}
+
+func extractFirstParenIdentList(s string) []string {
+	cols, _ := extractFirstParenIdentListWithPos(s)
+	return cols
+}
+
+func extractFirstParenIdentListWithPos(s string) ([]string, int) {
+	openIdx := strings.IndexByte(s, '(')
+	if openIdx < 0 {
+		return nil, len(s)
+	}
+	closeIdx := findMatchingParen(s, openIdx)
+	if closeIdx < 0 {
+		return nil, len(s)
+	}
+	inner := s[openIdx+1 : closeIdx]
+	rawParts := splitTopLevelComma(inner)
+	cols := make([]string, 0, len(rawParts))
+	for _, p := range rawParts {
+		tok, _ := readWordOrQuoted(strings.TrimSpace(p), 0)
+		ident := unquoteIdent(tok)
+		if ident != "" {
+			cols = append(cols, ident)
+		}
+	}
+	return cols, closeIdx + 1
+}
+
+func findKeywordOutsideQuotes(s, kw string) int {
+	upperS := strings.ToUpper(s)
+	upperKW := strings.ToUpper(kw)
+	inSingle := false
+	inDouble := false
+	inBacktick := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inSingle {
+			if ch == '\\' && i+1 < len(s) {
+				i++
+			} else if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if ch == '\\' && i+1 < len(s) {
+				i++
+			} else if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inBacktick {
+			if ch == '`' {
+				inBacktick = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '`':
+			inBacktick = true
+		default:
+			if i+len(upperKW) <= len(upperS) && upperS[i:i+len(upperKW)] == upperKW {
+				prevOK := i == 0 || isSpace(s[i-1]) || s[i-1] == ')'
+				nextOK := i+len(upperKW) == len(s) || isSpace(s[i+len(upperKW)]) || s[i+len(upperKW)] == '('
+				if prevOK && nextOK {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}

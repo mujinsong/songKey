@@ -129,7 +129,7 @@ func QueryPathWithStore(ctx context.Context, store dao.GraphStore, query *domain
 	}
 
 	filtered := FilterPathsByDegree(startIDs, rawPaths)
-	filtered.SQL = GenerateSQLFromPathResult(startIDs, endIDs, filtered, query.JoinType)
+	filtered.SQL = GenerateSQLWithDialect(startIDs, endIDs, filtered, query.JoinType, query.Dialect)
 
 	// Populate dedicated SQL for each individual valid path
 	for i := range filtered.Paths {
@@ -139,11 +139,11 @@ func QueryPathWithStore(ctx context.Context, store dao.GraphStore, query *domain
 		}
 		singleStart := []int64{p.Nodes[0].Id}
 		singleEnd := []int64{p.Nodes[len(p.Nodes)-1].Id}
-		singleRes := GenerateSQLFromPathResult(singleStart, singleEnd, &domain.PathQueryResult{
+		singleRes := GenerateSQLWithDialect(singleStart, singleEnd, &domain.PathQueryResult{
 			Nodes:     p.Nodes,
 			Relations: p.Relations,
 			Paths:     []domain.PathDetail{p},
-		}, query.JoinType)
+		}, query.JoinType, query.Dialect)
 		if singleRes != nil {
 			filtered.Paths[i].SQL = singleRes.SQL
 		}
@@ -169,6 +169,7 @@ func GenerateSQLWithStore(ctx context.Context, store dao.GraphStore, req *domain
 			Max:         req.Max,
 			IsDirect:    req.IsDirect,
 			JoinType:    req.JoinType,
+			Dialect:     req.Dialect,
 		})
 		if err != nil {
 			return nil, err
@@ -184,5 +185,5 @@ func GenerateSQLWithStore(ctx context.Context, store dao.GraphStore, req *domain
 		Nodes:     req.Nodes,
 		Relations: req.Relations,
 	}
-	return GenerateSQLFromPathResult(req.StartNode, req.EndNode, pqr, req.JoinType), nil
+	return GenerateSQLWithDialect(req.StartNode, req.EndNode, pqr, req.JoinType, req.Dialect), nil
 }

@@ -1,0 +1,222 @@
+package services
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"songKey/dao/memory"
+	"songKey/domain"
+	"strings"
+	"testing"
+)
+
+func TestParseAndImportRealInitSQL(t *testing.T) {
+	initSQLPath := filepath.Join("..", "..", "docker", "mysql", "init.sql")
+	raw, err := os.ReadFile(initSQLPath)
+	if err != nil {
+		t.Fatalf("read init.sql (%s): %v", initSQLPath, err)
+	}
+
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+
+	res, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: string(raw),
+	})
+	if err != nil {
+		t.Fatalf("ImportDDLWithStore failed: %v", err)
+	}
+	if len(res.SyncedTables) != 7 {
+		t.Fatalf("expected 7 synced tables from init.sql, got %d (%v)", len(res.SyncedTables), res.SyncedTables)
+	}
+
+	// Verify composite PK inference on user_roles.granted_at
+	grantedID := findDemoNodeID(t, store, "user_roles", "granted_at")
+	grantedMatch, _ := store.MatchNode(ctx, &domain.Node{Id: grantedID})
+	if len(grantedMatch.Nodes) == 0 || grantedMatch.Nodes[0].Degree != 2 {
+		t.Fatalf("expected user_roles.granted_at Degree=2 from DDL composite PK, got %+v", grantedMatch.Nodes)
+	}
+
+	// Single start must NOT reach user_roles.granted_at
+	failRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"user_roles.granted_at"},
+		Max:         6,
+	})
+	if err != nil {
+		t.Fatalf("QueryPathWithStore failed: %v", err)
+	}
+	if len(failRes.Paths) != 0 {
+		t.Fatalf("expected 0 paths for single start users.id -> user_roles.granted_at, got %d", len(failRes.Paths))
+	}
+
+	// Dual starts must satisfy degree=2
+	okRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id", "roles.id"},
+		EndFields:   []string{"user_roles.granted_at"},
+		Max:         6,
+	})
+	if err != nil {
+		t.Fatalf("QueryPathWithStore failed: %v", err)
+	}
+	if len(okRes.Paths) != 2 {
+		t.Fatalf("expected 2 paths for dual starts, got %d", len(okRes.Paths))
+	}
+}
+
+func TestParseMySQLDDLEdgeCasesAndInference(t *testing.T) {
+	ddl := `
+-- line comment with ; and (
+# hash comment
+/* block comment CREATE TABLE fake (id INT); */
+CREATE TABLE IF NOT EXISTS ` + "`mydb`" + `.` + "`accounts`" + ` (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT COMMENT '主键(含括号), 逗号',
+  email VARCHAR(128) NOT NULL UNIQUE DEFAULT 'a,b',
+  balance DECIMAL(10, 2) NOT NULL DEFAULT 0.00
+);
+
+CREATE TABLE invoices (
+  id BIGINT PRIMARY KEY,
+  account_id BIGINT NOT NULL COMMENT '关联账户',
+  amount DECIMAL(12,2) NOT NULL
+);
+`
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+
+	res, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL:            ddl,
+		InferRelations: true,
+	})
+	if err != nil {
+		t.Fatalf("ImportDDLWithStore failed: %v", err)
+	}
+	if len(res.SyncedTables) != 2 {
+		t.Fatalf("expected 2 tables, got %d", len(res.SyncedTables))
+	}
+
+	// Verify account_id -> accounts.id inferred FK works in QueryPath
+	qRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"accounts.email"},
+		EndFields:   []string{"invoices.amount"},
+		Max:         6,
+	})
+	if err != nil {
+		t.Fatalf("QueryPathWithStore failed: %v", err)
+	}
+	if len(qRes.Paths) == 0 {
+		t.Fatalf("expected inferred FK path accounts.email -> invoices.amount")
+	}
+
+	// Invalid / empty DDL returns clear error
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: "SELECT 1;"}); err == nil {
+		t.Fatalf("expected error when DDL has no CREATE TABLE")
+	}
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: "   "}); err == nil {
+		t.Fatalf("expected error when DDL is empty")
+	}
+}
+
+func TestSQLDialectsPostgresAndANSI(t *testing.T) {
+	store := memory.NewMemoryStore()
+	ctx := context.Background()
+
+	pgRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id", "roles.id"},
+		EndFields:   []string{"user_roles.granted_at"},
+		Max:         6,
+		JoinType:    "INNER",
+		Dialect:     "postgres",
+	})
+	if err != nil {
+		t.Fatalf("postgres query failed: %v", err)
+	}
+	if pgRes.SQL == nil || pgRes.SQL.Dialect != "postgres" {
+		t.Fatalf("expected dialect postgres, got %+v", pgRes.SQL)
+	}
+	pgSQL := pgRes.SQL.SQL
+	if !strings.Contains(pgSQL, `"users" AS "t0"`) ||
+		!strings.Contains(pgSQL, `INNER JOIN "user_roles" AS "t1"`) ||
+		!strings.Contains(pgSQL, `"t0"."id" = $1`) ||
+		!strings.Contains(pgSQL, `"t2"."id" = $2`) {
+		t.Fatalf("unexpected PostgreSQL output:\n%s", pgSQL)
+	}
+	if strings.Contains(pgSQL, "`") {
+		t.Fatalf("PostgreSQL output must not contain backticks:\n%s", pgSQL)
+	}
+
+	ansiRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"orders.order_no"},
+		Max:         6,
+		Dialect:     "ansi",
+	})
+	if err != nil {
+		t.Fatalf("ansi query failed: %v", err)
+	}
+	ansiSQL := ansiRes.SQL.SQL
+	if ansiRes.SQL.Dialect != "ansi" || !strings.Contains(ansiSQL, `"users" AS "t0"`) || !strings.Contains(ansiSQL, `"t0"."id" = ?`) {
+		t.Fatalf("unexpected ANSI SQL output:\n%s", ansiSQL)
+	}
+}
+
+func TestImpactAnalysisDownstreamUpstreamAndBoth(t *testing.T) {
+	store := memory.NewMemoryStore()
+	ctx := context.Background()
+
+	down, err := AnalyzeImpactWithStore(ctx, store, &domain.ImpactAnalysisRequest{
+		Field:     "users.id",
+		Direction: "downstream",
+		MaxDepth:  3,
+	})
+	if err != nil {
+		t.Fatalf("downstream impact analysis failed: %v", err)
+	}
+	if down.Origin.Label != "users" || down.Origin.DisplayName() != "id" {
+		t.Fatalf("unexpected origin: %+v", down.Origin)
+	}
+	if len(down.ByDepth) == 0 || len(down.ImpactedTables) < 2 {
+		t.Fatalf("expected multi-table downstream impact, got tables=%v byDepth=%d", down.ImpactedTables, len(down.ByDepth))
+	}
+	hasOrders := false
+	for _, tbl := range down.ImpactedTables {
+		if tbl == "orders" {
+			hasOrders = true
+			break
+		}
+	}
+	if !hasOrders {
+		t.Fatalf("expected orders in impacted tables of users.id, got %v", down.ImpactedTables)
+	}
+
+	up, err := AnalyzeImpactWithStore(ctx, store, &domain.ImpactAnalysisRequest{
+		Field:     "categories.name",
+		Direction: "upstream",
+		MaxDepth:  4,
+	})
+	if err != nil {
+		t.Fatalf("upstream impact analysis failed: %v", err)
+	}
+	if len(up.Nodes) <= 1 || len(up.Relations) == 0 {
+		t.Fatalf("expected upstream ancestors for categories.name, got nodes=%d rels=%d", len(up.Nodes), len(up.Relations))
+	}
+
+	both, err := AnalyzeImpactWithStore(ctx, store, &domain.ImpactAnalysisRequest{
+		Field:     "orders.id",
+		Direction: "both",
+		MaxDepth:  2,
+	})
+	if err != nil {
+		t.Fatalf("both impact analysis failed: %v", err)
+	}
+	if len(both.Nodes) <= 2 {
+		t.Fatalf("expected bidirectional impact nodes around orders.id, got %d", len(both.Nodes))
+	}
+
+	if _, err := AnalyzeImpactWithStore(ctx, store, &domain.ImpactAnalysisRequest{
+		Field:     "users.id",
+		Direction: "sideways",
+	}); err == nil {
+		t.Fatalf("expected error on invalid impact direction")
+	}
+}

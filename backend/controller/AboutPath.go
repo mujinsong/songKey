@@ -50,3 +50,17 @@ func (h *Handler) GenerateSQL(ctx context.Context, c *app.RequestContext) {
 	}
 	respondOK(c, "success", utils.H{"result": sqlRes})
 }
+
+func (h *Handler) ImpactAnalysis(ctx context.Context, c *app.RequestContext) {
+	req := &domain.ImpactAnalysisRequest{}
+	if err := c.BindJSON(req); err != nil {
+		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "bind error: "+err.Error())
+		return
+	}
+	res, err := services.AnalyzeImpactWithStore(ctx, h.Graph, req)
+	if err != nil {
+		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
+		return
+	}
+	respondOK(c, "success", utils.H{"result": res})
+}

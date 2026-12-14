@@ -38,7 +38,8 @@
       <nav class="tabs" role="tablist">
         <button class="tab active" data-tab="path">路径 &amp; SQL</button>
         <button class="tab" data-tab="crud">节点 &amp; 关系</button>
-        <button class="tab" data-tab="rds">MySQL 同步</button>
+        <button class="tab" data-tab="rds">MySQL</button>
+        <button class="tab" data-tab="ddl">DDL 导入</button>
       </nav>
 
       <!-- Tab 1: Path Query & SQL -->
@@ -77,7 +78,7 @@
             </select>
           </div>
 
-          <div class="form-row-3">
+          <div class="form-row-2">
             <div class="field-group">
               <label for="input-min-hops">最小跳数</label>
               <input type="number" id="input-min-hops" class="input" value="1" min="1" max="15" />
@@ -86,11 +87,21 @@
               <label for="input-max-hops">最大跳数</label>
               <input type="number" id="input-max-hops" class="input" value="8" min="1" max="15" />
             </div>
+          </div>
+          <div class="form-row-2">
             <div class="field-group">
               <label for="select-join-type">JOIN 类型</label>
               <select id="select-join-type" class="input">
                 <option value="LEFT">LEFT JOIN</option>
                 <option value="INNER">INNER JOIN</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="select-dialect">SQL 方言</label>
+              <select id="select-dialect" class="input">
+                <option value="mysql">MySQL (`a`, ?)</option>
+                <option value="postgres">PostgreSQL ("a", $1)</option>
+                <option value="ansi">ANSI SQL ("a", ?)</option>
               </select>
             </div>
           </div>
@@ -236,6 +247,35 @@
           </div>
         </div>
       </section>
+
+      <!-- Tab 4: SQL DDL Import -->
+      <section class="tab-content" id="tab-ddl">
+        <div class="section-block">
+          <div class="section-head">
+            <span>粘贴 CREATE TABLE DDL</span>
+            <button class="btn-link" id="btn-fill-sample-ddl">填入示例</button>
+          </div>
+          <div class="field-group">
+            <textarea id="ddl-input" class="input textarea" rows="11" placeholder="CREATE TABLE users (...);&#10;CREATE TABLE orders (...);"></textarea>
+          </div>
+          <label class="checkbox-label">
+            <input type="checkbox" id="ddl-opt-fk" checked />
+            <span>解析 FOREIGN KEY 约束 (FK)</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="ddl-opt-intra" checked />
+            <span>生成表内字段连通 (SAME_TABLE)</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="ddl-opt-infer" />
+            <span>按 *_id 规则推断逻辑外键 (INFERRED_FK)</span>
+          </label>
+          <button class="btn btn-primary btn-full" id="btn-import-ddl" style="margin-top: 8px;">
+            解析 DDL 并导入图谱
+          </button>
+          <div id="ddl-result-box" class="hint-box" style="display:none;"></div>
+        </div>
+      </section>
     </aside>
 
     <!-- Center Interactive Graph Canvas -->
@@ -246,6 +286,7 @@
           <button class="btn btn-xs" id="btn-relayout">重新布局</button>
           <button class="btn btn-xs" id="btn-zoom-in">放大</button>
           <button class="btn btn-xs" id="btn-zoom-out">缩小</button>
+          <button class="btn btn-xs" id="btn-export-svg">导出 SVG</button>
           <label class="checkbox-label compact">
             <input type="checkbox" id="toggle-same-table" checked />
             <span>显示表内连线</span>
@@ -279,7 +320,10 @@
           <button class="btn btn-xs btn-amber" id="btn-insp-add-end">+ 设为终点</button>
           <button class="btn btn-xs" id="btn-insp-rel-from">连线起点</button>
           <button class="btn btn-xs" id="btn-insp-rel-to">连线终点</button>
+          <button class="btn btn-xs btn-cyan" id="btn-insp-impact-down">下游影响</button>
+          <button class="btn btn-xs btn-cyan" id="btn-insp-impact-up">上游溯源</button>
         </div>
+        <div id="impact-summary-box" class="hint-box" style="display:none;margin-bottom:10px;"></div>
         <form id="form-edit-node" class="stack-form">
           <input type="hidden" id="edit-node-id" />
           <div class="field-group">

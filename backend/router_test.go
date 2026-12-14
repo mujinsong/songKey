@@ -290,4 +290,45 @@ func TestAllHTTPEndpointsWithMemoryStore(t *testing.T) {
 	if int(impObj["imported_nodes"].(float64)) == 0 || int(impObj["imported_relations"].(float64)) == 0 {
 		t.Fatalf("expected non-zero imported nodes and relations, got %+v", impObj)
 	}
+
+	// 8. DDL Import, Impact Analysis, & PostgreSQL Dialect SQL
+	ddlStore := memory.NewEmptyMemoryStore()
+	ddlSrv := NewServer(&Dependencies{
+		Config: &config.Config{StorageMode: config.StorageModeMemory, ServerAddr: ":0"},
+		Graph:  ddlStore,
+		RDS:    ddlStore,
+	})
+	code, ddlResp := performJSON(t, ddlSrv, http.MethodPost, "/importDdl", map[string]any{
+		"ddl": `
+			CREATE TABLE customers (id BIGINT PRIMARY KEY, email VARCHAR(128) UNIQUE);
+			CREATE TABLE contracts (id BIGINT PRIMARY KEY, customer_id BIGINT NOT NULL, title VARCHAR(64), FOREIGN KEY (customer_id) REFERENCES customers(id));
+		`,
+	})
+	if code != 200 || len(ddlResp["attach"].(map[string]any)["result"].(map[string]any)["synced_tables"].([]any)) != 2 {
+		t.Fatalf("importDdl failed: code=%d body=%+v", code, ddlResp)
+	}
+
+	code, pgPathResp := performJSON(t, ddlSrv, http.MethodPost, "/queryPath", map[string]any{
+		"start_fields": []string{"customers.email"},
+		"end_fields":   []string{"contracts.title"},
+		"max":          6,
+		"dialect":      "postgres",
+	})
+	pgSQL := pgPathResp["attach"].(map[string]any)["result"].(map[string]any)["sql"].(map[string]any)["sql"].(string)
+	if code != 200 || !strings.Contains(pgSQL, `"customers" AS "t0"`) || !strings.Contains(pgSQL, "$1") {
+		t.Fatalf("postgres queryPath failed: code=%d sql=%s", code, pgSQL)
+	}
+
+	code, impactResp := performJSON(t, srv, http.MethodPost, "/impactAnalysis", map[string]any{
+		"field":     "users.id",
+		"direction": "downstream",
+		"max_depth": 3,
+	})
+	if code != 200 {
+		t.Fatalf("impactAnalysis failed: code=%d body=%+v", code, impactResp)
+	}
+	impResObj := impactResp["attach"].(map[string]any)["result"].(map[string]any)
+	if len(impResObj["impacted_tables"].([]any)) < 2 || len(impResObj["by_depth"].([]any)) == 0 {
+		t.Fatalf("unexpected impactAnalysis result: %+v", impResObj)
+	}
 }

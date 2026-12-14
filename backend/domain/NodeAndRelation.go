@@ -205,6 +205,7 @@ type RelationQuery struct {
 	StartFields []string `json:"start_fields,omitempty"`
 	EndFields   []string `json:"end_fields,omitempty"`
 	JoinType    string   `json:"join_type,omitempty"`
+	Dialect     string   `json:"dialect,omitempty"`
 	Limit       int      `json:"limit,omitempty"`
 }
 
@@ -243,6 +244,7 @@ type SQLResult struct {
 	Steps    []string `json:"steps"`
 	Tables   []string `json:"tables"`
 	JoinType string   `json:"join_type"`
+	Dialect  string   `json:"dialect,omitempty"`
 	Warnings []string `json:"warnings,omitempty"`
 }
 
@@ -282,8 +284,43 @@ type GenerateSQLRequest struct {
 	Max         int        `json:"max"`
 	IsDirect    bool       `json:"is_direct"`
 	JoinType    string     `json:"join_type"`
+	Dialect     string     `json:"dialect,omitempty"`
 	Nodes       []Node     `json:"nodes"`
 	Relations   []Relation `json:"relations"`
+}
+
+// ImportDDLRequest configures parsing SQL DDL (CREATE TABLE ...) and importing it into the graph.
+type ImportDDLRequest struct {
+	DDL               string `json:"ddl"`
+	ImportForeignKeys *bool  `json:"import_foreign_keys,omitempty"`
+	LinkTableFields   *bool  `json:"link_table_fields,omitempty"`
+	InferRelations    bool   `json:"infer_relations"`
+}
+
+// ImpactAnalysisRequest configures upstream/downstream field impact tracing.
+type ImpactAnalysisRequest struct {
+	NodeID           *int64 `json:"node_id,omitempty"`
+	Field            string `json:"field,omitempty"`
+	Direction        string `json:"direction,omitempty"`
+	MaxDepth         int    `json:"max_depth,omitempty"`
+	IncludeSameTable *bool  `json:"include_same_table,omitempty"`
+}
+
+// ImpactDepthGroup groups impacted nodes by hop distance from the origin node.
+type ImpactDepthGroup struct {
+	Depth int    `json:"depth"`
+	Nodes []Node `json:"nodes"`
+}
+
+// ImpactAnalysisResult contains all nodes, edges, and tables affected by a field change.
+type ImpactAnalysisResult struct {
+	Origin         Node               `json:"origin"`
+	Direction      string             `json:"direction"`
+	MaxDepth       int                `json:"max_depth"`
+	ImpactedTables []string           `json:"impacted_tables"`
+	Nodes          []Node             `json:"nodes"`
+	Relations      []Relation         `json:"relations"`
+	ByDepth        []ImpactDepthGroup `json:"by_depth"`
 }
 
 // DeleteRelationsRequest supports deleting relationships by ID list or relation descriptors.

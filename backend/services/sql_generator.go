@@ -15,7 +15,22 @@ func normalizeJoinType(raw string) (keyword string, sqlClause string) {
 	return "LEFT", "LEFT JOIN"
 }
 
-func quoteIdent(ident string) string {
+func normalizeDialect(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "postgres", "postgresql", "pg":
+		return "postgres"
+	case "ansi", "standard":
+		return "ansi"
+	default:
+		return "mysql"
+	}
+}
+
+func quoteIdentForDialect(ident, dialect string) string {
+	if dialect == "postgres" || dialect == "ansi" {
+		clean := strings.ReplaceAll(ident, `"`, `""`)
+		return `"` + clean + `"`
+	}
 	clean := strings.ReplaceAll(ident, "`", "``")
 	return "`" + clean + "`"
 }
@@ -113,12 +128,23 @@ func SelectMinimalCoveringPaths(startIDs []int64, paths []domain.PathDetail) []d
 	return out
 }
 
-// GenerateSQLFromPathResult synthesizes an executable SQL SELECT/JOIN query and explanation steps
+// GenerateSQLFromPathResult synthesizes an executable MySQL SELECT/JOIN query and explanation steps
 // from validated graph paths (or fallback nodes/relations).
 func GenerateSQLFromPathResult(startIDs, endIDs []int64, res *domain.PathQueryResult, joinType string) *domain.SQLResult {
+	return GenerateSQLWithDialect(startIDs, endIDs, res, joinType, "mysql")
+}
+
+// GenerateSQLWithDialect synthesizes a dialect-aware (mysql, postgres, ansi) SELECT/JOIN query
+// and explanation steps from validated graph paths.
+func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResult, joinType, dialect string) *domain.SQLResult {
 	joinKind, joinClause := normalizeJoinType(joinType)
+	sqlDialect := normalizeDialect(dialect)
+	quote := func(ident string) string {
+		return quoteIdentForDialect(ident, sqlDialect)
+	}
 	out := &domain.SQLResult{
 		JoinType: joinKind,
+		Dialect:  sqlDialect,
 		Steps:    make([]string, 0),
 		Tables:   make([]string, 0),
 	}
@@ -399,16 +425,16 @@ func GenerateSQLFromPathResult(startIDs, endIDs []int64, res *domain.PathQueryRe
 	}
 
 	var sqlBuilder strings.Builder
-	selectExprs := buildSelectColumns(endIDs, res, nodeMap, nodeInstanceKey, keyToAlias, instances)
+	selectExprs := buildSelectColumns(endIDs, res, nodeMap, nodeInstanceKey, keyToAlias, instances, quote)
 	sqlBuilder.WriteString("SELECT ")
 	sqlBuilder.WriteString(strings.Join(selectExprs, ", "))
 	sqlBuilder.WriteString("\nFROM ")
-	sqlBuilder.WriteString(fmt.Sprintf("%s AS %s", quoteIdent(instanceTable[rootKey]), quoteIdent(keyToAlias[rootKey])))
+	sqlBuilder.WriteString(fmt.Sprintf("%s AS %s", quote(instanceTable[rootKey]), quote(keyToAlias[rootKey])))
 
 	for _, pj := range planned {
 		if pj.isCross {
 			tbl := instanceTable[pj.newKey]
-			sqlBuilder.WriteString(fmt.Sprintf("\nCROSS JOIN %s AS %s", quoteIdent(tbl), quoteIdent(keyToAlias[pj.newKey])))
+			sqlBuilder.WriteString(fmt.Sprintf("\nCROSS JOIN %s AS %s", quote(tbl), quote(keyToAlias[pj.newKey])))
 			out.Warnings = append(out.Warnings, fmt.Sprintf("表 %s 与主路径缺少直接连接边，已生成 CROSS JOIN", tbl))
 			continue
 		}
@@ -416,15 +442,15 @@ func GenerateSQLFromPathResult(startIDs, endIDs []int64, res *domain.PathQueryRe
 		for _, cand := range pj.conds {
 			onConds = append(onConds, fmt.Sprintf(
 				"%s.%s = %s.%s",
-				quoteIdent(keyToAlias[cand.leftAlias]), quoteIdent(cand.leftCol),
-				quoteIdent(keyToAlias[cand.rightAlias]), quoteIdent(cand.rightCol),
+				quote(keyToAlias[cand.leftAlias]), quote(cand.leftCol),
+				quote(keyToAlias[cand.rightAlias]), quote(cand.rightCol),
 			))
 		}
 		sqlBuilder.WriteString(fmt.Sprintf(
 			"\n%s %s AS %s ON %s",
 			joinClause,
-			quoteIdent(instanceTable[pj.newKey]),
-			quoteIdent(keyToAlias[pj.newKey]),
+			quote(instanceTable[pj.newKey]),
+			quote(keyToAlias[pj.newKey]),
 			strings.Join(onConds, " AND "),
 		))
 	}
@@ -438,8 +464,8 @@ func GenerateSQLFromPathResult(startIDs, endIDs []int64, res *domain.PathQueryRe
 		if joined[edge.leftAlias] && joined[edge.rightAlias] {
 			extraWhere = append(extraWhere, fmt.Sprintf(
 				"%s.%s = %s.%s",
-				quoteIdent(keyToAlias[edge.leftAlias]), quoteIdent(edge.leftCol),
-				quoteIdent(keyToAlias[edge.rightAlias]), quoteIdent(edge.rightCol),
+				quote(keyToAlias[edge.leftAlias]), quote(edge.leftCol),
+				quote(keyToAlias[edge.rightAlias]), quote(edge.rightCol),
 			))
 		}
 	}
@@ -447,6 +473,7 @@ func GenerateSQLFromPathResult(startIDs, endIDs []int64, res *domain.PathQueryRe
 	// Build WHERE conditions from startIDs
 	whereConds := make([]string, 0, len(startIDs)+len(extraWhere))
 	whereSeen := make(map[string]bool)
+	paramIdx := 0
 	for _, sid := range startIDs {
 		nd, ok := nodeMap[sid]
 		if !ok {
@@ -461,11 +488,17 @@ func GenerateSQLFromPathResult(startIDs, endIDs []int64, res *domain.PathQueryRe
 		if col == "" {
 			col = "id"
 		}
-		cond := fmt.Sprintf("%s.%s = ?", quoteIdent(alias), quoteIdent(col))
-		if !whereSeen[cond] {
-			whereSeen[cond] = true
-			whereConds = append(whereConds, cond)
+		exprLHS := fmt.Sprintf("%s.%s", quote(alias), quote(col))
+		if whereSeen[exprLHS] {
+			continue
 		}
+		whereSeen[exprLHS] = true
+		placeholder := "?"
+		if sqlDialect == "postgres" {
+			paramIdx++
+			placeholder = fmt.Sprintf("$%d", paramIdx)
+		}
+		whereConds = append(whereConds, fmt.Sprintf("%s = %s", exprLHS, placeholder))
 	}
 	for _, ew := range extraWhere {
 		if !whereSeen[ew] {
@@ -491,6 +524,7 @@ func buildSelectColumns(
 	nodeInstanceKey map[int64]string,
 	keyToAlias map[string]string,
 	instances []tableInstance,
+	quote func(string) string,
 ) []string {
 	targets := make([]domain.Node, 0)
 	targetSeen := make(map[int64]bool)
@@ -513,7 +547,7 @@ func buildSelectColumns(
 		}
 	}
 	if len(targets) == 0 {
-		return []string{fmt.Sprintf("%s.*", quoteIdent(instances[len(instances)-1].alias))}
+		return []string{fmt.Sprintf("%s.*", quote(instances[len(instances)-1].alias))}
 	}
 
 	// Count duplicate column names to decide whether to emit AS alias
@@ -539,9 +573,9 @@ func buildSelectColumns(
 		if col == "" {
 			col = "id"
 		}
-		expr := fmt.Sprintf("%s.%s", quoteIdent(alias), quoteIdent(col))
+		expr := fmt.Sprintf("%s.%s", quote(alias), quote(col))
 		if colCount[col] > 1 && nd.Label != "" {
-			expr = fmt.Sprintf("%s AS %s", expr, quoteIdent(nd.Label+"_"+col))
+			expr = fmt.Sprintf("%s AS %s", expr, quote(nd.Label+"_"+col))
 		}
 		if !exprSeen[expr] {
 			exprSeen[expr] = true
@@ -549,7 +583,7 @@ func buildSelectColumns(
 		}
 	}
 	if len(exprs) == 0 {
-		return []string{fmt.Sprintf("%s.*", quoteIdent(instances[len(instances)-1].alias))}
+		return []string{fmt.Sprintf("%s.*", quote(instances[len(instances)-1].alias))}
 	}
 	return exprs
 }
