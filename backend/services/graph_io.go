@@ -1,0 +1,151 @@
+package services
+
+import (
+	"context"
+	"fmt"
+	"songKey/dao"
+	"songKey/domain"
+	"songKey/myUtils"
+	"strings"
+	"time"
+)
+
+// GetGraphFilteredWithStore returns the full graph, or a table-filtered subgraph when label is non-empty.
+func GetGraphFilteredWithStore(ctx context.Context, store dao.GraphStore, label string) (*domain.Result, error) {
+	if store == nil {
+		return nil, fmt.Errorf("graph store is not initialized")
+	}
+	res, err := store.GetAllGraph(ctx)
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(label)
+	if trimmed == "" {
+		return res, nil
+	}
+	if err := myUtils.ValidateIdentifier(trimmed); err != nil {
+		return nil, err
+	}
+
+	nodeInLabel := make(map[int64]bool)
+	filteredNodes := make([]domain.Node, 0)
+	for _, n := range res.Nodes {
+		if n.Label == trimmed {
+			nodeInLabel[n.Id] = true
+			filteredNodes = append(filteredNodes, n)
+		}
+	}
+
+	filteredRels := make([]domain.Relation, 0)
+	for _, r := range res.Relations {
+		fromMatch := r.FromNode != nil && (r.FromNode.Label == trimmed || nodeInLabel[r.FromNode.Id])
+		toMatch := r.ToNode != nil && (r.ToNode.Label == trimmed || nodeInLabel[r.ToNode.Id])
+		if fromMatch || toMatch {
+			filteredRels = append(filteredRels, r)
+		}
+	}
+
+	return &domain.Result{
+		Nodes:     filteredNodes,
+		Relations: filteredRels,
+	}, nil
+}
+
+// ExportGraphWithStore exports all nodes and relations as a portable GraphSnapshot.
+func ExportGraphWithStore(ctx context.Context, store dao.GraphStore) (*domain.GraphSnapshot, error) {
+	if store == nil {
+		return nil, fmt.Errorf("graph store is not initialized")
+	}
+	res, err := store.GetAllGraph(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &domain.GraphSnapshot{
+		Version:    "1.0",
+		ExportedAt: time.Now().UTC().Format(time.RFC3339),
+		Nodes:      res.Nodes,
+		Relations:  res.Relations,
+	}, nil
+}
+
+// ImportGraphWithStore idempotently merges a GraphSnapshot into store, remapping old node IDs to target IDs.
+func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *domain.GraphSnapshot) (*domain.ImportGraphResult, error) {
+	if store == nil {
+		return nil, fmt.Errorf("graph store is not initialized")
+	}
+	if snapshot == nil {
+		return nil, fmt.Errorf("graph snapshot is required")
+	}
+
+	oldToNewID := make(map[int64]int64, len(snapshot.Nodes))
+	keyToNewID := make(map[string]int64, len(snapshot.Nodes))
+	importedNodes := make([]domain.Node, 0, len(snapshot.Nodes))
+
+	for _, nd := range snapshot.Nodes {
+		nd.Normalize()
+		if nd.Label == "" {
+			return nil, fmt.Errorf("imported node (id=%d) is missing label", nd.Id)
+		}
+		if nd.DisplayName() == "" {
+			nd.Name = fmt.Sprintf("field_%d", nd.Id)
+			nd.Normalize()
+		}
+		merged, err := store.MergeFieldNode(ctx, &nd)
+		if err != nil {
+			return nil, fmt.Errorf("merge node %s.%s: %w", nd.Label, nd.DisplayName(), err)
+		}
+		if nd.Id >= 0 {
+			oldToNewID[nd.Id] = merged.Id
+		}
+		keyToNewID[nd.Label+"."+nd.DisplayName()] = merged.Id
+		importedNodes = append(importedNodes, *merged)
+	}
+
+	resolveEndpoint := func(ep *domain.Node) (int64, bool) {
+		if ep == nil {
+			return -1, false
+		}
+		if ep.Id >= 0 {
+			if newID, ok := oldToNewID[ep.Id]; ok {
+				return newID, true
+			}
+		}
+		if ep.Label != "" {
+			ep.Normalize()
+			if ep.DisplayName() != "" {
+				if newID, ok := keyToNewID[ep.Label+"."+ep.DisplayName()]; ok {
+					return newID, true
+				}
+			}
+		}
+		return -1, false
+	}
+
+	importedRels := make([]domain.Relation, 0, len(snapshot.Relations))
+	skipped := 0
+	for _, rel := range snapshot.Relations {
+		fromID, okFrom := resolveEndpoint(rel.FromNode)
+		toID, okTo := resolveEndpoint(rel.ToNode)
+		if !okFrom || !okTo {
+			skipped++
+			continue
+		}
+		relType := strings.TrimSpace(rel.Type)
+		if relType == "" {
+			relType = "FK"
+		}
+		mergedRel, err := store.MergeRelation(ctx, fromID, toID, relType, rel.Properties, rel.ToNodeIsUnique)
+		if err != nil {
+			return nil, fmt.Errorf("merge relation (%d)-[%s]->(%d): %w", fromID, relType, toID, err)
+		}
+		importedRels = append(importedRels, *mergedRel)
+	}
+
+	return &domain.ImportGraphResult{
+		ImportedNodes:     len(importedNodes),
+		ImportedRelations: len(importedRels),
+		SkippedRelations:  skipped,
+		Nodes:             importedNodes,
+		Relations:         importedRels,
+	}, nil
+}

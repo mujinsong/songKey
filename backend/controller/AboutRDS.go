@@ -2,61 +2,99 @@ package controller
 
 import (
 	"context"
+	"log"
+	"songKey/constants"
+	"songKey/domain"
+	"songKey/services"
+	"strings"
+
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/common/utils"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
-	"log"
-	"songKey/contants"
-	"songKey/dao/rds"
-	"songKey/domain"
-	"songKey/global"
-	"songKey/services"
 )
 
 func GetTableMes(ctx context.Context, c *app.RequestContext) {
-	tableMes := rds.GetTableMes()
-	c.JSON(consts.StatusOK, domain.Response{
-		StatusCode: consts.StatusOK,
-		StatusMsg:  "done",
-		Attach:     utils.H{"result": tableMes},
-	})
+	defaultHandler().GetTableMes(ctx, c)
 }
 
 func GetFieldMes(ctx context.Context, c *app.RequestContext) {
-	tables := make([]string, 1)
-	err := c.BindJSON(&tables)
-	if err != nil {
-		log.Println("GetFieldMes-bind-err:", err)
-		c.JSON(consts.StatusOK, domain.Response{StatusCode: contants.INVALID_PARAMS, StatusMsg: "传参错误，bind解析失败"})
-		return
-	}
-	result := services.GetFieldMes(tables)
-	c.JSON(consts.StatusOK, domain.Response{
-		StatusCode: consts.StatusOK,
-		StatusMsg:  "done",
-		Attach:     utils.H{"result": result},
-	})
+	defaultHandler().GetFieldMes(ctx, c)
 }
 
 func ChangeRdsDb(ctx context.Context, c *app.RequestContext) {
-	name := c.Query("dbName")
-	if name == "" {
-		log.Println("get param error")
-		c.JSON(consts.StatusOK, domain.Response{StatusCode: contants.ERROR, StatusMsg: "dbName is nil"})
+	defaultHandler().ChangeRdsDb(ctx, c)
+}
+
+func (h *Handler) GetTableMes(ctx context.Context, c *app.RequestContext) {
+	if h.RDS == nil {
+		respondErr(c, consts.StatusServiceUnavailable, constants.ERROR_DATABASE, "rds store is not initialized")
 		return
 	}
-	log.Println("Now DB is", global.RdsDbName, "wanna change to", name)
-	db, err := rds.ChangeDb(name)
+	tableMes, err := h.RDS.GetTables(ctx)
 	if err != nil {
-		log.Println("change dbName error")
-		c.JSON(consts.StatusOK, domain.Response{StatusCode: contants.ERROR, StatusMsg: "传参错误"})
+		log.Println("GetTableMes-err:", err)
+		respondErr(c, consts.StatusInternalServerError, constants.ERROR_DATABASE, err.Error())
 		return
 	}
-	if !db {
-		log.Println("change dbName fail")
-		c.JSON(consts.StatusOK, domain.Response{StatusCode: contants.ERROR, StatusMsg: "fail"})
+	respondOK(c, "done", utils.H{
+		"result":   tableMes,
+		"database": h.RDS.CurrentDB(),
+	})
+}
+
+func (h *Handler) GetFieldMes(ctx context.Context, c *app.RequestContext) {
+	if h.RDS == nil {
+		respondErr(c, consts.StatusServiceUnavailable, constants.ERROR_DATABASE, "rds store is not initialized")
 		return
 	}
-	log.Println("changed DB to", global.RdsDbName)
-	c.JSON(consts.StatusOK, domain.Response{StatusCode: contants.SUCCESS, StatusMsg: "ok", Attach: utils.H{"result": global.RdsDbName}})
+	var tables []string
+	if err := c.BindJSON(&tables); err != nil {
+		log.Println("GetFieldMes-bind-err:", err)
+		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "传参错误，bind解析失败")
+		return
+	}
+	result, err := services.GetFieldMesWithStore(ctx, h.RDS, tables)
+	if err != nil {
+		log.Println("GetFieldMes-err:", err)
+		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
+		return
+	}
+	respondOK(c, "done", utils.H{"result": result})
+}
+
+func (h *Handler) ChangeRdsDb(ctx context.Context, c *app.RequestContext) {
+	if h.RDS == nil {
+		respondErr(c, consts.StatusServiceUnavailable, constants.ERROR_DATABASE, "rds store is not initialized")
+		return
+	}
+	name := strings.TrimSpace(c.Query("dbName"))
+	if name == "" {
+		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "dbName is required")
+		return
+	}
+	log.Println("Now DB is", h.RDS.CurrentDB(), "changing to", name)
+	if err := h.RDS.ChangeDB(ctx, name); err != nil {
+		log.Println("change dbName error:", err)
+		respondErr(c, consts.StatusBadRequest, constants.ERROR_DATABASE, err.Error())
+		return
+	}
+	log.Println("changed DB to", h.RDS.CurrentDB())
+	respondOK(c, "ok", utils.H{"result": h.RDS.CurrentDB()})
+}
+
+func (h *Handler) SyncRdsToGraph(ctx context.Context, c *app.RequestContext) {
+	req := &domain.SyncRDSRequest{}
+	if body, _ := c.Body(); len(strings.TrimSpace(string(body))) > 0 {
+		if err := c.BindJSON(req); err != nil {
+			respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "传参错误，bind解析失败: "+err.Error())
+			return
+		}
+	}
+	res, err := services.SyncRDSToGraphWithStore(ctx, h.RDS, h.Graph, req)
+	if err != nil {
+		log.Println("SyncRdsToGraph-err:", err)
+		respondErr(c, consts.StatusBadRequest, constants.ERROR_DATABASE, err.Error())
+		return
+	}
+	respondOK(c, "success", utils.H{"result": res})
 }

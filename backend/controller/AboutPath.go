@@ -2,32 +2,51 @@ package controller
 
 import (
 	"context"
+	"log"
+	"songKey/constants"
+	"songKey/domain"
+	"songKey/services"
+
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/common/utils"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
-	"log"
-	"songKey/contants"
-	"songKey/domain"
-	"songKey/services"
 )
 
 func QueryPath(ctx context.Context, c *app.RequestContext) {
+	defaultHandler().QueryPath(ctx, c)
+}
+
+func (h *Handler) QueryPath(ctx context.Context, c *app.RequestContext) {
 	query := domain.NewRelationQuery()
-	err := c.BindJSON(query)
-	if err != nil {
+	if err := c.BindJSON(query); err != nil {
 		log.Println("controller-QueryPath-bindErr:", err)
-		c.JSON(consts.StatusAccepted, domain.Response{StatusCode: contants.INVALID_PARAMS, StatusMsg: "bind error"})
+		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "bind error: "+err.Error())
 		return
 	}
-	result, err := services.QueryPath(query)
+	if (len(query.StartNode) == 0 && len(query.StartFields) == 0) ||
+		(len(query.EndNode) == 0 && len(query.EndFields) == 0) {
+		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "start_node/start_fields and end_node/end_fields must both be non-empty")
+		return
+	}
+	result, err := services.QueryPathWithStore(ctx, h.Graph, query)
 	if err != nil {
 		log.Println("controller-QueryPath-error:", err)
-		c.JSON(consts.StatusAccepted, domain.Response{
-			StatusCode: contants.ERROR,
-			StatusMsg:  err.Error(),
-		})
+		respondErr(c, consts.StatusBadRequest, constants.ERROR, err.Error())
 		return
 	}
-	c.JSON(consts.StatusOK, domain.Response{StatusCode: contants.SUCCESS, Attach: utils.H{"result": result}})
-	return
+	respondOK(c, "success", utils.H{"result": result})
+}
+
+func (h *Handler) GenerateSQL(ctx context.Context, c *app.RequestContext) {
+	req := &domain.GenerateSQLRequest{}
+	if err := c.BindJSON(req); err != nil {
+		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "bind error: "+err.Error())
+		return
+	}
+	sqlRes, err := services.GenerateSQLWithStore(ctx, h.Graph, req)
+	if err != nil {
+		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
+		return
+	}
+	respondOK(c, "success", utils.H{"result": sqlRes})
 }

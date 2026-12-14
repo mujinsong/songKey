@@ -1,18 +1,34 @@
 package rds
 
 import (
+	"context"
+	"log"
 	"songKey/domain"
 	"songKey/global"
 )
 
+// GetFieldMes returns column metadata for tableName via parameterized information_schema query.
 func GetFieldMes(tableName string) []domain.FieldInfo {
-	var fieldInfo []domain.FieldInfo
-	global.RdsDb.Raw("desc " + tableName).Scan(&fieldInfo)
-	return fieldInfo
+	if global.RDS == nil {
+		return nil
+	}
+	fields, err := global.RDS.GetFields(context.Background(), tableName)
+	if err != nil {
+		log.Println("GetFieldMes error:", err)
+		return nil
+	}
+	return fields
 }
 
+// GetTableMes returns table names in the active RDS database.
 func GetTableMes() []string {
-	tableInfo := make([]string, 0)
-	global.RdsDb.Raw("show tables").Scan(&tableInfo)
-	return tableInfo
+	if global.RDS == nil {
+		return []string{}
+	}
+	tables, err := global.RDS.GetTables(context.Background())
+	if err != nil {
+		log.Println("GetTableMes error:", err)
+		return []string{}
+	}
+	return tables
 }

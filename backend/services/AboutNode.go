@@ -1,54 +1,77 @@
 package services
 
 import (
+	"context"
 	"fmt"
-	"log"
-	"songKey/dao/graph"
+	"songKey/dao"
 	"songKey/domain"
+	"songKey/global"
 )
 
+// CreateNode creates a graph node using global.Graph.
 func CreateNode(node *domain.Node) (*domain.Result, error) {
-	cy := graph.CypherStruct{}
-	cypher := cy.CreateNode(node).ReturnNode().GetFinalCypher()
-	log.Println("service-createNode:" + cypher)
-	res, err := cy.Result()
-	return res, err
+	return CreateNodeWithStore(context.Background(), global.Graph, node)
 }
 
+// CreateNodeWithStore creates a graph node via the supplied GraphStore.
+func CreateNodeWithStore(ctx context.Context, store dao.GraphStore, node *domain.Node) (*domain.Result, error) {
+	if store == nil {
+		return nil, fmt.Errorf("graph store is not initialized")
+	}
+	return store.CreateNode(ctx, node)
+}
+
+// SetNode updates a graph node using global.Graph.
 func SetNode(node *domain.Node) (*domain.Result, error) {
-	cy := graph.CypherStruct{}
-	cypher := cy.MatchNode(node).Set("n0", node, []string{"all"}).WhereAnd("n0", node, []string{"id"}).ReturnNode().GetFinalCypher()
-	log.Println("service-SetNode: " + cypher)
-	result, err := cy.Result()
-	if err != nil {
-		log.Println("service-setNode-err:", err)
-		return nil, err
-	}
-	return result, err
-}
-func MatchNode(node *domain.Node) (*domain.Result, error) {
-	cy := graph.CypherStruct{}
-	cypher := cy.MatchNode(node).WhereAnd("n0", node, []string{"all"}).ReturnNode().GetFinalCypher()
-	log.Println("service-MatchNode: " + cypher)
-	result, err := cy.Result()
-	if err != nil {
-		log.Println("service-MatchNode-err:", err)
-		return nil, err
-	}
-	return result, err
+	return SetNodeWithStore(context.Background(), global.Graph, node)
 }
 
+// SetNodeWithStore updates a graph node via the supplied GraphStore.
+func SetNodeWithStore(ctx context.Context, store dao.GraphStore, node *domain.Node) (*domain.Result, error) {
+	if store == nil {
+		return nil, fmt.Errorf("graph store is not initialized")
+	}
+	return store.SetNode(ctx, node)
+}
+
+// MatchNode finds matching nodes using global.Graph.
+func MatchNode(node *domain.Node) (*domain.Result, error) {
+	return MatchNodeWithStore(context.Background(), global.Graph, node)
+}
+
+// MatchNodeWithStore finds matching nodes via the supplied GraphStore.
+func MatchNodeWithStore(ctx context.Context, store dao.GraphStore, node *domain.Node) (*domain.Result, error) {
+	if store == nil {
+		return nil, fmt.Errorf("graph store is not initialized")
+	}
+	return store.MatchNode(ctx, node)
+}
+
+// DeleteNode deletes matching nodes (and their incident relations) using global.Graph.
 func DeleteNode(nodes []*domain.Node) (*domain.Result, error) {
-	cy := graph.CypherStruct{}
-	for i, node := range nodes {
-		cy.MatchNode(node).WhereAnd(fmt.Sprintf("n%d", i), node, []string{"all"}).Delete(fmt.Sprintf("n%d", i))
+	return DeleteNodesWithStore(context.Background(), global.Graph, nodes)
+}
+
+// DeleteNodesWithStore deletes matching nodes via the supplied GraphStore.
+func DeleteNodesWithStore(ctx context.Context, store dao.GraphStore, nodes []*domain.Node) (*domain.Result, error) {
+	if store == nil {
+		return nil, fmt.Errorf("graph store is not initialized")
 	}
-	cypher := cy.ReturnAll().GetFinalCypher()
-	log.Println("service-MatchNode: " + cypher)
-	result, err := cy.Result()
-	if err != nil {
-		log.Println("service-DeleteNodes-err:", err)
-		return nil, err
+	if len(nodes) == 0 {
+		return nil, domain.ErrEmptySelector
 	}
-	return result, err
+	for _, n := range nodes {
+		if !n.HasSelector() {
+			return nil, domain.ErrEmptySelector
+		}
+	}
+	return store.DeleteNodes(ctx, nodes)
+}
+
+// GetAllGraphWithStore returns the entire node/relation graph from store.
+func GetAllGraphWithStore(ctx context.Context, store dao.GraphStore) (*domain.Result, error) {
+	if store == nil {
+		return nil, fmt.Errorf("graph store is not initialized")
+	}
+	return store.GetAllGraph(ctx)
 }

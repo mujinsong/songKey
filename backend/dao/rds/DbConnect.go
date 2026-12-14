@@ -1,29 +1,36 @@
 package rds
 
 import (
-	"gorm.io/driver/mysql"
-	"gorm.io/gorm"
+	"context"
+	"fmt"
 	"log"
+	"songKey/config"
 	"songKey/global"
 )
 
-func ChangeDb(dbName string) (bool, error) {
-	global.RdsDbName = dbName
-	global.RDS_DSN = global.RdsUsername + ":" + global.RdsPassword + "@tcp(" + global.RdsUri + ")/" + global.RdsDbName + global.RdsOther
-	err := ConnectRDS()
+// ConnectRDS initializes global.RDS and global.RdsDb from cfg.
+func ConnectRDS(cfg *config.Config) (*MySQLStore, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("rds config is nil")
+	}
+	store, err := NewMySQLStore(cfg)
 	if err != nil {
-		log.Println("Change DB Fail")
+		log.Println("RDS Init Fail:", err)
+		return nil, err
+	}
+	global.RdsDb = store.DB()
+	global.RDS = store
+	return store, nil
+}
+
+// ChangeDb switches the active RDS database safely.
+func ChangeDb(dbName string) (bool, error) {
+	if global.RDS == nil {
+		return false, fmt.Errorf("rds store is not initialized")
+	}
+	if err := global.RDS.ChangeDB(context.Background(), dbName); err != nil {
+		log.Println("Change DB Fail:", err)
 		return false, err
 	}
 	return true, nil
-}
-
-func ConnectRDS() error {
-	var err error = nil
-	global.RdsDb, err = gorm.Open(mysql.Open(global.RDS_DSN), &gorm.Config{})
-	if err != nil {
-		log.Println("RDS Init Fail")
-		return err
-	}
-	return err
 }

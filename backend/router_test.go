@@ -1,0 +1,293 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"songKey/config"
+	"songKey/dao/memory"
+	"songKey/domain"
+	"strings"
+	"testing"
+
+	"github.com/cloudwego/hertz/pkg/app/server"
+	"github.com/cloudwego/hertz/pkg/common/ut"
+)
+
+func performJSON(t *testing.T, srv *server.Hertz, method, path string, body any) (int, map[string]any) {
+	t.Helper()
+	var reqBody *ut.Body
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		reqBody = &ut.Body{Body: bytes.NewReader(raw), Len: len(raw)}
+	}
+	w := ut.PerformRequest(srv.Engine, method, path, reqBody, ut.Header{Key: "Content-Type", Value: "application/json"})
+	resp := w.Result()
+	var parsed map[string]any
+	_ = json.Unmarshal(resp.Body(), &parsed)
+	return resp.StatusCode(), parsed
+}
+
+func TestAllHTTPEndpointsWithMemoryStore(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	deps := &Dependencies{
+		Config: &config.Config{StorageMode: config.StorageModeMemory, ServerAddr: ":0"},
+		Graph:  mem,
+		RDS:    mem,
+	}
+	srv := NewServer(deps)
+
+	// 1. Embedded Web UI, Static JS, & favicon
+	wHome := ut.PerformRequest(srv.Engine, http.MethodGet, "/", nil)
+	if wHome.Result().StatusCode() != http.StatusOK || !strings.Contains(string(wHome.Result().Body()), "songKey") {
+		t.Fatalf("expected GET / to return embedded HTML, got status=%d", wHome.Result().StatusCode())
+	}
+	wAsset := ut.PerformRequest(srv.Engine, http.MethodGet, "/assets/app.js", nil)
+	if wAsset.Result().StatusCode() != http.StatusOK {
+		t.Fatalf("expected GET /assets/app.js 200, got %d", wAsset.Result().StatusCode())
+	}
+	wFav := ut.PerformRequest(srv.Engine, http.MethodGet, "/favicon.ico", nil)
+	if wFav.Result().StatusCode() != http.StatusNoContent {
+		t.Fatalf("expected GET /favicon.ico 204, got %d", wFav.Result().StatusCode())
+	}
+
+	// 2. Ping & Health & Graph
+	wPing := ut.PerformRequest(srv.Engine, http.MethodGet, "/ping", nil)
+	if wPing.Result().StatusCode() != http.StatusOK {
+		t.Fatalf("expected /ping 200, got %d", wPing.Result().StatusCode())
+	}
+
+	code, health := performJSON(t, srv, http.MethodGet, "/health", nil)
+	if code != 200 || health["status_code"] != float64(200) {
+		t.Fatalf("unexpected /health response: code=%d body=%+v", code, health)
+	}
+	hAttach := health["attach"].(map[string]any)
+	if hAttach["status"] != "healthy" {
+		t.Fatalf("expected /health status=healthy, got %+v", hAttach)
+	}
+	if _, ok := hAttach["uptime_seconds"]; !ok {
+		t.Fatalf("expected uptime_seconds in /health response: %+v", hAttach)
+	}
+
+	code, graphResp := performJSON(t, srv, http.MethodGet, "/graph", nil)
+	if code != 200 {
+		t.Fatalf("unexpected /graph code %d", code)
+	}
+	graphNodes := graphResp["attach"].(map[string]any)["result"].(map[string]any)["Nodes"].([]any)
+	if len(graphNodes) == 0 {
+		t.Fatalf("expected seeded nodes from /graph")
+	}
+
+	// 3. Create / Match / Set / Delete Node
+	code, createRes := performJSON(t, srv, http.MethodPost, "/createNode", []map[string]any{
+		{
+			"label":  "invoices",
+			"name":   "order_id",
+			"unique": false,
+			"degree": 1,
+		},
+	})
+	if code != 200 || createRes["status_code"] != float64(200) {
+		t.Fatalf("createNode failed: code=%d body=%+v", code, createRes)
+	}
+
+	code, matchRes := performJSON(t, srv, http.MethodPost, "/matchNode", map[string]any{
+		"label":      "invoices",
+		"properties": map[string]string{"name": "order_id"},
+	})
+	if code != 200 {
+		t.Fatalf("matchNode failed: %d", code)
+	}
+	attach := matchRes["attach"].(map[string]any)
+	resultObj := attach["result"].(map[string]any)
+	nodesList := resultObj["Nodes"].([]any)
+	if len(nodesList) != 1 {
+		t.Fatalf("expected 1 matched node, got %d", len(nodesList))
+	}
+	createdID := int64(nodesList[0].(map[string]any)["id"].(float64))
+
+	code, _ = performJSON(t, srv, http.MethodPost, "/setNode", []map[string]any{
+		{
+			"id":     createdID,
+			"label":  "invoices",
+			"name":   "order_id",
+			"unique": true,
+			"degree": 2,
+		},
+	})
+	if code != 200 {
+		t.Fatalf("setNode failed: %d", code)
+	}
+
+	// 4. CreateRelation error branch must NOT write double response; valid branch succeeds with status_code 200
+	codeErr, errRel := performJSON(t, srv, http.MethodPost, "/createRelation", map[string]any{
+		"from_node": map[string]any{"id": -1},
+		"to_node":   map[string]any{"id": createdID},
+		"type":      "FK",
+	})
+	if codeErr != 400 || errRel["status_code"] == float64(200) {
+		t.Fatalf("expected 400 error on invalid createRelation without double-write, got code=%d body=%+v", codeErr, errRel)
+	}
+
+	// Find users.id for relation test
+	_, usersMatch := performJSON(t, srv, http.MethodPost, "/matchNode", map[string]any{
+		"label":      "users",
+		"properties": map[string]string{"name": "id"},
+	})
+	usersID := int64(usersMatch["attach"].(map[string]any)["result"].(map[string]any)["Nodes"].([]any)[0].(map[string]any)["id"].(float64))
+
+	code, relRes := performJSON(t, srv, http.MethodPost, "/createRelation", map[string]any{
+		"from_node":         map[string]any{"id": usersID},
+		"to_node":           map[string]any{"id": createdID},
+		"type":              "FK",
+		"to_node_is_unique": false,
+	})
+	if code != 200 || relRes["status_code"] != float64(200) {
+		t.Fatalf("createRelation failed: code=%d body=%+v", code, relRes)
+	}
+	relID := int64(relRes["attach"].(map[string]any)["result"].(map[string]any)["Relations"].([]any)[0].(map[string]any)["id"].(float64))
+
+	// Set & Delete Relation
+	code, _ = performJSON(t, srv, http.MethodPost, "/setRelation", map[string]any{
+		"id":                relID,
+		"to_node_is_unique": true,
+		"properties":        map[string]string{"note": "updated"},
+	})
+	if code != 200 {
+		t.Fatalf("setRelation failed: %d", code)
+	}
+	code, _ = performJSON(t, srv, http.MethodPost, "/deleteRelations", domain.DeleteRelationsRequest{
+		Ids: []int64{relID},
+	})
+	if code != 200 {
+		t.Fatalf("deleteRelations failed: %d", code)
+	}
+
+	// Delete created node
+	code, _ = performJSON(t, srv, http.MethodPost, "/deleteNodes", []map[string]any{{"id": createdID}})
+	if code != 200 {
+		t.Fatalf("deleteNodes failed: %d", code)
+	}
+
+	// 5. QueryPath + validation + GenerateSQL
+	codeBad, _ := performJSON(t, srv, http.MethodPost, "/queryPath", map[string]any{
+		"start_node": []int64{},
+		"end_node":   []int64{1},
+	})
+	if codeBad != 400 {
+		t.Fatalf("expected 400 for empty start_node, got %d", codeBad)
+	}
+
+	_, catMatch := performJSON(t, srv, http.MethodPost, "/matchNode", map[string]any{
+		"label":      "categories",
+		"properties": map[string]string{"name": "name"},
+	})
+	catNameID := int64(catMatch["attach"].(map[string]any)["result"].(map[string]any)["Nodes"].([]any)[0].(map[string]any)["id"].(float64))
+
+	code, qRes := performJSON(t, srv, http.MethodPost, "/queryPath", map[string]any{
+		"start_node": []int64{usersID},
+		"end_node":   []int64{catNameID},
+		"max":        10,
+	})
+	if code != 200 || qRes["status_code"] != float64(200) {
+		t.Fatalf("queryPath failed: code=%d body=%+v", code, qRes)
+	}
+	qAttach := qRes["attach"].(map[string]any)["result"].(map[string]any)
+	if len(qAttach["paths"].([]any)) == 0 {
+		t.Fatalf("expected non-empty paths in /queryPath")
+	}
+
+	code, sqlResp := performJSON(t, srv, http.MethodPost, "/generateSql", map[string]any{
+		"start_node": []int64{usersID},
+		"end_node":   []int64{catNameID},
+		"max":        10,
+		"join_type":  "INNER",
+	})
+	if code != 200 || !strings.Contains(sqlResp["attach"].(map[string]any)["result"].(map[string]any)["sql"].(string), "INNER JOIN") {
+		t.Fatalf("generateSql failed: code=%d body=%+v", code, sqlResp)
+	}
+
+	// 6. RDS Metadata, Sync, and DB Switching
+	code, tblResp := performJSON(t, srv, http.MethodGet, "/getTableMessage", nil)
+	if code != 200 || len(tblResp["attach"].(map[string]any)["result"].([]any)) != 7 {
+		t.Fatalf("getTableMessage failed: code=%d body=%+v", code, tblResp)
+	}
+
+	code, fldResp := performJSON(t, srv, http.MethodPost, "/getFieldMessage", []string{"users"})
+	if code != 200 || len(fldResp["attach"].(map[string]any)["result"].(map[string]any)["users"].([]any)) != 4 {
+		t.Fatalf("getFieldMessage failed: code=%d body=%+v", code, fldResp)
+	}
+
+	code, syncResp := performJSON(t, srv, http.MethodPost, "/syncRdsToGraph", map[string]any{
+		"infer_relations": true,
+	})
+	if code != 200 || syncResp["status_code"] != float64(200) {
+		t.Fatalf("syncRdsToGraph failed: code=%d body=%+v", code, syncResp)
+	}
+
+	code, chgResp := performJSON(t, srv, http.MethodGet, "/ChangeRdsDb?dbName=analytics_demo", nil)
+	if code != 200 || chgResp["attach"].(map[string]any)["result"] != "analytics_demo" {
+		t.Fatalf("ChangeRdsDb failed: code=%d body=%+v", code, chgResp)
+	}
+
+	// 7. Request ID header, Empty-delete protection, Label filter, StartFields/EndFields, Export/Import
+	wHealth := ut.PerformRequest(srv.Engine, http.MethodGet, "/health", nil, ut.Header{Key: "X-Request-ID", Value: "trace-123"})
+	if wHealth.Result().Header.Get("X-Request-ID") != "trace-123" {
+		t.Fatalf("expected echoed X-Request-ID trace-123, got %q", wHealth.Result().Header.Get("X-Request-ID"))
+	}
+	wGen := ut.PerformRequest(srv.Engine, http.MethodGet, "/health", nil)
+	if wGen.Result().Header.Get("X-Request-ID") == "" {
+		t.Fatalf("expected auto-generated X-Request-ID header")
+	}
+
+	codeEmptyDel, _ := performJSON(t, srv, http.MethodPost, "/deleteNodes", []map[string]any{{}})
+	if codeEmptyDel != 400 {
+		t.Fatalf("expected 400 rejecting empty deleteNodes selector, got %d", codeEmptyDel)
+	}
+	codeEmptyRelDel, _ := performJSON(t, srv, http.MethodPost, "/deleteRelations", map[string]any{"relations": []map[string]any{{}}})
+	if codeEmptyRelDel != 400 {
+		t.Fatalf("expected 400 rejecting empty deleteRelations selector, got %d", codeEmptyRelDel)
+	}
+
+	code, filteredGraph := performJSON(t, srv, http.MethodGet, "/graph?label=users", nil)
+	if code != 200 {
+		t.Fatalf("filtered /graph failed: %d", code)
+	}
+	fNodes := filteredGraph["attach"].(map[string]any)["result"].(map[string]any)["Nodes"].([]any)
+	if len(fNodes) != 4 {
+		t.Fatalf("expected 4 users nodes from /graph?label=users, got %d", len(fNodes))
+	}
+
+	code, fieldPathResp := performJSON(t, srv, http.MethodPost, "/queryPath", map[string]any{
+		"start_fields": []string{"users.id"},
+		"end_fields":   []string{"categories.name"},
+		"max":          10,
+	})
+	if code != 200 || len(fieldPathResp["attach"].(map[string]any)["result"].(map[string]any)["paths"].([]any)) == 0 {
+		t.Fatalf("queryPath with start_fields/end_fields failed: code=%d body=%+v", code, fieldPathResp)
+	}
+
+	code, expResp := performJSON(t, srv, http.MethodGet, "/exportGraph", nil)
+	if code != 200 {
+		t.Fatalf("exportGraph failed: %d", code)
+	}
+	snapPayload := expResp["attach"].(map[string]any)["result"]
+
+	freshMem := memory.NewEmptyMemoryStore()
+	freshSrv := NewServer(&Dependencies{
+		Config: &config.Config{StorageMode: config.StorageModeMemory, ServerAddr: ":0"},
+		Graph:  freshMem,
+		RDS:    freshMem,
+	})
+	code, impResp := performJSON(t, freshSrv, http.MethodPost, "/importGraph", snapPayload)
+	if code != 200 {
+		t.Fatalf("importGraph failed: %d body=%+v", code, impResp)
+	}
+	impObj := impResp["attach"].(map[string]any)["result"].(map[string]any)
+	if int(impObj["imported_nodes"].(float64)) == 0 || int(impObj["imported_relations"].(float64)) == 0 {
+		t.Fatalf("expected non-zero imported nodes and relations, got %+v", impObj)
+	}
+}

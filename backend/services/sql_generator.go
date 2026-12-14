@@ -1,0 +1,555 @@
+package services
+
+import (
+	"fmt"
+	"songKey/domain"
+	"sort"
+	"strings"
+)
+
+func normalizeJoinType(raw string) (keyword string, sqlClause string) {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	if upper == "INNER" || upper == "INNER JOIN" {
+		return "INNER", "INNER JOIN"
+	}
+	return "LEFT", "LEFT JOIN"
+}
+
+func quoteIdent(ident string) string {
+	clean := strings.ReplaceAll(ident, "`", "``")
+	return "`" + clean + "`"
+}
+
+type tableInstance struct {
+	key   string
+	table string
+	alias string
+}
+
+type joinCondition struct {
+	leftAlias  string
+	leftCol    string
+	rightAlias string
+	rightCol   string
+	stepDesc   string
+}
+
+// SelectMinimalCoveringPaths picks a minimal shortest-path subset of paths that covers every
+// reachable (startID, endID) pair while preserving all node degree constraints.
+func SelectMinimalCoveringPaths(startIDs []int64, paths []domain.PathDetail) []domain.PathDetail {
+	if len(paths) <= 1 {
+		return paths
+	}
+
+	type pairKey struct {
+		start int64
+		end   int64
+	}
+	targetPairs := make(map[pairKey]bool)
+	for _, p := range paths {
+		if len(p.Nodes) == 0 {
+			continue
+		}
+		targetPairs[pairKey{start: p.Nodes[0].Id, end: p.Nodes[len(p.Nodes)-1].Id}] = true
+	}
+
+	selectedIdx := make([]int, 0, len(targetPairs))
+	used := make(map[int]bool)
+	coveredPairs := make(map[pairKey]bool)
+
+	// Pass 1: select the shortest path for each distinct (start, end) pair.
+	for i, p := range paths {
+		if len(p.Nodes) == 0 {
+			continue
+		}
+		pk := pairKey{start: p.Nodes[0].Id, end: p.Nodes[len(p.Nodes)-1].Id}
+		if !coveredPairs[pk] {
+			coveredPairs[pk] = true
+			used[i] = true
+			selectedIdx = append(selectedIdx, i)
+		}
+	}
+
+	// Pass 2: if any selected path relies on additional incoming edges for degree > 1 nodes,
+	// greedily pull in the shortest unused paths until FilterPathsByDegree retains all target pairs.
+	for len(selectedIdx) < len(paths) {
+		rawSub := make([]domain.RawPath, 0, len(selectedIdx))
+		for _, idx := range selectedIdx {
+			rawSub = append(rawSub, domain.RawPath{
+				Nodes:     paths[idx].Nodes,
+				Relations: paths[idx].Relations,
+			})
+		}
+		filtered := FilterPathsByDegree(startIDs, rawSub)
+		subPairs := make(map[pairKey]bool)
+		for _, fp := range filtered.Paths {
+			if len(fp.Nodes) > 0 {
+				subPairs[pairKey{start: fp.Nodes[0].Id, end: fp.Nodes[len(fp.Nodes)-1].Id}] = true
+			}
+		}
+		if len(subPairs) == len(targetPairs) {
+			break
+		}
+
+		// Find missing target or under-satisfied node
+		added := false
+		for i := range paths {
+			if !used[i] {
+				used[i] = true
+				selectedIdx = append(selectedIdx, i)
+				added = true
+				break
+			}
+		}
+		if !added {
+			break
+		}
+	}
+
+	out := make([]domain.PathDetail, 0, len(selectedIdx))
+	for _, idx := range selectedIdx {
+		out = append(out, paths[idx])
+	}
+	return out
+}
+
+// GenerateSQLFromPathResult synthesizes an executable SQL SELECT/JOIN query and explanation steps
+// from validated graph paths (or fallback nodes/relations).
+func GenerateSQLFromPathResult(startIDs, endIDs []int64, res *domain.PathQueryResult, joinType string) *domain.SQLResult {
+	joinKind, joinClause := normalizeJoinType(joinType)
+	out := &domain.SQLResult{
+		JoinType: joinKind,
+		Steps:    make([]string, 0),
+		Tables:   make([]string, 0),
+	}
+	if res == nil || (len(res.Paths) == 0 && len(res.Nodes) == 0) {
+		out.Warnings = append(out.Warnings, "未找到满足入度条件的可达路径，无法生成 SQL")
+		return out
+	}
+
+	// Build SQL from minimal covering shortest paths so detour paths do not bloat top-level JOINs.
+	pathsForSQL := SelectMinimalCoveringPaths(startIDs, res.Paths)
+
+	nodeMap := make(map[int64]domain.Node)
+	for _, n := range res.Nodes {
+		n.Normalize()
+		nodeMap[n.Id] = n
+	}
+	for _, p := range res.Paths {
+		for _, n := range p.Nodes {
+			n.Normalize()
+			nodeMap[n.Id] = n
+		}
+	}
+
+	// Track per-node table instance keys so repeated table visits within a single path
+	// get distinct aliases while normal multi-path convergence shares table aliases.
+	nodeInstanceKey := make(map[int64]string)
+	instanceOrder := make([]string, 0)
+	instanceTable := make(map[string]string)
+
+	registerInstance := func(key, table string) {
+		if _, exists := instanceTable[key]; !exists {
+			instanceTable[key] = table
+			instanceOrder = append(instanceOrder, key)
+		}
+	}
+
+	crossEdges := make([]joinCondition, 0)
+	seenCond := make(map[string]bool)
+	stepSeen := make(map[string]bool)
+
+	addStep := func(s string) {
+		if s != "" && !stepSeen[s] {
+			stepSeen[s] = true
+			out.Steps = append(out.Steps, s)
+		}
+	}
+
+	// Assign instance keys per path to detect self-joins or revisited tables in the same path.
+	for _, p := range pathsForSQL {
+		tableVisitCount := make(map[string]int)
+		pathInstKeys := make([]string, len(p.Nodes))
+		for i, n := range p.Nodes {
+			tbl := n.Label
+			if tbl == "" {
+				tbl = fmt.Sprintf("node_%d", n.Id)
+			}
+			occ := 0
+			if i > 0 {
+				prevTbl := p.Nodes[i-1].Label
+				if prevTbl == "" {
+					prevTbl = fmt.Sprintf("node_%d", p.Nodes[i-1].Id)
+				}
+				relType := ""
+				if i-1 < len(p.Relations) {
+					relType = p.Relations[i-1].Type
+				}
+				// New alias if crossing a non-SAME_TABLE edge onto the same table (self-join)
+				// or returning to a previously exited table within the same path.
+				if tbl == prevTbl && relType != "SAME_TABLE" && relType != "" {
+					tableVisitCount[tbl]++
+				} else if tbl != prevTbl {
+					for j := 0; j < i; j++ {
+						jt := p.Nodes[j].Label
+						if jt == "" {
+							jt = fmt.Sprintf("node_%d", p.Nodes[j].Id)
+						}
+						if jt == tbl {
+							tableVisitCount[tbl]++
+							break
+						}
+					}
+				}
+				occ = tableVisitCount[tbl]
+			}
+			key := fmt.Sprintf("%s#%d", tbl, occ)
+			pathInstKeys[i] = key
+			registerInstance(key, tbl)
+			if _, ok := nodeInstanceKey[n.Id]; !ok {
+				nodeInstanceKey[n.Id] = key
+			}
+		}
+
+		for i, rel := range p.Relations {
+			if i+1 >= len(p.Nodes) {
+				continue
+			}
+			fromNode := p.Nodes[i]
+			toNode := p.Nodes[i+1]
+			fromKey := pathInstKeys[i]
+			toKey := pathInstKeys[i+1]
+
+			fromCol := fromNode.DisplayName()
+			toCol := toNode.DisplayName()
+			if fromCol == "" {
+				fromCol = "id"
+			}
+			if toCol == "" {
+				toCol = "id"
+			}
+			relType := rel.Type
+			if relType == "" {
+				relType = "REL"
+			}
+			addStep(fmt.Sprintf("%s.%s -[%s]-> %s.%s", instanceTable[fromKey], fromCol, relType, instanceTable[toKey], toCol))
+
+			if fromKey == toKey {
+				continue // Intra-table edge does not produce a SQL JOIN
+			}
+			sig := fmt.Sprintf("%s.%s=%s.%s", fromKey, fromCol, toKey, toCol)
+			revSig := fmt.Sprintf("%s.%s=%s.%s", toKey, toCol, fromKey, fromCol)
+			if seenCond[sig] || seenCond[revSig] {
+				continue
+			}
+			seenCond[sig] = true
+			crossEdges = append(crossEdges, joinCondition{
+				leftAlias:  fromKey,
+				leftCol:    fromCol,
+				rightAlias: toKey,
+				rightCol:   toCol,
+				stepDesc:   fmt.Sprintf("JOIN %s ON %s.%s = %s.%s", instanceTable[toKey], instanceTable[fromKey], fromCol, instanceTable[toKey], toCol),
+			})
+		}
+	}
+
+	// Fallback if Paths was empty but Nodes/Relations were provided directly
+	if len(pathsForSQL) == 0 {
+		for _, n := range res.Nodes {
+			tbl := n.Label
+			if tbl == "" {
+				tbl = fmt.Sprintf("node_%d", n.Id)
+			}
+			key := tbl + "#0"
+			registerInstance(key, tbl)
+			nodeInstanceKey[n.Id] = key
+		}
+		for _, rel := range res.Relations {
+			if rel.FromNode == nil || rel.ToNode == nil {
+				continue
+			}
+			fn, okF := nodeMap[rel.FromNode.Id]
+			tn, okT := nodeMap[rel.ToNode.Id]
+			if !okF {
+				fn = *rel.FromNode
+			}
+			if !okT {
+				tn = *rel.ToNode
+			}
+			fromKey := nodeInstanceKey[fn.Id]
+			toKey := nodeInstanceKey[tn.Id]
+			if fromKey == "" || toKey == "" || fromKey == toKey {
+				continue
+			}
+			fromCol := fn.DisplayName()
+			toCol := tn.DisplayName()
+			if fromCol == "" {
+				fromCol = "id"
+			}
+			if toCol == "" {
+				toCol = "id"
+			}
+			sig := fmt.Sprintf("%s.%s=%s.%s", fromKey, fromCol, toKey, toCol)
+			if !seenCond[sig] {
+				seenCond[sig] = true
+				crossEdges = append(crossEdges, joinCondition{
+					leftAlias:  fromKey,
+					leftCol:    fromCol,
+					rightAlias: toKey,
+					rightCol:   toCol,
+				})
+			}
+		}
+	}
+
+	if len(instanceOrder) == 0 {
+		out.Warnings = append(out.Warnings, "未识别到有效的表节点")
+		return out
+	}
+
+	// Pick FROM root instance (prefer first start node's instance)
+	rootKey := instanceOrder[0]
+	for _, sid := range startIDs {
+		if k, ok := nodeInstanceKey[sid]; ok && k != "" {
+			rootKey = k
+			break
+		}
+	}
+
+	// Plan join order first so SQL aliases t0, t1, t2... follow FROM -> JOIN top-to-bottom order.
+	type plannedJoin struct {
+		isCross bool
+		newKey  string
+		conds   []joinCondition
+	}
+	orderedKeys := []string{rootKey}
+	joined := map[string]bool{rootKey: true}
+	edgeUsed := make([]bool, len(crossEdges))
+	planned := make([]plannedJoin, 0, len(instanceOrder)-1)
+
+	for len(joined) < len(instanceOrder) {
+		progressed := false
+		for i, edge := range crossEdges {
+			if edgeUsed[i] {
+				continue
+			}
+			leftJoined := joined[edge.leftAlias]
+			rightJoined := joined[edge.rightAlias]
+			if leftJoined == rightJoined {
+				continue
+			}
+
+			var newKey, partnerKey string
+			if leftJoined {
+				newKey = edge.rightAlias
+				partnerKey = edge.leftAlias
+			} else {
+				newKey = edge.leftAlias
+				partnerKey = edge.rightAlias
+			}
+
+			var conds []joinCondition
+			for j, cand := range crossEdges {
+				if edgeUsed[j] {
+					continue
+				}
+				if (cand.leftAlias == partnerKey && cand.rightAlias == newKey) ||
+					(cand.rightAlias == partnerKey && cand.leftAlias == newKey) {
+					edgeUsed[j] = true
+					conds = append(conds, cand)
+				}
+			}
+
+			planned = append(planned, plannedJoin{
+				isCross: false,
+				newKey:  newKey,
+				conds:   conds,
+			})
+			orderedKeys = append(orderedKeys, newKey)
+			joined[newKey] = true
+			progressed = true
+			break
+		}
+
+		if !progressed {
+			for _, key := range instanceOrder {
+				if !joined[key] {
+					planned = append(planned, plannedJoin{isCross: true, newKey: key})
+					orderedKeys = append(orderedKeys, key)
+					joined[key] = true
+					break
+				}
+			}
+		}
+	}
+
+	// Assign sequential aliases t0, t1, t2... strictly in FROM / JOIN appearance order
+	keyToAlias := make(map[string]string, len(orderedKeys))
+	instances := make([]tableInstance, 0, len(orderedKeys))
+	tableSeen := make(map[string]bool)
+	for i, key := range orderedKeys {
+		alias := fmt.Sprintf("t%d", i)
+		keyToAlias[key] = alias
+		tbl := instanceTable[key]
+		instances = append(instances, tableInstance{key: key, table: tbl, alias: alias})
+		if !tableSeen[tbl] {
+			tableSeen[tbl] = true
+			out.Tables = append(out.Tables, tbl)
+		}
+	}
+
+	var sqlBuilder strings.Builder
+	selectExprs := buildSelectColumns(endIDs, res, nodeMap, nodeInstanceKey, keyToAlias, instances)
+	sqlBuilder.WriteString("SELECT ")
+	sqlBuilder.WriteString(strings.Join(selectExprs, ", "))
+	sqlBuilder.WriteString("\nFROM ")
+	sqlBuilder.WriteString(fmt.Sprintf("%s AS %s", quoteIdent(instanceTable[rootKey]), quoteIdent(keyToAlias[rootKey])))
+
+	for _, pj := range planned {
+		if pj.isCross {
+			tbl := instanceTable[pj.newKey]
+			sqlBuilder.WriteString(fmt.Sprintf("\nCROSS JOIN %s AS %s", quoteIdent(tbl), quoteIdent(keyToAlias[pj.newKey])))
+			out.Warnings = append(out.Warnings, fmt.Sprintf("表 %s 与主路径缺少直接连接边，已生成 CROSS JOIN", tbl))
+			continue
+		}
+		onConds := make([]string, 0, len(pj.conds))
+		for _, cand := range pj.conds {
+			onConds = append(onConds, fmt.Sprintf(
+				"%s.%s = %s.%s",
+				quoteIdent(keyToAlias[cand.leftAlias]), quoteIdent(cand.leftCol),
+				quoteIdent(keyToAlias[cand.rightAlias]), quoteIdent(cand.rightCol),
+			))
+		}
+		sqlBuilder.WriteString(fmt.Sprintf(
+			"\n%s %s AS %s ON %s",
+			joinClause,
+			quoteIdent(instanceTable[pj.newKey]),
+			quoteIdent(keyToAlias[pj.newKey]),
+			strings.Join(onConds, " AND "),
+		))
+	}
+
+	// Collect any extra edges between two already-joined instances (e.g. closing a triangle)
+	extraWhere := make([]string, 0)
+	for i, edge := range crossEdges {
+		if edgeUsed[i] {
+			continue
+		}
+		if joined[edge.leftAlias] && joined[edge.rightAlias] {
+			extraWhere = append(extraWhere, fmt.Sprintf(
+				"%s.%s = %s.%s",
+				quoteIdent(keyToAlias[edge.leftAlias]), quoteIdent(edge.leftCol),
+				quoteIdent(keyToAlias[edge.rightAlias]), quoteIdent(edge.rightCol),
+			))
+		}
+	}
+
+	// Build WHERE conditions from startIDs
+	whereConds := make([]string, 0, len(startIDs)+len(extraWhere))
+	whereSeen := make(map[string]bool)
+	for _, sid := range startIDs {
+		nd, ok := nodeMap[sid]
+		if !ok {
+			continue
+		}
+		key := nodeInstanceKey[sid]
+		alias := keyToAlias[key]
+		if alias == "" {
+			continue
+		}
+		col := nd.DisplayName()
+		if col == "" {
+			col = "id"
+		}
+		cond := fmt.Sprintf("%s.%s = ?", quoteIdent(alias), quoteIdent(col))
+		if !whereSeen[cond] {
+			whereSeen[cond] = true
+			whereConds = append(whereConds, cond)
+		}
+	}
+	for _, ew := range extraWhere {
+		if !whereSeen[ew] {
+			whereSeen[ew] = true
+			whereConds = append(whereConds, ew)
+		}
+	}
+
+	if len(whereConds) > 0 {
+		sqlBuilder.WriteString("\nWHERE ")
+		sqlBuilder.WriteString(strings.Join(whereConds, " AND "))
+	}
+	sqlBuilder.WriteString(";")
+
+	out.SQL = sqlBuilder.String()
+	return out
+}
+
+func buildSelectColumns(
+	endIDs []int64,
+	res *domain.PathQueryResult,
+	nodeMap map[int64]domain.Node,
+	nodeInstanceKey map[int64]string,
+	keyToAlias map[string]string,
+	instances []tableInstance,
+) []string {
+	targets := make([]domain.Node, 0)
+	targetSeen := make(map[int64]bool)
+
+	for _, eid := range endIDs {
+		if nd, ok := nodeMap[eid]; ok && !targetSeen[nd.Id] {
+			targetSeen[nd.Id] = true
+			targets = append(targets, nd)
+		}
+	}
+	if len(targets) == 0 && res != nil {
+		for _, p := range res.Paths {
+			if len(p.Nodes) > 0 {
+				last := p.Nodes[len(p.Nodes)-1]
+				if !targetSeen[last.Id] {
+					targetSeen[last.Id] = true
+					targets = append(targets, last)
+				}
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return []string{fmt.Sprintf("%s.*", quoteIdent(instances[len(instances)-1].alias))}
+	}
+
+	// Count duplicate column names to decide whether to emit AS alias
+	colCount := make(map[string]int)
+	for _, nd := range targets {
+		col := nd.DisplayName()
+		if col == "" {
+			col = "id"
+		}
+		colCount[col]++
+	}
+
+	exprs := make([]string, 0, len(targets))
+	exprSeen := make(map[string]bool)
+	sort.SliceStable(targets, func(i, j int) bool { return targets[i].Id < targets[j].Id })
+	for _, nd := range targets {
+		key := nodeInstanceKey[nd.Id]
+		alias := keyToAlias[key]
+		if alias == "" {
+			continue
+		}
+		col := nd.DisplayName()
+		if col == "" {
+			col = "id"
+		}
+		expr := fmt.Sprintf("%s.%s", quoteIdent(alias), quoteIdent(col))
+		if colCount[col] > 1 && nd.Label != "" {
+			expr = fmt.Sprintf("%s AS %s", expr, quoteIdent(nd.Label+"_"+col))
+		}
+		if !exprSeen[expr] {
+			exprSeen[expr] = true
+			exprs = append(exprs, expr)
+		}
+	}
+	if len(exprs) == 0 {
+		return []string{fmt.Sprintf("%s.*", quoteIdent(instances[len(instances)-1].alias))}
+	}
+	return exprs
+}

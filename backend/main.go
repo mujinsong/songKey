@@ -2,48 +2,83 @@ package main
 
 import (
 	"context"
-	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	"log"
+	"songKey/config"
 	"songKey/dao/graph"
+	"songKey/dao/memory"
 	"songKey/dao/rds"
 	"songKey/global"
 	"songKey/manage"
+	"songKey/resource"
+
+	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 )
 
-func init() {
-	err := rds.ConnectRDS()
-	if err != nil {
-		global.InitResult = false
-		log.Println("connectRDS-error:", err)
-		return
+func initStores(cfg *config.Config) (*rds.MySQLStore, error) {
+	global.ActiveConfig = cfg
+	if err := manage.InitGlobalMap(); err != nil {
+		return nil, err
 	}
-	err = graph.ConnectNeo4j()
-	if err != nil {
-		global.InitResult = false
-		log.Println("connectNeo4j-error", err)
-		return
-	}
-	err = manage.InitGlobalMap()
-	if err != nil {
-		log.Println("initGlobalMap-error:", err)
-		global.InitResult = false
-		return
-	}
-	global.InitResult = true
 
+	if cfg.StorageMode == config.StorageModeMemory {
+		mem := memory.NewMemoryStore()
+		global.Graph = mem
+		global.RDS = mem
+		global.InitResult = true
+		log.Println("songKey initialized in MEMORY demo mode (pre-seeded e-commerce schema)")
+		return nil, nil
+	}
+
+	if err := graph.ConnectNeo4j(cfg); err != nil {
+		return nil, err
+	}
+
+	queryTpl := resource.QueryPathCypher
+	if cyMap, ok := global.KVMap["cypher"].(map[string]interface{}); ok {
+		if content, ok := cyMap["QueryPathContent"].(string); ok && content != "" {
+			queryTpl = content
+		}
+	}
+	global.Graph = graph.NewNeo4jStore(global.Neo4jDriver, cfg.Neo4jDatabase, queryTpl)
+
+	mysqlStore, err := rds.ConnectRDS(cfg)
+	if err != nil {
+		if cfg.RDSOptional {
+			log.Printf("WARN: RDS connection unavailable (%v), continuing in graph-only mode because RDS_OPTIONAL=true", err)
+			global.RDS = nil
+			global.RdsDb = nil
+			global.InitResult = true
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	global.InitResult = true
+	log.Println("songKey initialized in NEO4J + MYSQL mode")
+	return mysqlStore, nil
 }
 
 func main() {
-	if !global.InitResult {
-		log.Fatalln("Init Fail")
-		return
+	cfg := config.Load()
+	mysqlStore, err := initStores(cfg)
+	if err != nil {
+		log.Fatalln("Init Fail:", err)
 	}
-	defer func(Neo4jDriver neo4j.DriverWithContext, ctx context.Context) {
-		err := Neo4jDriver.Close(ctx)
-		if err != nil {
-			log.Println("Neo4jDriver close err:", err)
-			recover()
-		}
-	}(global.Neo4jDriver, context.Background())
+
+	if global.Neo4jDriver != nil {
+		defer func(driver neo4j.DriverWithContext, ctx context.Context) {
+			if err := driver.Close(ctx); err != nil {
+				log.Println("Neo4jDriver close err:", err)
+			}
+		}(global.Neo4jDriver, context.Background())
+	}
+	if mysqlStore != nil {
+		defer func() {
+			if err := mysqlStore.Close(); err != nil {
+				log.Println("MySQLStore close err:", err)
+			}
+		}()
+	}
+
 	StartRouter()
 }

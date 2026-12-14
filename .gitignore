@@ -1,0 +1,9 @@
+.env
+*.exe
+*.out
+*.test
+backend/songkey
+backend/backend
+.DS_Store
+.idea/
+.vscode/

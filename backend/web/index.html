@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>songKey · 图外键与 SQL JOIN 控制台</title>
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">SK</div>
+      <div>
+        <div class="brand-title">songKey 图外键控制台</div>
+        <div class="brand-sub">Application-Level Graph Foreign Key &amp; SQL Path Navigator</div>
+      </div>
+    </div>
+
+    <div class="status-strip">
+      <span class="pill" id="pill-mode">模式: --</span>
+      <span class="pill" id="pill-graph">图存储: --</span>
+      <span class="pill" id="pill-rds">RDS: --</span>
+      <span class="pill pill-stat" id="pill-counts">表 0 · 节点 0 · 关系 0</span>
+    </div>
+
+    <div class="topbar-actions">
+      <input type="search" id="search-input" class="search-input" placeholder="搜索表名或字段名..." />
+      <button class="btn btn-secondary" id="btn-export-graph">导出 JSON</button>
+      <button class="btn btn-secondary" id="btn-import-graph">导入 JSON</button>
+      <input type="file" id="import-file-input" accept=".json,application/json" style="display:none;" />
+      <button class="btn btn-secondary" id="btn-refresh">刷新图谱</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Sidebar -->
+    <aside class="panel panel-left">
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="path">路径 &amp; SQL</button>
+        <button class="tab" data-tab="crud">节点 &amp; 关系</button>
+        <button class="tab" data-tab="rds">MySQL 同步</button>
+      </nav>
+
+      <!-- Tab 1: Path Query & SQL -->
+      <section class="tab-content active" id="tab-path">
+        <div class="section-block">
+          <div class="section-head">
+            <span>快速演示场景</span>
+          </div>
+          <div class="preset-row">
+            <button class="btn-chip" id="preset-ecom">users.id → categories.name</button>
+            <button class="btn-chip" id="preset-degree-fail">单起点 → granted_at (入度不足)</button>
+            <button class="btn-chip" id="preset-degree-ok">双起点 → granted_at (degree=2)</button>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <div class="field-group">
+            <div class="field-label-row">
+              <label>起点字段 (Start Nodes)</label>
+              <button class="btn-link" id="btn-clear-starts">清空</button>
+            </div>
+            <div class="chip-box" id="start-chips"></div>
+            <select id="select-add-start" class="input">
+              <option value="">+ 从下拉选择添加起点字段...</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <div class="field-label-row">
+              <label>终点字段 (End Nodes)</label>
+              <button class="btn-link" id="btn-clear-ends">清空</button>
+            </div>
+            <div class="chip-box" id="end-chips"></div>
+            <select id="select-add-end" class="input">
+              <option value="">+ 从下拉选择添加终点字段...</option>
+            </select>
+          </div>
+
+          <div class="form-row-3">
+            <div class="field-group">
+              <label for="input-min-hops">最小跳数</label>
+              <input type="number" id="input-min-hops" class="input" value="1" min="1" max="15" />
+            </div>
+            <div class="field-group">
+              <label for="input-max-hops">最大跳数</label>
+              <input type="number" id="input-max-hops" class="input" value="8" min="1" max="15" />
+            </div>
+            <div class="field-group">
+              <label for="select-join-type">JOIN 类型</label>
+              <select id="select-join-type" class="input">
+                <option value="LEFT">LEFT JOIN</option>
+                <option value="INNER">INNER JOIN</option>
+              </select>
+            </div>
+          </div>
+
+          <button class="btn btn-primary btn-full" id="btn-query-path">查询可达路径 &amp; 生成 SQL</button>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <span>自动生成 SQL</span>
+            <div>
+              <button class="btn-link" id="btn-show-combined-sql" style="display:none;">综合 SQL</button>
+              <button class="btn-link" id="btn-copy-sql">复制 SQL</button>
+            </div>
+          </div>
+          <pre class="sql-box" id="sql-output">-- 选择起点和终点字段后点击查询</pre>
+          <div id="sql-warnings" class="warn-list"></div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <span>可达路径列表 (<span id="path-count">0</span>)</span>
+          </div>
+          <div id="path-list" class="path-list">
+            <div class="empty-hint">暂无查询结果</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Node & Relation Creation -->
+      <section class="tab-content" id="tab-crud">
+        <div class="section-block">
+          <div class="section-head"><span>新建字段节点</span></div>
+          <form id="form-create-node" class="stack-form">
+            <div class="form-row-2">
+              <div class="field-group">
+                <label>表名 (Label) *</label>
+                <input type="text" id="create-node-label" class="input" placeholder="如 orders" required />
+              </div>
+              <div class="field-group">
+                <label>字段名 (Name) *</label>
+                <input type="text" id="create-node-name" class="input" placeholder="如 customer_id" required />
+              </div>
+            </div>
+            <div class="form-row-2">
+              <div class="field-group">
+                <label>所需入度 (Degree)</label>
+                <input type="number" id="create-node-degree" class="input" value="1" min="1" max="20" />
+              </div>
+              <div class="field-group checkbox-wrap">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="create-node-unique" />
+                  <span>唯一 / 主键 (unique)</span>
+                </label>
+              </div>
+            </div>
+            <div class="field-group">
+              <label>扩展属性 (可选 JSON)</label>
+              <input type="text" id="create-node-props" class="input" placeholder='{"type":"bigint","comment":"客户ID"}' />
+            </div>
+            <button type="submit" class="btn btn-primary btn-full">创建节点</button>
+          </form>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head"><span>新建字段关系</span></div>
+          <form id="form-create-rel" class="stack-form">
+            <div class="field-group">
+              <label>起始节点 (From Node) *</label>
+              <select id="create-rel-from" class="input" required></select>
+            </div>
+            <div class="field-group">
+              <label>目标节点 (To Node) *</label>
+              <select id="create-rel-to" class="input" required></select>
+            </div>
+            <div class="form-row-2">
+              <div class="field-group">
+                <label>关系类型 (Type) *</label>
+                <input type="text" id="create-rel-type" class="input" value="FK" placeholder="FK / SAME_TABLE" required />
+              </div>
+              <div class="field-group checkbox-wrap">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="create-rel-unique" />
+                  <span>目标唯一</span>
+                </label>
+              </div>
+            </div>
+            <label class="checkbox-label">
+              <input type="checkbox" id="create-rel-bidirectional" />
+              <span>同时创建反向边（双向外键）</span>
+            </label>
+            <button type="submit" class="btn btn-primary btn-full">建立关系</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Tab 3: MySQL Sync -->
+      <section class="tab-content" id="tab-rds">
+        <div class="section-block">
+          <div class="section-head"><span>切换 RDS 数据库</span></div>
+          <div class="inline-row">
+            <input type="text" id="input-db-name" class="input" placeholder="输入数据库名，如 analytics_demo" />
+            <button class="btn btn-secondary" id="btn-change-db">切换</button>
+          </div>
+          <div class="hint-text">当前数据库：<strong id="current-db-name">--</strong></div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <span>数据库表清单</span>
+            <div>
+              <button class="btn-link" id="btn-select-all-tables">全选</button>
+              <button class="btn-link" id="btn-clear-tables">清空</button>
+            </div>
+          </div>
+          <div id="rds-table-list" class="table-checklist"></div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head"><span>同步选项</span></div>
+          <label class="checkbox-label">
+            <input type="checkbox" id="sync-opt-fk" checked />
+            <span>导入真实外键约束 (FK)</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="sync-opt-intra" checked />
+            <span>自动生成表内字段连通 (SAME_TABLE)</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="sync-opt-infer" />
+            <span>按 *_id 命名规则推断逻辑外键 (INFERRED_FK)</span>
+          </label>
+          <button class="btn btn-primary btn-full" id="btn-sync-rds" style="margin-top: 10px;">
+            一键同步选中表到图谱
+          </button>
+          <div id="sync-result-box" class="hint-box" style="display:none;"></div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head"><span>选中表字段预览</span></div>
+          <div id="rds-fields-preview" class="fields-preview">
+            <div class="empty-hint">点击上方任意表名可查看字段结构</div>
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Center Interactive Graph Canvas -->
+    <section class="canvas-area">
+      <div class="canvas-toolbar">
+        <div class="toolbar-group">
+          <button class="btn btn-xs" id="btn-fit">适应画布</button>
+          <button class="btn btn-xs" id="btn-relayout">重新布局</button>
+          <button class="btn btn-xs" id="btn-zoom-in">放大</button>
+          <button class="btn btn-xs" id="btn-zoom-out">缩小</button>
+          <label class="checkbox-label compact">
+            <input type="checkbox" id="toggle-same-table" checked />
+            <span>显示表内连线</span>
+          </label>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><i class="dot dot-start"></i>起点</span>
+          <span class="legend-item"><i class="dot dot-end"></i>终点</span>
+          <span class="legend-item"><i class="dot dot-path"></i>高亮路径</span>
+          <span class="legend-item"><i class="dot dot-deg"></i>degree&gt;1</span>
+        </div>
+      </div>
+
+      <div id="graph-container" class="graph-container">
+        <svg id="graph-svg" width="100%" height="100%"></svg>
+      </div>
+    </section>
+
+    <!-- Right Inspector Panel -->
+    <aside class="panel panel-right">
+      <div class="panel-header">属性检查与编辑</div>
+      <div id="inspector-empty" class="empty-inspector">
+        <p>点击画布中的任意<strong>字段节点</strong>或<strong>关系连线</strong>，即可在此查看、编辑、删除或将其设为查询起点/终点。</p>
+      </div>
+
+      <!-- Node Inspector -->
+      <div id="inspector-node" class="inspector-body" style="display:none;">
+        <div class="inspector-badge" id="insp-node-badge">节点 #--</div>
+        <div class="quick-actions">
+          <button class="btn btn-xs btn-emerald" id="btn-insp-add-start">+ 设为起点</button>
+          <button class="btn btn-xs btn-amber" id="btn-insp-add-end">+ 设为终点</button>
+          <button class="btn btn-xs" id="btn-insp-rel-from">连线起点</button>
+          <button class="btn btn-xs" id="btn-insp-rel-to">连线终点</button>
+        </div>
+        <form id="form-edit-node" class="stack-form">
+          <input type="hidden" id="edit-node-id" />
+          <div class="field-group">
+            <label>表名 (Label)</label>
+            <input type="text" id="edit-node-label" class="input" required />
+          </div>
+          <div class="field-group">
+            <label>字段名 (Name)</label>
+            <input type="text" id="edit-node-name" class="input" required />
+          </div>
+          <div class="form-row-2">
+            <div class="field-group">
+              <label>所需入度 (Degree)</label>
+              <input type="number" id="edit-node-degree" class="input" min="1" max="20" />
+            </div>
+            <div class="field-group checkbox-wrap">
+              <label class="checkbox-label">
+                <input type="checkbox" id="edit-node-unique" />
+                <span>唯一键 (unique)</span>
+              </label>
+            </div>
+          </div>
+          <div class="field-group">
+            <label>全部属性 (JSON)</label>
+            <textarea id="edit-node-props" class="input textarea" rows="5"></textarea>
+          </div>
+          <div class="btn-row">
+            <button type="submit" class="btn btn-primary">保存节点</button>
+            <button type="button" class="btn btn-danger" id="btn-delete-node">删除节点</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Relation Inspector -->
+      <div id="inspector-rel" class="inspector-body" style="display:none;">
+        <div class="inspector-badge" id="insp-rel-badge">关系 #--</div>
+        <div class="rel-endpoints" id="insp-rel-endpoints"></div>
+        <form id="form-edit-rel" class="stack-form">
+          <input type="hidden" id="edit-rel-id" />
+          <div class="field-group">
+            <label>关系类型</label>
+            <input type="text" id="edit-rel-type" class="input" disabled />
+          </div>
+          <label class="checkbox-label">
+            <input type="checkbox" id="edit-rel-unique" />
+            <span>目标字段唯一 (to_node_is_unique)</span>
+          </label>
+          <div class="field-group">
+            <label>属性 (JSON)</label>
+            <textarea id="edit-rel-props" class="input textarea" rows="5"></textarea>
+          </div>
+          <div class="btn-row">
+            <button type="submit" class="btn btn-primary">保存关系</button>
+            <button type="button" class="btn btn-danger" id="btn-delete-rel">删除关系</button>
+          </div>
+        </form>
+      </div>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script src="/assets/graph.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>
