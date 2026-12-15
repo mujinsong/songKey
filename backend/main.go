@@ -3,13 +3,18 @@ package main
 import (
 	"context"
 	"log"
+	"os"
+	"os/signal"
 	"songKey/config"
 	"songKey/dao/graph"
 	"songKey/dao/memory"
 	"songKey/dao/rds"
 	"songKey/global"
 	"songKey/manage"
+	"songKey/mcpserver"
 	"songKey/resource"
+	"strings"
+	"syscall"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 )
@@ -58,7 +63,22 @@ func initStores(cfg *config.Config) (*rds.MySQLStore, error) {
 	return mysqlStore, nil
 }
 
+func isMCPStdioMode(args []string) bool {
+	for _, arg := range args {
+		if arg == "--mcp" || arg == "mcp" {
+			return true
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("SONGKEY_RUN_MODE")), "mcp")
+}
+
 func main() {
+	mcpMode := isMCPStdioMode(os.Args[1:])
+	if mcpMode {
+		// Stdio MCP requires stdout strictly reserved for JSON-RPC messages.
+		log.SetOutput(os.Stderr)
+	}
+
 	cfg := config.Load()
 	mysqlStore, err := initStores(cfg)
 	if err != nil {
@@ -78,6 +98,16 @@ func main() {
 				log.Println("MySQLStore close err:", err)
 			}
 		}()
+	}
+
+	if mcpMode {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		srv := mcpserver.NewServer(global.Graph, global.RDS, cfg.StorageMode)
+		if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil {
+			log.Fatalln("MCP Stdio Fail:", err)
+		}
+		return
 	}
 
 	StartRouter()

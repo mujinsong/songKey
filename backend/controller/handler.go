@@ -6,6 +6,7 @@ import (
 	"songKey/dao"
 	"songKey/domain"
 	"songKey/global"
+	"songKey/mcpserver"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -21,6 +22,7 @@ type Handler struct {
 	RDS         dao.RDSStore
 	StorageMode string
 	StartedAt   time.Time
+	MCP         *mcpserver.Server
 }
 
 // NewHandler constructs a Handler with explicit GraphStore, RDSStore, and storage mode name.
@@ -30,6 +32,7 @@ func NewHandler(graph dao.GraphStore, rds dao.RDSStore, mode string) *Handler {
 		RDS:         rds,
 		StorageMode: mode,
 		StartedAt:   processStartTime,
+		MCP:         mcpserver.NewServer(graph, rds, mode),
 	}
 }
 

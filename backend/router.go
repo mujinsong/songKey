@@ -89,6 +89,11 @@ func RegisterRoutes(r *server.Hertz, deps *Dependencies) {
 	r.POST("/generateSql", h.GenerateSQL)
 	r.POST("/impactAnalysis", h.ImpactAnalysis)
 
+	// MCP Streamable HTTP endpoint
+	r.POST("/mcp", h.HandleMCPPost)
+	r.GET("/mcp", h.HandleMCPGet)
+	r.DELETE("/mcp", h.HandleMCPDelete)
+
 	// RDS metadata, DDL & sync routes (preserving original /ChangeRdsDb alias)
 	r.GET("/getTableMessage", h.GetTableMes)
 	r.POST("/getFieldMessage", h.GetFieldMes)

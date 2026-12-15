@@ -1,0 +1,822 @@
+package mcpserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"songKey/domain"
+	"songKey/myUtils"
+	"songKey/services"
+	"sort"
+	"strings"
+)
+
+func boolPtr(b bool) *bool { return &b }
+
+func (s *Server) listTools() []Tool {
+	return []Tool{
+		{
+			Name:        "songkey_get_graph",
+			Description: "Inspect the current column-level foreign-key graph. Use summary_only=true for a compact token-efficient list of tables, columns, degrees, and cross-table links, or label='<table>' to filter one table.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"label":        map[string]any{"type": "string", "description": "Optional table name filter."},
+					"summary_only": map[string]any{"type": "boolean", "description": "When true, return compact table->columns and cross-table edges summary instead of raw payloads."},
+				},
+			},
+			Annotations: &ToolAnnotations{Title: "Get Graph Schema", ReadOnlyHint: boolPtr(true)},
+		},
+		{
+			Name:        "songkey_query_path",
+			Description: "Find shortest degree-validated join paths between start_fields/start_node and end_fields/end_node, enforcing composite in-degree (degree >= 2) constraints, and generate SQL JOIN statements.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"start_fields": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Starting columns as table.column (e.g. [\"users.id\"] or [\"users.id\",\"roles.id\"])."},
+					"end_fields":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Target columns as table.column (e.g. [\"categories.name\"])."},
+					"start_node":   map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Optional numeric start node IDs."},
+					"end_node":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Optional numeric end node IDs."},
+					"min":          map[string]any{"type": "integer", "description": "Minimum hop count (default 1)."},
+					"max":          map[string]any{"type": "integer", "description": "Maximum hop count (default 6, max 15)."},
+					"is_direct":    map[string]any{"type": "boolean", "description": "Restrict to 1-hop direct connections when true."},
+					"join_type":    map[string]any{"type": "string", "enum": []string{"LEFT", "INNER"}, "description": "SQL JOIN clause type (default LEFT)."},
+					"dialect":      map[string]any{"type": "string", "enum": []string{"mysql", "postgres", "ansi"}, "description": "SQL identifier & placeholder dialect (default mysql)."},
+					"limit":        map[string]any{"type": "integer", "description": "Max candidate paths returned before degree filtering (default 200, max 1000)."},
+				},
+			},
+			Annotations: &ToolAnnotations{Title: "Query Paths & SQL", ReadOnlyHint: boolPtr(true)},
+		},
+		{
+			Name:        "songkey_generate_sql",
+			Description: "Synthesize a multi-dialect (mysql, postgres, ansi) SELECT/JOIN query from start_fields/end_fields (or explicit nodes and relations).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"start_fields": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"end_fields":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"start_node":   map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+					"end_node":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+					"min":          map[string]any{"type": "integer"},
+					"max":          map[string]any{"type": "integer"},
+					"is_direct":    map[string]any{"type": "boolean"},
+					"join_type":    map[string]any{"type": "string", "enum": []string{"LEFT", "INNER"}},
+					"dialect":      map[string]any{"type": "string", "enum": []string{"mysql", "postgres", "ansi"}},
+					"nodes":        map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+					"relations":    map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				},
+			},
+			Annotations: &ToolAnnotations{Title: "Generate SQL JOIN", ReadOnlyHint: boolPtr(true)},
+		},
+		{
+			Name:        "songkey_impact_analysis",
+			Description: "Trace downstream dependents, upstream sources, or both around a column (table.column or node_id) up to max_depth hops to assess schema change impact.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"field":              map[string]any{"type": "string", "description": "Origin column formatted as table.column."},
+					"node_id":            map[string]any{"type": "integer", "description": "Optional origin numeric node ID."},
+					"direction":          map[string]any{"type": "string", "enum": []string{"downstream", "upstream", "both"}, "description": "Traversal direction (default downstream)."},
+					"max_depth":          map[string]any{"type": "integer", "description": "Max hop depth 1..10 (default 3)."},
+					"include_same_table": map[string]any{"type": "boolean", "description": "Whether to traverse intra-table SAME_TABLE links (default true)."},
+				},
+			},
+			Annotations: &ToolAnnotations{Title: "Analyze Column Impact", ReadOnlyHint: boolPtr(true)},
+		},
+		{
+			Name:        "songkey_import_ddl",
+			Description: "Offline parse SQL DDL (CREATE TABLE, inline REFERENCES, ALTER TABLE ADD FOREIGN KEY, MySQL or PostgreSQL style) and idempotently import nodes, composite-PK degrees, and edges into the graph.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"ddl"},
+				"properties": map[string]any{
+					"ddl":                 map[string]any{"type": "string", "description": "SQL DDL text containing CREATE TABLE and/or ALTER TABLE statements."},
+					"import_foreign_keys": map[string]any{"type": "boolean", "description": "Import declared foreign keys (default true)."},
+					"link_table_fields":   map[string]any{"type": "boolean", "description": "Create intra-table SAME_TABLE links (default true)."},
+					"infer_relations":     map[string]any{"type": "boolean", "description": "Heuristically infer INFERRED_FK edges from *_id naming conventions (default false)."},
+				},
+			},
+			Annotations: &ToolAnnotations{Title: "Import SQL DDL", DestructiveHint: boolPtr(false), IdempotentHint: boolPtr(true)},
+		},
+		{
+			Name:        "songkey_sync_rds",
+			Description: "Synchronize connected MySQL/RDS tables, columns, primary/composite keys, and foreign keys into the graph store.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"database":            map[string]any{"type": "string", "description": "Optional database name to switch to before syncing."},
+					"tables":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Subset of tables to sync; empty syncs all tables."},
+					"import_foreign_keys": map[string]any{"type": "boolean"},
+					"link_table_fields":   map[string]any{"type": "boolean"},
+					"infer_relations":     map[string]any{"type": "boolean"},
+				},
+			},
+			Annotations: &ToolAnnotations{Title: "Sync RDS Metadata", DestructiveHint: boolPtr(false), IdempotentHint: boolPtr(true)},
+		},
+		{
+			Name:        "songkey_inspect_rds",
+			Description: "List tables in the active RDS database (optionally switching database first) and inspect column metadata for specified tables.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"database": map[string]any{"type": "string", "description": "Optional database name to switch to."},
+					"tables":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional table names whose column details should be returned."},
+				},
+			},
+			Annotations: &ToolAnnotations{Title: "Inspect RDS Tables", ReadOnlyHint: boolPtr(true)},
+		},
+		{
+			Name:        "songkey_manage_node",
+			Description: "Create, match, update, or delete field nodes (columns) in the graph. Supports referencing nodes by numeric id or table.column field.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"action"},
+				"properties": map[string]any{
+					"action":     map[string]any{"type": "string", "enum": []string{"create", "match", "update", "delete"}},
+					"id":         map[string]any{"type": "integer"},
+					"field":      map[string]any{"type": "string", "description": "Optional table.column selector."},
+					"label":      map[string]any{"type": "string", "description": "Table name (label)."},
+					"name":       map[string]any{"type": "string", "description": "Column name."},
+					"unique":     map[string]any{"type": "boolean"},
+					"degree":     map[string]any{"type": "integer", "description": "Minimum incoming edges required to traverse through this field."},
+					"properties": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+				},
+			},
+			Annotations: &ToolAnnotations{Title: "Manage Graph Nodes"},
+		},
+		{
+			Name:        "songkey_manage_relation",
+			Description: "Create, match, update, or delete directed relationships (FK, INFERRED_FK, SAME_TABLE, etc.) between two field nodes, resolving from_field/to_field (table.column) automatically.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"action"},
+				"properties": map[string]any{
+					"action":            map[string]any{"type": "string", "enum": []string{"create", "match", "update", "delete"}},
+					"id":                map[string]any{"type": "integer"},
+					"ids":               map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+					"from_node_id":      map[string]any{"type": "integer"},
+					"to_node_id":        map[string]any{"type": "integer"},
+					"from_field":        map[string]any{"type": "string", "description": "Start field formatted as table.column."},
+					"to_field":          map[string]any{"type": "string", "description": "End field formatted as table.column."},
+					"type":              map[string]any{"type": "string", "description": "Relationship type (e.g. FK, INFERRED_FK, SAME_TABLE)."},
+					"to_node_is_unique": map[string]any{"type": "boolean"},
+					"bidirectional":     map[string]any{"type": "boolean", "description": "When action=create, also create the reverse directed edge."},
+					"properties":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+				},
+			},
+			Annotations: &ToolAnnotations{Title: "Manage Graph Relations"},
+		},
+		{
+			Name:        "songkey_graph_snapshot",
+			Description: "Export the full graph as a portable GraphSnapshot JSON document or idempotently import a GraphSnapshot.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"action"},
+				"properties": map[string]any{
+					"action":   map[string]any{"type": "string", "enum": []string{"export", "import"}},
+					"snapshot": map[string]any{"type": "object", "description": "GraphSnapshot payload required when action=import."},
+				},
+			},
+			Annotations: &ToolAnnotations{Title: "Export / Import Graph Snapshot", IdempotentHint: boolPtr(true)},
+		},
+	}
+}
+
+func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) (*CallToolResult, *JSONRPCError) {
+	if len(bytes.TrimSpace(rawArgs)) == 0 {
+		rawArgs = json.RawMessage("{}")
+	}
+
+	switch name {
+	case "songkey_get_graph":
+		var args struct {
+			Label       string `json:"label"`
+			SummaryOnly bool   `json:"summary_only"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
+		}
+		res, err := services.GetGraphFilteredWithStore(ctx, s.Graph, args.Label)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		if args.SummaryOnly {
+			return toolJSON(buildGraphSummary(res))
+		}
+		return toolJSON(res)
+
+	case "songkey_query_path":
+		query := domain.NewRelationQuery()
+		if err := json.Unmarshal(rawArgs, query); err != nil {
+			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
+		}
+		res, err := services.QueryPathWithStore(ctx, s.Graph, query)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		return toolJSON(res)
+
+	case "songkey_generate_sql":
+		var req domain.GenerateSQLRequest
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
+		}
+		res, err := services.GenerateSQLWithStore(ctx, s.Graph, &req)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		return toolJSON(res)
+
+	case "songkey_impact_analysis":
+		var req domain.ImpactAnalysisRequest
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
+		}
+		res, err := services.AnalyzeImpactWithStore(ctx, s.Graph, &req)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		return toolJSON(res)
+
+	case "songkey_import_ddl":
+		var req domain.ImportDDLRequest
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
+		}
+		res, err := services.ImportDDLWithStore(ctx, s.Graph, &req)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		return toolJSON(res)
+
+	case "songkey_sync_rds":
+		var args struct {
+			Database          string   `json:"database"`
+			Tables            []string `json:"tables"`
+			ImportForeignKeys *bool    `json:"import_foreign_keys"`
+			LinkTableFields   *bool    `json:"link_table_fields"`
+			InferRelations    bool     `json:"infer_relations"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
+		}
+		if s.RDS == nil {
+			return toolError("rds store is not initialized"), nil
+		}
+		if db := strings.TrimSpace(args.Database); db != "" {
+			if err := s.RDS.ChangeDB(ctx, db); err != nil {
+				return toolError(err.Error()), nil
+			}
+		}
+		res, err := services.SyncRDSToGraphWithStore(ctx, s.RDS, s.Graph, &domain.SyncRDSRequest{
+			Tables:            args.Tables,
+			ImportForeignKeys: args.ImportForeignKeys,
+			LinkTableFields:   args.LinkTableFields,
+			InferRelations:    args.InferRelations,
+		})
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		return toolJSON(res)
+
+	case "songkey_inspect_rds":
+		var args struct {
+			Database string   `json:"database"`
+			Tables   []string `json:"tables"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
+		}
+		if s.RDS == nil {
+			return toolError("rds store is not initialized"), nil
+		}
+		if db := strings.TrimSpace(args.Database); db != "" {
+			if err := s.RDS.ChangeDB(ctx, db); err != nil {
+				return toolError(err.Error()), nil
+			}
+		}
+		tables, err := s.RDS.GetTables(ctx)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		out := map[string]any{
+			"database": s.RDS.CurrentDB(),
+			"tables":   tables,
+		}
+		if len(args.Tables) > 0 {
+			fields, err := services.GetFieldMesWithStore(ctx, s.RDS, args.Tables)
+			if err != nil {
+				return toolError(err.Error()), nil
+			}
+			out["fields"] = fields
+		}
+		return toolJSON(out)
+
+	case "songkey_manage_node":
+		return s.handleManageNode(ctx, rawArgs)
+
+	case "songkey_manage_relation":
+		return s.handleManageRelation(ctx, rawArgs)
+
+	case "songkey_graph_snapshot":
+		var args struct {
+			Action   string                `json:"action"`
+			Snapshot *domain.GraphSnapshot `json:"snapshot"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
+		}
+		switch strings.ToLower(strings.TrimSpace(args.Action)) {
+		case "export":
+			snap, err := services.ExportGraphWithStore(ctx, s.Graph)
+			if err != nil {
+				return toolError(err.Error()), nil
+			}
+			return toolJSON(snap)
+		case "import":
+			res, err := services.ImportGraphWithStore(ctx, s.Graph, args.Snapshot)
+			if err != nil {
+				return toolError(err.Error()), nil
+			}
+			return toolJSON(res)
+		default:
+			return toolError("action must be export or import"), nil
+		}
+
+	default:
+		return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "unknown tool: " + name}
+	}
+}
+
+func (s *Server) handleManageNode(ctx context.Context, rawArgs json.RawMessage) (*CallToolResult, *JSONRPCError) {
+	var args struct {
+		Action     string            `json:"action"`
+		ID         *int64            `json:"id"`
+		Field      string            `json:"field"`
+		Label      string            `json:"label"`
+		Name       string            `json:"name"`
+		Unique     *bool             `json:"unique"`
+		Degree     *int              `json:"degree"`
+		Properties map[string]string `json:"properties"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
+	}
+
+	label := strings.TrimSpace(args.Label)
+	colName := strings.TrimSpace(args.Name)
+	if strings.TrimSpace(args.Field) != "" {
+		tbl, col, err := splitFieldIdent(args.Field)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		if label == "" {
+			label = tbl
+		}
+		if colName == "" {
+			colName = col
+		}
+	}
+
+	switch strings.ToLower(strings.TrimSpace(args.Action)) {
+	case "create":
+		props := copyStringMap(args.Properties)
+		if colName != "" {
+			props["name"] = colName
+		}
+		nd := &domain.Node{
+			Id:         -1,
+			Label:      label,
+			Name:       colName,
+			IsUnique:   args.Unique != nil && *args.Unique,
+			Properties: props,
+		}
+		if args.Degree != nil {
+			nd.Degree = *args.Degree
+		}
+		res, err := services.CreateNodeWithStore(ctx, s.Graph, nd)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		return toolJSON(res)
+
+	case "match":
+		nd := buildNodeFilter(args.ID, label, colName, args.Unique, args.Degree, args.Properties)
+		res, err := services.MatchNodeWithStore(ctx, s.Graph, nd)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		return toolJSON(res)
+
+	case "update":
+		var existing domain.Node
+		if args.ID != nil && *args.ID >= 0 {
+			mRes, err := services.MatchNodeWithStore(ctx, s.Graph, &domain.Node{Id: *args.ID})
+			if err != nil {
+				return toolError(err.Error()), nil
+			}
+			if mRes == nil || len(mRes.Nodes) == 0 {
+				return toolError(fmt.Sprintf("node id %d not found", *args.ID)), nil
+			}
+			existing = mRes.Nodes[0]
+		} else if label != "" && colName != "" {
+			resolved, err := resolveSingleFieldNode(ctx, s.Graph, label, colName)
+			if err != nil {
+				return toolError(err.Error()), nil
+			}
+			existing = resolved
+		} else {
+			return toolError("update requires id >= 0 or field (table.column)"), nil
+		}
+
+		isUnique := existing.IsUnique
+		if args.Unique != nil {
+			isUnique = *args.Unique
+		}
+		props := copyStringMap(args.Properties)
+		if colName != "" {
+			props["name"] = colName
+		}
+		up := &domain.Node{
+			Id:         existing.Id,
+			Label:      label,
+			Name:       colName,
+			IsUnique:   isUnique,
+			Properties: props,
+		}
+		if args.Degree != nil {
+			up.Degree = *args.Degree
+		}
+		res, err := services.SetNodeWithStore(ctx, s.Graph, up)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		return toolJSON(res)
+
+	case "delete":
+		nd := buildNodeFilter(args.ID, label, colName, args.Unique, args.Degree, args.Properties)
+		res, err := services.DeleteNodesWithStore(ctx, s.Graph, []*domain.Node{nd})
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		return toolJSON(res)
+
+	default:
+		return toolError("action must be create, match, update, or delete"), nil
+	}
+}
+
+func (s *Server) handleManageRelation(ctx context.Context, rawArgs json.RawMessage) (*CallToolResult, *JSONRPCError) {
+	var args struct {
+		Action         string            `json:"action"`
+		ID             *int64            `json:"id"`
+		IDs            []int64           `json:"ids"`
+		FromNodeID     *int64            `json:"from_node_id"`
+		ToNodeID       *int64            `json:"to_node_id"`
+		FromField      string            `json:"from_field"`
+		ToField        string            `json:"to_field"`
+		Type           string            `json:"type"`
+		ToNodeIsUnique *bool             `json:"to_node_is_unique"`
+		Bidirectional  bool              `json:"bidirectional"`
+		Properties     map[string]string `json:"properties"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
+	}
+
+	switch strings.ToLower(strings.TrimSpace(args.Action)) {
+	case "create":
+		fromNode, err := s.resolveEndpointNode(ctx, args.FromNodeID, args.FromField, "from")
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		toNode, err := s.resolveEndpointNode(ctx, args.ToNodeID, args.ToField, "to")
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		relType := strings.TrimSpace(args.Type)
+		if relType == "" {
+			relType = "FK"
+		}
+		toUnique := toNode.IsUnique
+		if args.ToNodeIsUnique != nil {
+			toUnique = *args.ToNodeIsUnique
+		}
+		fwdRes, err := services.CreateRelationWithStore(ctx, s.Graph, &domain.Relation{
+			FromNode:       &fromNode,
+			ToNode:         &toNode,
+			Type:           relType,
+			ToNodeIsUnique: toUnique,
+			Properties:     copyStringMap(args.Properties),
+		})
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		if args.Bidirectional && fromNode.Id != toNode.Id {
+			revRes, err := services.CreateRelationWithStore(ctx, s.Graph, &domain.Relation{
+				FromNode:       &toNode,
+				ToNode:         &fromNode,
+				Type:           relType,
+				ToNodeIsUnique: fromNode.IsUnique,
+				Properties:     copyStringMap(args.Properties),
+			})
+			if err != nil {
+				return toolError(err.Error()), nil
+			}
+			combined := &domain.Result{
+				Nodes:     append(fwdRes.Nodes, revRes.Nodes...),
+				Relations: append(fwdRes.Relations, revRes.Relations...),
+			}
+			return toolJSON(combined)
+		}
+		return toolJSON(fwdRes)
+
+	case "match":
+		rel, err := buildRelationFilter(args.ID, args.FromNodeID, args.ToNodeID, args.FromField, args.ToField, args.Type, args.ToNodeIsUnique, args.Properties)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		res, err := services.MatchRelationWithStore(ctx, s.Graph, rel)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		return toolJSON(res)
+
+	case "update":
+		if args.ID == nil || *args.ID < 0 {
+			return toolError("update requires relation id >= 0"), nil
+		}
+		curRes, err := services.MatchRelationWithStore(ctx, s.Graph, &domain.Relation{Id: *args.ID})
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		if curRes == nil || len(curRes.Relations) == 0 {
+			return toolError(fmt.Sprintf("relation id %d not found", *args.ID)), nil
+		}
+		toUnique := curRes.Relations[0].ToNodeIsUnique
+		if args.ToNodeIsUnique != nil {
+			toUnique = *args.ToNodeIsUnique
+		}
+		res, err := services.SetRelationWithStore(ctx, s.Graph, &domain.Relation{
+			Id:             *args.ID,
+			ToNodeIsUnique: toUnique,
+			Properties:     copyStringMap(args.Properties),
+		})
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		return toolJSON(res)
+
+	case "delete":
+		req := &domain.DeleteRelationsRequest{
+			Ids: append([]int64(nil), args.IDs...),
+		}
+		if args.ID != nil && *args.ID >= 0 {
+			req.Ids = append(req.Ids, *args.ID)
+		}
+		filter, err := buildRelationFilter(nil, args.FromNodeID, args.ToNodeID, args.FromField, args.ToField, args.Type, args.ToNodeIsUnique, args.Properties)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		if filter.HasSelector() {
+			req.Relations = []*domain.Relation{filter}
+		}
+		res, err := services.DeleteRelationsWithStore(ctx, s.Graph, req)
+		if err != nil {
+			return toolError(err.Error()), nil
+		}
+		return toolJSON(res)
+
+	default:
+		return toolError("action must be create, match, update, or delete"), nil
+	}
+}
+
+func (s *Server) resolveEndpointNode(ctx context.Context, idPtr *int64, field, side string) (domain.Node, error) {
+	if idPtr != nil && *idPtr >= 0 {
+		res, err := services.MatchNodeWithStore(ctx, s.Graph, &domain.Node{Id: *idPtr})
+		if err != nil {
+			return domain.Node{}, err
+		}
+		if res == nil || len(res.Nodes) == 0 {
+			return domain.Node{}, fmt.Errorf("%s node id %d not found", side, *idPtr)
+		}
+		return res.Nodes[0], nil
+	}
+	if strings.TrimSpace(field) != "" {
+		tbl, col, err := splitFieldIdent(field)
+		if err != nil {
+			return domain.Node{}, err
+		}
+		return resolveSingleFieldNode(ctx, s.Graph, tbl, col)
+	}
+	return domain.Node{}, fmt.Errorf("%s_node_id or %s_field (table.column) is required", side, side)
+}
+
+func resolveSingleFieldNode(ctx context.Context, store daoGraphReader, table, col string) (domain.Node, error) {
+	res, err := store.MatchNode(ctx, &domain.Node{
+		Id:         -1,
+		Label:      table,
+		Name:       col,
+		Properties: map[string]string{"name": col},
+	})
+	if err != nil {
+		return domain.Node{}, err
+	}
+	if res == nil || len(res.Nodes) == 0 {
+		return domain.Node{}, fmt.Errorf("field node %s.%s not found", table, col)
+	}
+	if len(res.Nodes) > 1 {
+		return domain.Node{}, fmt.Errorf("field node %s.%s matched multiple (%d) nodes; pass numeric id", table, col, len(res.Nodes))
+	}
+	return res.Nodes[0], nil
+}
+
+type daoGraphReader interface {
+	MatchNode(ctx context.Context, node *domain.Node) (*domain.Result, error)
+}
+
+func buildNodeFilter(idPtr *int64, label, name string, uniquePtr *bool, degreePtr *int, props map[string]string) *domain.Node {
+	nd := domain.NewNode()
+	if idPtr != nil && *idPtr >= 0 {
+		nd.Id = *idPtr
+	}
+	nd.Label = label
+	nd.Name = name
+	if uniquePtr != nil {
+		nd.IsUnique = *uniquePtr
+	}
+	if degreePtr != nil {
+		nd.Degree = *degreePtr
+	}
+	nd.Properties = copyStringMap(props)
+	if name != "" {
+		nd.Properties["name"] = name
+	}
+	nd.Normalize()
+	return nd
+}
+
+func buildRelationFilter(idPtr, fromIDPtr, toIDPtr *int64, fromField, toField, relType string, toUniquePtr *bool, props map[string]string) (*domain.Relation, error) {
+	rel := domain.NewRelation()
+	if idPtr != nil && *idPtr >= 0 {
+		rel.Id = *idPtr
+	}
+	rel.Type = strings.TrimSpace(relType)
+	if toUniquePtr != nil {
+		rel.ToNodeIsUnique = *toUniquePtr
+	}
+	rel.Properties = copyStringMap(props)
+
+	if fromIDPtr != nil && *fromIDPtr >= 0 {
+		rel.FromNode = &domain.Node{Id: *fromIDPtr}
+	} else if strings.TrimSpace(fromField) != "" {
+		tbl, col, err := splitFieldIdent(fromField)
+		if err != nil {
+			return nil, err
+		}
+		rel.FromNode = &domain.Node{Id: -1, Label: tbl, Name: col, Properties: map[string]string{"name": col}}
+	}
+
+	if toIDPtr != nil && *toIDPtr >= 0 {
+		rel.ToNode = &domain.Node{Id: *toIDPtr}
+	} else if strings.TrimSpace(toField) != "" {
+		tbl, col, err := splitFieldIdent(toField)
+		if err != nil {
+			return nil, err
+		}
+		rel.ToNode = &domain.Node{Id: -1, Label: tbl, Name: col, Properties: map[string]string{"name": col}}
+	}
+	return rel, nil
+}
+
+func splitFieldIdent(raw string) (string, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	parts := strings.Split(trimmed, ".")
+	if len(parts) != 2 {
+		return "", "", fmt.Errorf("invalid field selector %q: expected format \"table.field\"", raw)
+	}
+	table := strings.TrimSpace(parts[0])
+	field := strings.TrimSpace(parts[1])
+	if err := myUtils.ValidateIdentifier(table); err != nil {
+		return "", "", err
+	}
+	if err := myUtils.ValidateIdentifier(field); err != nil {
+		return "", "", err
+	}
+	return table, field, nil
+}
+
+func copyStringMap(src map[string]string) map[string]string {
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func buildGraphSummary(res *domain.Result) map[string]any {
+	type colSummary struct {
+		ID     int64  `json:"id"`
+		Name   string `json:"name"`
+		Type   string `json:"type,omitempty"`
+		Unique bool   `json:"unique"`
+		Degree int    `json:"degree"`
+	}
+	type edgeSummary struct {
+		ID              int64  `json:"id"`
+		From            string `json:"from"`
+		To              string `json:"to"`
+		Type            string `json:"type"`
+		ToNodeIsUnique  bool   `json:"to_node_is_unique"`
+		Constraint      string `json:"constraint,omitempty"`
+	}
+
+	tables := make(map[string][]colSummary)
+	nodeNameByID := make(map[int64]string)
+	if res != nil {
+		for _, n := range res.Nodes {
+			n.Normalize()
+			lbl := n.Label
+			if lbl == "" {
+				lbl = "default"
+			}
+			col := n.DisplayName()
+			if col == "" {
+				col = fmt.Sprintf("node_%d", n.Id)
+			}
+			nodeNameByID[n.Id] = lbl + "." + col
+			tables[lbl] = append(tables[lbl], colSummary{
+				ID:     n.Id,
+				Name:   col,
+				Type:   n.Properties["type"],
+				Unique: n.IsUnique,
+				Degree: n.EffectiveDegree(),
+			})
+		}
+	}
+	for tbl := range tables {
+		list := tables[tbl]
+		sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+		tables[tbl] = list
+	}
+
+	crossEdges := make([]edgeSummary, 0)
+	nodeCount, relCount := 0, 0
+	if res != nil {
+		nodeCount = len(res.Nodes)
+		relCount = len(res.Relations)
+		for _, r := range res.Relations {
+			if r.Type == "SAME_TABLE" {
+				continue
+			}
+			fromName, toName := "", ""
+			if r.FromNode != nil {
+				fromName = nodeNameByID[r.FromNode.Id]
+				if fromName == "" {
+					fromName = fmt.Sprintf("#%d", r.FromNode.Id)
+				}
+			}
+			if r.ToNode != nil {
+				toName = nodeNameByID[r.ToNode.Id]
+				if toName == "" {
+					toName = fmt.Sprintf("#%d", r.ToNode.Id)
+				}
+			}
+			crossEdges = append(crossEdges, edgeSummary{
+				ID:             r.Id,
+				From:           fromName,
+				To:             toName,
+				Type:           r.Type,
+				ToNodeIsUnique: r.ToNodeIsUnique,
+				Constraint:     r.Properties["constraint"],
+			})
+		}
+	}
+
+	return map[string]any{
+		"table_count":           len(tables),
+		"node_count":            nodeCount,
+		"relation_count":        relCount,
+		"tables":                tables,
+		"cross_table_relations": crossEdges,
+	}
+}
+
+func toolJSON(v any) (*CallToolResult, *JSONRPCError) {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return nil, &JSONRPCError{Code: CodeInternalError, Message: "failed to serialize tool result: " + err.Error()}
+	}
+	return &CallToolResult{
+		Content: []TextContent{{Type: "text", Text: string(b)}},
+	}, nil
+}
+
+func toolError(msg string) *CallToolResult {
+	return &CallToolResult{
+		Content: []TextContent{{Type: "text", Text: msg}},
+		IsError: true,
+	}
+}

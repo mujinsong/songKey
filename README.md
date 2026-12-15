@@ -25,6 +25,7 @@
 - [快速启动](#快速启动)
 - [环境变量说明](#环境变量说明)
 - [API 参考与实战示例](#api-参考与实战示例)
+- [AI Agent 集成（MCP Server 与 Agent Skill）](#ai-agent-集成mcp-server-与-agent-skill)
 - [Web 控制台使用指南](#web-控制台使用指南)
 - [运行测试与校验](#运行测试与校验)
 
@@ -157,9 +158,13 @@ songKey/
     ├── global/                  # 全局配置与活跃实例引用
     ├── manage/                  # Cypher 模板初始化
     ├── myUtils/                 # X-Request-ID 日志、CORS、错误处理与标识符校验
+    ├── mcpserver/               # 原生 MCP Server（Streamable HTTP /mcp 与 Stdio --mcp）
     ├── resource/                # 内嵌 QueryPath.cypher 模板（//go:embed）
     ├── services/                # 固定点路径裁剪、SQL 生成、RDS 同步、快照导入导出与测试
     └── web/                     # 零 CDN 嵌入式前端（HTML / CSS / 原生 SVG 画布 / 控制台逻辑）
+├── .agents/skills/
+│   └── songkey-graph-sql/       # 外部 Agent 可直接加载的 Skill 与 Python CLI 回退脚本
+└── mcp/                         # MCP 客户端即用配置示例（HTTP / Stdio）
 ```
 
 ---
@@ -326,6 +331,48 @@ curl -s -X POST http://localhost:8090/importGraph \
   -H "Content-Type: application/json" \
   -d @snapshot.json
 ```
+
+---
+
+## AI Agent 集成（MCP Server 与 Agent Skill）
+
+为了方便 Claude Code、Cursor、Codex、Antigravity、Windsurf 等外部 AI Agent 直接调用 **songKey** 完成「图谱建模 → 路径求解 → 多方言 SQL 生成 → 变更影响评估」，项目内置了零第三方依赖的 **原生 MCP Server** 与标准 **Agent Skill**。
+
+### 1. MCP Server 接入（支持 Streamable HTTP 与 Stdio 双传输）
+
+- **Streamable HTTP（推荐用于随 Web/Docker 服务常驻接入）**：启动 HTTP 服务后直接指向 `POST /mcp`（如 `http://127.0.0.1:8090/mcp`），可参考 [`mcp/mcp_config.http.example.json`](mcp/mcp_config.http.example.json)：
+  ```json
+  {
+    "mcpServers": {
+      "songkey": {
+        "url": "http://127.0.0.1:8090/mcp"
+      }
+    }
+  }
+  ```
+- **本地 Stdio（无需开放端口，按需拉起进程）**：通过 `--mcp` 参数（或 `SONGKEY_RUN_MODE=mcp`）启动标准输入输出 MCP 服务，诊断日志全部定向至 `stderr`，配置模板见 [`mcp/mcp_config.stdio.example.json`](mcp/mcp_config.stdio.example.json)：
+  ```bash
+  # 二进制直接运行
+  SONGKEY_STORAGE_MODE=memory ./songkey --mcp
+
+  # 或通过 Docker 容器 Stdio 运行
+  docker run -i --rm -e SONGKEY_STORAGE_MODE=memory songkey:local --mcp
+  ```
+
+**暴露的 MCP 能力清单**：
+- **10 个 MCP Tools**：`songkey_get_graph`（支持 `summary_only=true` 低 Token 摘要）、`songkey_query_path`、`songkey_generate_sql`、`songkey_impact_analysis`、`songkey_import_ddl`、`songkey_sync_rds`、`songkey_inspect_rds`、`songkey_manage_node`、`songkey_manage_relation`、`songkey_graph_snapshot`。
+- **3 个 MCP Resources**：`songkey://graph/summary`、`songkey://graph/snapshot`、`songkey://health`。
+- **3 个 MCP Prompts**：`join_tables_sql`、`analyze_column_change`、`model_schema_from_ddl`。
+
+### 2. Agent Skill（渐进式工作流 + Python 零依赖 CLI）
+
+- 仓库内置标准工作区 Skill：[`/.agents/skills/songkey-graph-sql/SKILL.md`](.agents/skills/songkey-graph-sql/SKILL.md)，支持自动发现并在 MCP 可用时优先调用 `songkey_*` 工具。
+- 当宿主环境未挂载 MCP 时，Agent 可直接调用零依赖（仅 Python 3 标准库）脚本 [`.agents/skills/songkey-graph-sql/scripts/songkey_cli.py`](.agents/skills/songkey-graph-sql/scripts/songkey_cli.py)：
+  ```bash
+  python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 graph --summary
+  python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 query-path --start users.id,roles.id --end user_roles.granted_at --dialect postgres
+  python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 impact orders.user_id --direction both
+  ```
 
 ---
 

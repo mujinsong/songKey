@@ -93,12 +93,12 @@ func GlobalErrorHandler(ctx context.Context, c *app.RequestContext) {
 	})
 }
 
-// CORSMiddleware enables cross-origin requests for frontend tooling and API clients.
+// CORSMiddleware enables cross-origin requests for frontend tooling, MCP clients, and API consumers.
 func CORSMiddleware(ctx context.Context, c *app.RequestContext) {
 	c.Header("Access-Control-Allow-Origin", "*")
 	c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-Request-ID")
-	c.Header("Access-Control-Expose-Headers", "X-Request-ID")
+	c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-Request-ID, Mcp-Session-Id, MCP-Protocol-Version")
+	c.Header("Access-Control-Expose-Headers", "X-Request-ID, Mcp-Session-Id, MCP-Protocol-Version")
 
 	if string(c.Method()) == "OPTIONS" {
 		c.AbortWithStatus(consts.StatusNoContent)

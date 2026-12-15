@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "songkey": {
+      "command": "/path/to/songkey",
+      "args": ["--mcp"],
+      "env": {
+        "SONGKEY_STORAGE_MODE": "memory"
+      }
+    }
+  }
+}

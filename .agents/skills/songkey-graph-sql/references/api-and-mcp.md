@@ -1,0 +1,85 @@
+# songKey MCP & HTTP Reference
+
+songKey exposes native **MCP (spec `2025-03-26`)** over both **Streamable HTTP** (`POST /mcp`) and **Stdio** (`songkey --mcp`), alongside its REST API (`http://localhost:8090`).
+
+---
+
+## MCP Tools (10)
+
+| Tool | Safety Hint | Key Inputs | Description |
+|---|---|---|---|
+| `songkey_get_graph` | Read-only | `label`, `summary_only` | Fetch full graph or compact table/column/cross-edge summary |
+| `songkey_query_path` | Read-only | `start_fields`, `end_fields`, `start_node`, `end_node`, `min`, `max`, `is_direct`, `join_type`, `dialect`, `limit` | Degree-validated shortest paths + combined & per-path SQL |
+| `songkey_generate_sql` | Read-only | Same selectors or `nodes`/`relations`, `join_type`, `dialect` | Synthesize `mysql`, `postgres`, or `ansi` JOIN SQL |
+| `songkey_impact_analysis` | Read-only | `field` (`table.column`) or `node_id`, `direction`, `max_depth`, `include_same_table` | Downstream/upstream/bidirectional dependency trace |
+| `songkey_import_ddl` | Idempotent | `ddl`, `import_foreign_keys`, `link_table_fields`, `infer_relations` | Offline parse `CREATE TABLE` + `ALTER TABLE ADD FOREIGN KEY` |
+| `songkey_sync_rds` | Idempotent | `database`, `tables`, `import_foreign_keys`, `link_table_fields`, `infer_relations` | Sync MySQL/RDS metadata into graph store |
+| `songkey_inspect_rds` | Read-only | `database`, `tables` | List tables & inspect column metadata in active RDS DB |
+| `songkey_manage_node` | Mutating | `action` (`create`/`match`/`update`/`delete`), `id`, `field`, `label`, `name`, `unique`, `degree`, `properties` | Manage column vertices cleanly without losing existing `unique` on partial update |
+| `songkey_manage_relation` | Mutating | `action` (`create`/`match`/`update`/`delete`), `id`, `ids`, `from_node_id`/`from_field`, `to_node_id`/`to_field`, `type`, `to_node_is_unique`, `bidirectional`, `properties` | Manage directed edges by node ID or `table.column` selector |
+| `songkey_graph_snapshot` | Idempotent | `action` (`export`/`import`), `snapshot` | Export or idempotently import portable `GraphSnapshot` JSON |
+
+## MCP Resources (3)
+
+| URI | MIME Type | Purpose |
+|---|---|---|
+| `songkey://graph/summary` | `application/json` | Compact schema map: table counts, columns (`unique`, `degree`, `type`), and cross-table relations |
+| `songkey://graph/snapshot` | `application/json` | Complete portable `GraphSnapshot` JSON |
+| `songkey://health` | `application/json` | Storage mode (`memory`/`neo4j`), connectivity status, active RDS DB, and uptime |
+
+## MCP Prompts (3)
+
+| Prompt | Required Args | Optional Args | Purpose |
+|---|---|---|---|
+| `join_tables_sql` | `start_fields`, `end_fields` | `dialect`, `join_type` | Guided JOIN path discovery & composite-degree satisfaction |
+| `analyze_column_change` | `field` | `direction`, `max_depth` | Guided schema impact check before column changes |
+| `model_schema_from_ddl` | `ddl` | `infer_relations` | Guided DDL ingestion + graph verification |
+
+---
+
+## Client Configuration Examples
+
+### Option A: Streamable HTTP (Recommended when songKey runs as a service / Docker container)
+
+Start songKey HTTP server (default port `8888`, Docker Compose maps `8090:8888`):
+
+```json
+{
+  "mcpServers": {
+    "songkey": {
+      "url": "http://127.0.0.1:8090/mcp"
+    }
+  }
+}
+```
+
+### Option B: Local Stdio Transport (Antigravity / Claude Code / Cursor / Codex / Windsurf)
+
+Using a compiled binary:
+
+```json
+{
+  "mcpServers": {
+    "songkey": {
+      "command": "/path/to/songkey",
+      "args": ["--mcp"],
+      "env": {
+        "SONGKEY_STORAGE_MODE": "memory"
+      }
+    }
+  }
+}
+```
+
+Using Docker image directly in Stdio mode (`--mcp` logs to `stderr`, JSON-RPC on `stdout`):
+
+```json
+{
+  "mcpServers": {
+    "songkey": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "-e", "SONGKEY_STORAGE_MODE=memory", "songkey:local", "--mcp"]
+    }
+  }
+}
+```

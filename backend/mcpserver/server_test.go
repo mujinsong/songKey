@@ -1,0 +1,376 @@
+package mcpserver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"songKey/dao/memory"
+	"songKey/domain"
+	"strings"
+	"testing"
+)
+
+func callRPCPayload(t *testing.T, srv *Server, payload string) (JSONRPCResponse, bool, int) {
+	t.Helper()
+	raw, hasResp, code := srv.HandleHTTPPayload(context.Background(), []byte(payload))
+	if !hasResp {
+		return JSONRPCResponse{}, false, code
+	}
+	var resp JSONRPCResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("unmarshal response %s: %v", string(raw), err)
+	}
+	return resp, true, code
+}
+
+func TestMCPProtocolInitializePingBatchAndErrors(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	// 1. Initialize
+	initResp, hasResp, _ := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test","version":"1.0"}}}`)
+	if !hasResp || initResp.Error != nil {
+		t.Fatalf("initialize failed: %+v", initResp.Error)
+	}
+	var initResult map[string]any
+	_ = json.Unmarshal(initResp.Result, &initResult)
+	if initResult["protocolVersion"] != "2025-03-26" {
+		t.Fatalf("expected protocolVersion 2025-03-26, got %v", initResult["protocolVersion"])
+	}
+
+	// 2. Notification produces no response
+	_, hasNotifResp, _ := srv.HandleHTTPPayload(context.Background(), []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	if hasNotifResp {
+		t.Fatalf("expected no response for notification")
+	}
+
+	// 3. Ping must include non-omitted empty object result:{}
+	rawPing, hasPing, _ := srv.HandleHTTPPayload(context.Background(), []byte(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
+	if !hasPing || !strings.Contains(string(rawPing), `"result":{}`) {
+		t.Fatalf("expected ping result:{}, got %s", string(rawPing))
+	}
+
+	// 4. Unknown method
+	errMethodResp, _, code := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":3,"method":"does/not/exist"}`)
+	if code != CodeMethodNotFound || errMethodResp.Error == nil || errMethodResp.Error.Code != CodeMethodNotFound {
+		t.Fatalf("expected -32601, got code=%d resp=%+v", code, errMethodResp)
+	}
+
+	// 5. Malformed JSON & empty batch
+	badResp, _, parseCode := callRPCPayload(t, srv, `{broken`)
+	if parseCode != CodeParseError || badResp.Error == nil || badResp.Error.Code != CodeParseError {
+		t.Fatalf("expected -32700 parse error, got code=%d resp=%+v", parseCode, badResp)
+	}
+	emptyBatchResp, _, batchCode := callRPCPayload(t, srv, `[]`)
+	if batchCode != CodeInvalidRequest || emptyBatchResp.Error == nil || emptyBatchResp.Error.Code != CodeInvalidRequest {
+		t.Fatalf("expected -32600 invalid request on empty batch, got code=%d resp=%+v", batchCode, emptyBatchResp)
+	}
+
+	// 6. Notification-only batch -> no response; mixed batch -> 1 response
+	_, notifBatchResp, _ := srv.HandleHTTPPayload(context.Background(), []byte(`[{"jsonrpc":"2.0","method":"notifications/initialized"}]`))
+	if notifBatchResp {
+		t.Fatalf("expected no response on notification-only batch")
+	}
+	mixedRaw, hasMixed, _ := srv.HandleHTTPPayload(context.Background(), []byte(`[
+		{"jsonrpc":"2.0","method":"notifications/initialized"},
+		{"jsonrpc":"2.0","id":"b1","method":"ping"}
+	]`))
+	if !hasMixed {
+		t.Fatalf("expected response for mixed batch")
+	}
+	var batchOut []JSONRPCResponse
+	if err := json.Unmarshal(mixedRaw, &batchOut); err != nil || len(batchOut) != 1 {
+		t.Fatalf("expected 1 batch response, got %s (err=%v)", string(mixedRaw), err)
+	}
+}
+
+func TestMCPAllTenToolsResourcesAndPrompts(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	// List tools
+	listResp, _, _ := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":10,"method":"tools/list"}`)
+	var listRes struct {
+		Tools []Tool `json:"tools"`
+	}
+	_ = json.Unmarshal(listResp.Result, &listRes)
+	if len(listRes.Tools) != 10 {
+		t.Fatalf("expected 10 MCP tools, got %d", len(listRes.Tools))
+	}
+
+	invokeTool := func(id int, name string, args any) CallToolResult {
+		payload := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      name,
+				"arguments": args,
+			},
+		}
+		b, _ := json.Marshal(payload)
+		resp, _, _ := callRPCPayload(t, srv, string(b))
+		if resp.Error != nil {
+			t.Fatalf("tool %s JSON-RPC error: %+v", name, resp.Error)
+		}
+		var tr CallToolResult
+		if err := json.Unmarshal(resp.Result, &tr); err != nil {
+			t.Fatalf("unmarshal tool %s result: %v", name, err)
+		}
+		return tr
+	}
+
+	// 1. songkey_get_graph summary_only & label
+	summaryRes := invokeTool(11, "songkey_get_graph", map[string]any{"summary_only": true})
+	if summaryRes.IsError || !strings.Contains(summaryRes.Content[0].Text, `"table_count": 7`) {
+		t.Fatalf("unexpected songkey_get_graph summary: %+v", summaryRes)
+	}
+
+	// 2. songkey_query_path (postgres dialect + composite degree)
+	qpRes := invokeTool(12, "songkey_query_path", map[string]any{
+		"start_fields": []string{"users.id", "roles.id"},
+		"end_fields":   []string{"user_roles.granted_at"},
+		"max":          6,
+		"dialect":      "postgres",
+	})
+	if qpRes.IsError || !strings.Contains(qpRes.Content[0].Text, `"user_roles"`) || !strings.Contains(qpRes.Content[0].Text, `$1`) {
+		t.Fatalf("unexpected songkey_query_path output: %+v", qpRes)
+	}
+
+	// 3. songkey_generate_sql
+	sqlRes := invokeTool(13, "songkey_generate_sql", map[string]any{
+		"start_fields": []string{"users.id"},
+		"end_fields":   []string{"orders.order_no"},
+		"join_type":    "INNER",
+		"dialect":      "ansi",
+	})
+	if sqlRes.IsError || !strings.Contains(sqlRes.Content[0].Text, "INNER JOIN") {
+		t.Fatalf("unexpected songkey_generate_sql output: %+v", sqlRes)
+	}
+
+	// 4. songkey_impact_analysis
+	impRes := invokeTool(14, "songkey_impact_analysis", map[string]any{
+		"field":     "users.id",
+		"direction": "both",
+		"max_depth": 3,
+	})
+	if impRes.IsError || !strings.Contains(impRes.Content[0].Text, `"orders"`) {
+		t.Fatalf("unexpected songkey_impact_analysis output: %+v", impRes)
+	}
+
+	// 5. songkey_manage_node (create, match, update without unique wiping existing, delete)
+	crNode := invokeTool(15, "songkey_manage_node", map[string]any{
+		"action": "create",
+		"label":  "invoices",
+		"name":   "code",
+		"unique": true,
+		"degree": 1,
+	})
+	if crNode.IsError {
+		t.Fatalf("create node failed: %s", crNode.Content[0].Text)
+	}
+	upNode := invokeTool(16, "songkey_manage_node", map[string]any{
+		"action":     "update",
+		"field":      "invoices.code",
+		"degree":     2,
+		"properties": map[string]string{"note": "updated"},
+	})
+	if upNode.IsError || !strings.Contains(upNode.Content[0].Text, `"unique": true`) || !strings.Contains(upNode.Content[0].Text, `"degree": 2`) {
+		t.Fatalf("expected update via field to preserve unique=true and update degree=2: %+v", upNode)
+	}
+
+	// 6. songkey_manage_relation (create with from_field/to_field + bidirectional, match, update, delete)
+	crRel := invokeTool(17, "songkey_manage_relation", map[string]any{
+		"action":        "create",
+		"from_field":    "orders.id",
+		"to_field":      "invoices.code",
+		"type":          "FK",
+		"bidirectional": true,
+	})
+	if crRel.IsError {
+		t.Fatalf("create relation failed: %+v", crRel)
+	}
+	var crRelPayload domain.Result
+	_ = json.Unmarshal([]byte(crRel.Content[0].Text), &crRelPayload)
+	if len(crRelPayload.Relations) != 2 {
+		t.Fatalf("expected 2 bidirectional relations, got %d", len(crRelPayload.Relations))
+	}
+	relID := crRelPayload.Relations[0].Id
+	upRel := invokeTool(18, "songkey_manage_relation", map[string]any{
+		"action":     "update",
+		"id":         relID,
+		"properties": map[string]string{"comment": "invoice-order link"},
+	})
+	if upRel.IsError || !strings.Contains(upRel.Content[0].Text, "invoice-order link") {
+		t.Fatalf("update relation failed: %+v", upRel)
+	}
+	delRel := invokeTool(19, "songkey_manage_relation", map[string]any{
+		"action": "delete",
+		"ids":    []int64{relID, crRelPayload.Relations[1].Id},
+	})
+	if delRel.IsError {
+		t.Fatalf("delete relation failed: %+v", delRel)
+	}
+	delNode := invokeTool(20, "songkey_manage_node", map[string]any{
+		"action": "delete",
+		"field":  "invoices.code",
+	})
+	if delNode.IsError {
+		t.Fatalf("delete node failed: %+v", delNode)
+	}
+
+	// 7. songkey_inspect_rds & songkey_sync_rds
+	rdsInfo := invokeTool(21, "songkey_inspect_rds", map[string]any{
+		"database": "analytics_demo",
+		"tables":   []string{"sessions"},
+	})
+	if rdsInfo.IsError || !strings.Contains(rdsInfo.Content[0].Text, `"ip_addr"`) {
+		t.Fatalf("unexpected songkey_inspect_rds: %+v", rdsInfo)
+	}
+	syncRes := invokeTool(22, "songkey_sync_rds", map[string]any{
+		"database":        "songkey_demo",
+		"infer_relations": true,
+	})
+	if syncRes.IsError || !strings.Contains(syncRes.Content[0].Text, `"songkey_demo"`) {
+		t.Fatalf("unexpected songkey_sync_rds: %+v", syncRes)
+	}
+
+	// 8. songkey_import_ddl & songkey_graph_snapshot on isolated store
+	emptyMem := memory.NewEmptyMemoryStore()
+	emptySrv := NewServer(emptyMem, emptyMem, "memory")
+	ddlRaw, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      23,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "songkey_import_ddl",
+			"arguments": map[string]any{
+				"ddl": "CREATE TABLE orgs (id BIGINT PRIMARY KEY, title VARCHAR(64)); CREATE TABLE teams (id BIGINT PRIMARY KEY, org_id BIGINT REFERENCES orgs(id));",
+			},
+		},
+	})
+	ddlResp, _, _ := callRPCPayload(t, emptySrv, string(ddlRaw))
+	var ddlTR CallToolResult
+	_ = json.Unmarshal(ddlResp.Result, &ddlTR)
+	if ddlTR.IsError || !strings.Contains(ddlTR.Content[0].Text, `"teams"`) {
+		t.Fatalf("songkey_import_ddl failed: %+v", ddlTR)
+	}
+
+	// Tool validation error sets isError=true, while unknown tool returns JSON-RPC -32602
+	errTool := invokeTool(24, "songkey_import_ddl", map[string]any{"ddl": "   "})
+	if !errTool.IsError {
+		t.Fatalf("expected isError=true for empty ddl")
+	}
+	unkToolResp, _, unkCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"unknown_tool"}}`)
+	if unkCode != CodeInvalidParams || unkToolResp.Error == nil {
+		t.Fatalf("expected -32602 for unknown tool, got %+v", unkToolResp)
+	}
+
+	// Export -> Import snapshot round-trip
+	expTR := invokeTool(26, "songkey_graph_snapshot", map[string]any{"action": "export"})
+	var snap domain.GraphSnapshot
+	_ = json.Unmarshal([]byte(expTR.Content[0].Text), &snap)
+	if len(snap.Nodes) == 0 {
+		t.Fatalf("expected non-empty snapshot")
+	}
+	impMem := memory.NewEmptyMemoryStore()
+	impSrv := NewServer(impMem, impMem, "memory")
+	impReq, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      27,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "songkey_graph_snapshot",
+			"arguments": map[string]any{"action": "import", "snapshot": snap},
+		},
+	})
+	impResp, _, _ := callRPCPayload(t, impSrv, string(impReq))
+	var impTR CallToolResult
+	_ = json.Unmarshal(impResp.Result, &impTR)
+	if impTR.IsError || !strings.Contains(impTR.Content[0].Text, `"imported_nodes"`) {
+		t.Fatalf("snapshot import failed: %+v", impTR)
+	}
+
+	// 9. Resources
+	resListResp, _, _ := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":30,"method":"resources/list"}`)
+	if resListResp.Error != nil || !strings.Contains(string(resListResp.Result), ResourceGraphSummary) {
+		t.Fatalf("unexpected resources/list: %+v", resListResp)
+	}
+	for _, uri := range []string{ResourceGraphSummary, ResourceGraphSnapshot, ResourceHealth} {
+		req, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      31,
+			"method":  "resources/read",
+			"params":  map[string]string{"uri": uri},
+		})
+		rResp, _, _ := callRPCPayload(t, srv, string(req))
+		if rResp.Error != nil || len(rResp.Result) == 0 {
+			t.Fatalf("resources/read(%s) failed: %+v", uri, rResp.Error)
+		}
+	}
+	nfResp, _, nfCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":32,"method":"resources/read","params":{"uri":"songkey://missing"}}`)
+	if nfCode != CodeResourceNotFound || nfResp.Error == nil {
+		t.Fatalf("expected -32002 for missing resource, got %+v", nfResp)
+	}
+
+	// 10. Prompts
+	prListResp, _, _ := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":40,"method":"prompts/list"}`)
+	if prListResp.Error != nil || !strings.Contains(string(prListResp.Result), "join_tables_sql") {
+		t.Fatalf("unexpected prompts/list: %+v", prListResp)
+	}
+	for _, tc := range []struct {
+		name string
+		args map[string]string
+	}{
+		{"join_tables_sql", map[string]string{"start_fields": "users.id", "end_fields": "orders.id", "dialect": "postgres"}},
+		{"analyze_column_change", map[string]string{"field": "users.id"}},
+		{"model_schema_from_ddl", map[string]string{"ddl": "CREATE TABLE x (id INT PRIMARY KEY);", "infer_relations": "true"}},
+	} {
+		req, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      41,
+			"method":  "prompts/get",
+			"params":  map[string]any{"name": tc.name, "arguments": tc.args},
+		})
+		pResp, _, _ := callRPCPayload(t, srv, string(req))
+		if pResp.Error != nil || !strings.Contains(string(pResp.Result), `"messages"`) {
+			t.Fatalf("prompts/get(%s) failed: %+v", tc.name, pResp.Error)
+		}
+	}
+	badPrResp, _, badPrCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":42,"method":"prompts/get","params":{"name":"join_tables_sql","arguments":{"start_fields":"users.id"}}}`)
+	if badPrCode != CodeInvalidParams || badPrResp.Error == nil {
+		t.Fatalf("expected -32602 for missing prompt arg, got %+v", badPrResp)
+	}
+}
+
+func TestServeStdioEndToEnd(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		``,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"songkey_query_path","arguments":{"start_fields":["users.id"],"end_fields":["orders.order_no"]}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("ServeStdio failed: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected exactly 3 JSON-RPC response lines (notification omitted), got %d:\n%s", len(lines), out.String())
+	}
+	for i, line := range lines {
+		var resp JSONRPCResponse
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("line %d is invalid JSON: %v (%s)", i, err, line)
+		}
+		if resp.Error != nil {
+			t.Fatalf("line %d returned error: %+v", i, resp.Error)
+		}
+	}
+}

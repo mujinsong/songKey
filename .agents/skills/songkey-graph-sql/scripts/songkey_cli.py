@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Zero-dependency CLI wrapper for the songKey HTTP API."""
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+DEFAULT_URL = os.environ.get("SONGKEY_URL", "http://127.0.0.1:8090")
+
+
+def request_json(base_url, method, path, body=None):
+    url = base_url.rstrip("/") + path
+    data = None
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(err_body)
+            msg = parsed.get("status_msg") or parsed.get("message") or err_body
+        except json.JSONDecodeError:
+            msg = err_body
+        raise RuntimeError(f"HTTP {exc.code}: {msg}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Connection failed ({url}): {exc.reason}") from exc
+
+    parsed = json.loads(raw) if raw else {}
+    status_code = parsed.get("status_code")
+    if status_code is not None and status_code != 200:
+        raise RuntimeError(parsed.get("status_msg") or f"API status_code={status_code}")
+    return parsed
+
+
+def summarize_graph(graph_obj):
+    nodes = graph_obj.get("Nodes") or []
+    rels = graph_obj.get("Relations") or []
+    tables = {}
+    node_names = {}
+
+    for n in nodes:
+        props = n.get("properties") or {}
+        lbl = n.get("label") or "default"
+        col = n.get("name") or props.get("name") or f"node_{n.get('id')}"
+        deg = n.get("degree") or int(props.get("degree") or 1)
+        node_names[n.get("id")] = f"{lbl}.{col}"
+        tables.setdefault(lbl, []).append({
+            "id": n.get("id"),
+            "name": col,
+            "type": props.get("type", ""),
+            "unique": bool(n.get("unique")),
+            "degree": deg,
+        })
+
+    for cols in tables.values():
+        cols.sort(key=lambda c: c["id"])
+
+    cross = []
+    for r in rels:
+        if r.get("type") == "SAME_TABLE":
+            continue
+        fn = r.get("from_node") or {}
+        tn = r.get("to_node") or {}
+        cross.append({
+            "id": r.get("id"),
+            "from": node_names.get(fn.get("id"), f"#{fn.get('id')}"),
+            "to": node_names.get(tn.get("id"), f"#{tn.get('id')}"),
+            "type": r.get("type"),
+            "to_node_is_unique": bool(r.get("to_node_is_unique")),
+            "constraint": (r.get("properties") or {}).get("constraint", ""),
+        })
+
+    return {
+        "table_count": len(tables),
+        "node_count": len(nodes),
+        "relation_count": len(rels),
+        "tables": tables,
+        "cross_table_relations": cross,
+    }
+
+
+def split_csv_args(values):
+    out = []
+    for v in values or []:
+        for part in v.split(","):
+            s = part.strip()
+            if s:
+                out.append(s)
+    return out
+
+
+def cmd_health(args):
+    res = request_json(args.url, "GET", "/health")
+    print(json.dumps(res.get("attach", res), ensure_ascii=False, indent=2))
+
+
+def cmd_graph(args):
+    path = "/graph"
+    if args.label:
+        path += "?" + urllib.parse.urlencode({"label": args.label})
+    res = request_json(args.url, "GET", path)
+    result = (res.get("attach") or {}).get("result", {})
+    if args.summary:
+        result = summarize_graph(result)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def cmd_import_ddl(args):
+    if args.file and args.file != "-":
+        with open(args.file, "r", encoding="utf-8") as fh:
+            ddl = fh.read()
+    else:
+        ddl = sys.stdin.read()
+
+    if not ddl.strip():
+        raise RuntimeError("empty DDL input; pass --file PATH or pipe SQL via stdin")
+
+    payload = {
+        "ddl": ddl,
+        "import_foreign_keys": not args.no_fk,
+        "link_table_fields": not args.no_same_table,
+        "infer_relations": bool(args.infer),
+    }
+    res = request_json(args.url, "POST", "/importDdl", payload)
+    print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
+
+
+def cmd_query_path(args):
+    starts = split_csv_args(args.start)
+    ends = split_csv_args(args.end)
+    if not starts or not ends:
+        raise RuntimeError("--start and --end are required (e.g. --start users.id --end orders.order_no)")
+
+    payload = {
+        "start_fields": starts,
+        "end_fields": ends,
+        "min": args.min,
+        "max": args.max,
+        "is_direct": bool(args.direct),
+        "join_type": args.join,
+        "dialect": args.dialect,
+    }
+    res = request_json(args.url, "POST", "/queryPath", payload)
+    result = (res.get("attach") or {}).get("result", {})
+    if args.sql_only:
+        sql_obj = result.get("sql") or {}
+        print(sql_obj.get("sql", ""))
+        return
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def cmd_impact(args):
+    payload = {
+        "field": args.field,
+        "direction": args.direction,
+        "max_depth": args.max_depth,
+        "include_same_table": not args.no_same_table,
+    }
+    res = request_json(args.url, "POST", "/impactAnalysis", payload)
+    print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
+
+
+def cmd_sync_rds(args):
+    if args.database:
+        request_json(args.url, "GET", "/changeRdsDb?" + urllib.parse.urlencode({"dbName": args.database}))
+    payload = {
+        "tables": split_csv_args(args.tables),
+        "import_foreign_keys": not args.no_fk,
+        "link_table_fields": not args.no_same_table,
+        "infer_relations": bool(args.infer),
+    }
+    res = request_json(args.url, "POST", "/syncRdsToGraph", payload)
+    print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
+
+
+def cmd_export(args):
+    res = request_json(args.url, "GET", "/exportGraph")
+    print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
+
+
+def build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--url", dest="sub_url", default=None, help=f"songKey server URL (default: {DEFAULT_URL})")
+
+    parser = argparse.ArgumentParser(
+        description="CLI helper for querying and modeling schemas with songKey.",
+    )
+    parser.add_argument("--url", dest="url", default=DEFAULT_URL, help=f"songKey server URL (default: {DEFAULT_URL})")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_health = sub.add_parser("health", parents=[common], help="Check /health connectivity")
+    p_health.set_defaults(func=cmd_health)
+
+    p_graph = sub.add_parser("graph", parents=[common], help="Inspect loaded graph nodes and edges")
+    p_graph.add_argument("--label", default="", help="Optional table label filter")
+    p_graph.add_argument("--summary", action="store_true", help="Print compact table/column/FK summary")
+    p_graph.set_defaults(func=cmd_graph)
+
+    p_ddl = sub.add_parser("import-ddl", parents=[common], help="Import CREATE TABLE / ALTER TABLE DDL")
+    p_ddl.add_argument("--file", default="", help="Path to SQL DDL file (reads stdin if omitted or '-')")
+    p_ddl.add_argument("--infer", action="store_true", help="Infer logical *_id foreign keys")
+    p_ddl.add_argument("--no-fk", action="store_true", help="Skip declared FOREIGN KEY edges")
+    p_ddl.add_argument("--no-same-table", action="store_true", help="Skip intra-table SAME_TABLE edges")
+    p_ddl.set_defaults(func=cmd_import_ddl)
+
+    p_qp = sub.add_parser("query-path", parents=[common], help="Find degree-validated paths and synthesize SQL")
+    p_qp.add_argument("--start", action="append", required=True, help="Start column(s) as table.column (repeatable or comma-separated)")
+    p_qp.add_argument("--end", action="append", required=True, help="Target column(s) as table.column (repeatable or comma-separated)")
+    p_qp.add_argument("--join", choices=["LEFT", "INNER"], default="LEFT", help="JOIN type")
+    p_qp.add_argument("--dialect", choices=["mysql", "postgres", "ansi"], default="mysql", help="SQL dialect")
+    p_qp.add_argument("--min", type=int, default=1, help="Min hops")
+    p_qp.add_argument("--max", type=int, default=8, help="Max hops (<= 15)")
+    p_qp.add_argument("--direct", action="store_true", help="Restrict to direct 1-hop edges")
+    p_qp.add_argument("--sql-only", action="store_true", help="Print only synthesized SQL text")
+    p_qp.set_defaults(func=cmd_query_path)
+
+    p_imp = sub.add_parser("impact", parents=[common], help="Analyze upstream/downstream column change impact")
+    p_imp.add_argument("field", help="Origin column formatted as table.column")
+    p_imp.add_argument("--direction", choices=["downstream", "upstream", "both"], default="downstream")
+    p_imp.add_argument("--max-depth", type=int, default=3)
+    p_imp.add_argument("--no-same-table", action="store_true", help="Exclude SAME_TABLE links during trace")
+    p_imp.set_defaults(func=cmd_impact)
+
+    p_sync = sub.add_parser("sync-rds", parents=[common], help="Sync connected MySQL/RDS schema into graph")
+    p_sync.add_argument("--database", default="", help="Switch RDS database before syncing")
+    p_sync.add_argument("--tables", action="append", help="Specific table names (comma-separated or repeatable)")
+    p_sync.add_argument("--infer", action="store_true", help="Infer logical *_id foreign keys")
+    p_sync.add_argument("--no-fk", action="store_true", help="Skip declared FK edges")
+    p_sync.add_argument("--no-same-table", action="store_true", help="Skip SAME_TABLE edges")
+    p_sync.set_defaults(func=cmd_sync_rds)
+
+    p_exp = sub.add_parser("export", parents=[common], help="Export GraphSnapshot JSON")
+    p_exp.set_defaults(func=cmd_export)
+
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    if getattr(args, "sub_url", None):
+        args.url = args.sub_url
+    try:
+        args.func(args)
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

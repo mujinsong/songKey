@@ -370,3 +370,120 @@ func TestAllHTTPEndpointsWithMemoryStore(t *testing.T) {
 		t.Fatalf("expected sanitized X-Request-ID header, got %q", rid)
 	}
 }
+
+func TestMCPStreamableHTTPEndpoints(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(&Dependencies{
+		Config: &config.Config{StorageMode: config.StorageModeMemory, ServerAddr: ":0"},
+		Graph:  mem,
+		RDS:    mem,
+	})
+
+	// 1. initialize
+	code, initBody := performJSON(t, srv, http.MethodPost, "/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"protocolVersion": "2025-03-26"},
+	})
+	if code != http.StatusOK || initBody["error"] != nil {
+		t.Fatalf("POST /mcp initialize failed: code=%d body=%+v", code, initBody)
+	}
+	initRes := initBody["result"].(map[string]any)
+	if initRes["protocolVersion"] != "2025-03-26" {
+		t.Fatalf("unexpected protocolVersion: %+v", initRes)
+	}
+
+	// 2. Notification returns 202 Accepted with empty body
+	notifRaw := []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	wNotif := ut.PerformRequest(srv.Engine, http.MethodPost, "/mcp", &ut.Body{Body: bytes.NewReader(notifRaw), Len: len(notifRaw)},
+		ut.Header{Key: "Content-Type", Value: "application/json"})
+	if wNotif.Result().StatusCode() != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted for notification, got %d", wNotif.Result().StatusCode())
+	}
+
+	// 3. tools/list & tools/call
+	code, toolsBody := performJSON(t, srv, http.MethodPost, "/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/list",
+	})
+	toolsList := toolsBody["result"].(map[string]any)["tools"].([]any)
+	if code != http.StatusOK || len(toolsList) != 10 {
+		t.Fatalf("expected 10 tools on /mcp tools/list, got code=%d count=%d", code, len(toolsList))
+	}
+
+	code, callBody := performJSON(t, srv, http.MethodPost, "/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "songkey_query_path",
+			"arguments": map[string]any{
+				"start_fields": []string{"users.id", "roles.id"},
+				"end_fields":   []string{"user_roles.granted_at"},
+				"max":          6,
+				"dialect":      "postgres",
+			},
+		},
+	})
+	if code != http.StatusOK || callBody["error"] != nil {
+		t.Fatalf("tools/call failed: code=%d body=%+v", code, callBody)
+	}
+	contentTxt := callBody["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(contentTxt, "$1") || !strings.Contains(contentTxt, "user_roles") {
+		t.Fatalf("unexpected query_path tool text: %s", contentTxt)
+	}
+
+	// 4. resources/read & prompts/get
+	code, resBody := performJSON(t, srv, http.MethodPost, "/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "resources/read",
+		"params":  map[string]string{"uri": "songkey://graph/summary"},
+	})
+	if code != http.StatusOK || len(resBody["result"].(map[string]any)["contents"].([]any)) != 1 {
+		t.Fatalf("resources/read failed: code=%d body=%+v", code, resBody)
+	}
+
+	code, promptBody := performJSON(t, srv, http.MethodPost, "/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "prompts/get",
+		"params": map[string]any{
+			"name":      "join_tables_sql",
+			"arguments": map[string]string{"start_fields": "users.id", "end_fields": "orders.id"},
+		},
+	})
+	if code != http.StatusOK || len(promptBody["result"].(map[string]any)["messages"].([]any)) == 0 {
+		t.Fatalf("prompts/get failed: code=%d body=%+v", code, promptBody)
+	}
+
+	// 5. Malformed JSON -> 400 Parse Error (-32700)
+	badRaw := []byte(`{not json`)
+	wBad := ut.PerformRequest(srv.Engine, http.MethodPost, "/mcp", &ut.Body{Body: bytes.NewReader(badRaw), Len: len(badRaw)},
+		ut.Header{Key: "Content-Type", Value: "application/json"})
+	if wBad.Result().StatusCode() != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed JSON on /mcp, got %d", wBad.Result().StatusCode())
+	}
+	var badParsed map[string]any
+	_ = json.Unmarshal(wBad.Result().Body(), &badParsed)
+	if badParsed["error"].(map[string]any)["code"] != float64(-32700) {
+		t.Fatalf("expected -32700 parse error code, got %+v", badParsed)
+	}
+
+	// 6. GET /mcp -> 405, DELETE /mcp -> 204, OPTIONS /mcp CORS headers
+	wGet := ut.PerformRequest(srv.Engine, http.MethodGet, "/mcp", nil)
+	if wGet.Result().StatusCode() != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /mcp, got %d", wGet.Result().StatusCode())
+	}
+	wDel := ut.PerformRequest(srv.Engine, http.MethodDelete, "/mcp", nil)
+	if wDel.Result().StatusCode() != http.StatusNoContent {
+		t.Fatalf("expected 204 for DELETE /mcp, got %d", wDel.Result().StatusCode())
+	}
+	wOpt := ut.PerformRequest(srv.Engine, http.MethodOptions, "/mcp", nil)
+	allowHdrs := wOpt.Result().Header.Get("Access-Control-Allow-Headers")
+	if !strings.Contains(allowHdrs, "Mcp-Session-Id") || !strings.Contains(allowHdrs, "MCP-Protocol-Version") {
+		t.Fatalf("expected MCP CORS headers, got %q", allowHdrs)
+	}
+}
