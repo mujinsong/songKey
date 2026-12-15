@@ -221,11 +221,17 @@
 
     renderList($("start-chips"), state.startIds, "chip-start", (id) => {
       state.startIds = state.startIds.filter((x) => x !== id);
+      if (state.startIds.length === 0) {
+        resetQueryOutput();
+      }
       syncHighlights();
       renderChips();
     });
     renderList($("end-chips"), state.endIds, "chip-end", (id) => {
       state.endIds = state.endIds.filter((x) => x !== id);
+      if (state.endIds.length === 0) {
+        resetQueryOutput();
+      }
       syncHighlights();
       renderChips();
     });

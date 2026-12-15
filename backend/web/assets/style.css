@@ -792,7 +792,7 @@ body {
   stroke-width: 2.8;
 }
 
-.node-rect.dimmed {
+.node-group.dimmed {
   opacity: 0.25;
 }
 

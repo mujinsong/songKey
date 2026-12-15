@@ -3,6 +3,8 @@ package rds
 import (
 	"context"
 	"fmt"
+	"log"
+	"os"
 	"songKey/config"
 	"songKey/domain"
 	"songKey/global"
@@ -12,6 +14,7 @@ import (
 
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 // MySQLStore implements dao.RDSStore backed by MySQL via GORM with thread-safe database switching.
@@ -32,19 +35,29 @@ func NewMySQLStore(cfg *config.Config) (*MySQLStore, error) {
 			return nil, fmt.Errorf("invalid RDS database name: %w", err)
 		}
 	}
-	db, err := openAndPing(cfg.BuildRDSDSN(cfg.RDSDBName))
+	cfgCopy := *cfg
+	db, err := openAndPing(cfgCopy.BuildRDSDSN(cfgCopy.RDSDBName))
 	if err != nil {
 		return nil, err
 	}
 	return &MySQLStore{
-		cfg:    cfg,
+		cfg:    &cfgCopy,
 		db:     db,
-		dbName: cfg.RDSDBName,
+		dbName: cfgCopy.RDSDBName,
 	}, nil
 }
 
 func openAndPing(dsn string) (*gorm.DB, error) {
-	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{})
+	stderrLogger := gormlogger.New(
+		log.New(os.Stderr, "\r\n", log.LstdFlags),
+		gormlogger.Config{
+			SlowThreshold:             time.Second,
+			LogLevel:                  gormlogger.Warn,
+			IgnoreRecordNotFoundError: true,
+			Colorful:                  false,
+		},
+	)
+	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{Logger: stderrLogger})
 	if err != nil {
 		return nil, err
 	}
@@ -202,13 +215,17 @@ func (s *MySQLStore) ChangeDB(ctx context.Context, dbName string) error {
 	}
 
 	s.mu.RLock()
-	cfg := s.cfg
+	var cfgCopy config.Config
+	hasCfg := s.cfg != nil
+	if hasCfg {
+		cfgCopy = *s.cfg
+	}
 	s.mu.RUnlock()
-	if cfg == nil {
+	if !hasCfg {
 		return fmt.Errorf("rds config is nil")
 	}
 
-	newDSN := cfg.BuildRDSDSN(dbName)
+	newDSN := cfgCopy.BuildRDSDSN(dbName)
 	newDB, err := openAndPing(newDSN)
 	if err != nil {
 		return err
@@ -224,7 +241,8 @@ func (s *MySQLStore) ChangeDB(ctx context.Context, dbName string) error {
 	oldDB := s.db
 	s.db = newDB
 	s.dbName = dbName
-	s.cfg.RDSDBName = dbName
+	cfgCopy.RDSDBName = dbName
+	s.cfg = &cfgCopy
 	global.RdsDb = newDB
 	s.mu.Unlock()
 

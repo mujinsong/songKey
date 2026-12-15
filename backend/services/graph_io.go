@@ -81,13 +81,17 @@ func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *d
 	keyToNewID := make(map[string]int64, len(snapshot.Nodes))
 	importedNodes := make([]domain.Node, 0, len(snapshot.Nodes))
 
-	for _, nd := range snapshot.Nodes {
+	for i, nd := range snapshot.Nodes {
 		nd.Normalize()
 		if nd.Label == "" {
 			return nil, fmt.Errorf("imported node (id=%d) is missing label", nd.Id)
 		}
 		if nd.DisplayName() == "" {
-			nd.Name = fmt.Sprintf("field_%d", nd.Id)
+			if nd.Id >= 0 {
+				nd.Name = fmt.Sprintf("field_%d", nd.Id)
+			} else {
+				nd.Name = fmt.Sprintf("field_idx_%d", i)
+			}
 			nd.Normalize()
 		}
 		merged, err := store.MergeFieldNode(ctx, &nd)

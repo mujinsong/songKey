@@ -276,9 +276,48 @@ func syncSchemaToGraph(
 	// 4. Optional heuristic FK inference based on *_id naming conventions
 	if inferRelations {
 		tableSet := make(map[string]bool, len(tables))
+		batchTableSet := make(map[string]bool, len(tables))
+		tableSinglePK := make(map[string]domain.Node, len(tables))
 		for _, t := range tables {
 			tableSet[t] = true
+			batchTableSet[t] = true
+			if len(tablePKs[t]) == 1 {
+				if nd, ok := nodeByKey[t+"."+tablePKs[t][0].Field]; ok {
+					tableSinglePK[t] = nd
+				}
+			}
 		}
+
+		// Seed existing graph tables, single PKs, and existing FK pairs so incremental imports
+		// can infer relations toward tables created in earlier imports without duplicating real FKs.
+		if existingGraph, gErr := graphStore.GetAllGraph(ctx); gErr == nil && existingGraph != nil {
+			existingPKs := make(map[string][]domain.Node)
+			for _, nd := range existingGraph.Nodes {
+				nd.Normalize()
+				col := nd.DisplayName()
+				if nd.Label == "" || col == "" {
+					continue
+				}
+				tableSet[nd.Label] = true
+				if _, exists := nodeByKey[nd.Label+"."+col]; !exists {
+					nodeByKey[nd.Label+"."+col] = nd
+				}
+				if nd.Properties["key"] == "PRI" {
+					existingPKs[nd.Label] = append(existingPKs[nd.Label], nd)
+				}
+			}
+			for tbl, pks := range existingPKs {
+				if !batchTableSet[tbl] && len(pks) == 1 {
+					tableSinglePK[tbl] = pks[0]
+				}
+			}
+			for _, r := range existingGraph.Relations {
+				if r.Type == "FK" && r.FromNode != nil && r.ToNode != nil {
+					fkPairs[fmt.Sprintf("%d->%d", r.FromNode.Id, r.ToNode.Id)] = true
+				}
+			}
+		}
+
 		for _, table := range tables {
 			for _, f := range fieldsByTable[table] {
 				if !strings.HasSuffix(f.Field, "_id") || f.Field == "id" {
@@ -290,8 +329,19 @@ func syncSchemaToGraph(
 					continue
 				}
 				src, okSrc := lookupNode(table, f.Field)
+				if !okSrc {
+					continue
+				}
 				dst, okDst := lookupNode(targetTable, "id")
-				if !okSrc || !okDst {
+				if !okDst {
+					if pkNode, okPK := tableSinglePK[targetTable]; okPK {
+						dst, okDst = pkNode, true
+					}
+				}
+				if !okDst {
+					dst, okDst = lookupNode(targetTable, prefix+"_id")
+				}
+				if !okDst {
 					continue
 				}
 				if fkPairs[fmt.Sprintf("%d->%d", src.Id, dst.Id)] {

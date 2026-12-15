@@ -172,6 +172,9 @@
       window.addEventListener("mouseup", () => {
         if ((this.draggingNode && this.draggingNode.moved) || (this.draggingTable && this.draggingTable.moved)) {
           this.suppressNextClick = true;
+          setTimeout(() => {
+            this.suppressNextClick = false;
+          }, 0);
         }
         this.draggingNode = null;
         this.draggingTable = null;
@@ -575,11 +578,14 @@
         const pos = this.positions.get(n.id);
         if (!pos) continue;
 
-        const g = createEl("g", { transform: `translate(${pos.x}, ${pos.y})` });
         const fieldName = n.name || (n.properties && n.properties.name) || `node_${n.id}`;
         const deg = n.degree || (n.properties && parseInt(n.properties.degree || "1", 10)) || 1;
         const hay = `${n.label}.${fieldName}`.toLowerCase();
         const matchesSearch = !this.searchTerm || hay.includes(this.searchTerm);
+        const g = createEl("g", {
+          transform: `translate(${pos.x}, ${pos.y})`,
+          class: matchesSearch ? "node-group" : "node-group dimmed",
+        });
 
         let rectCls = "node-rect";
         if (n.unique) rectCls += " unique";
@@ -588,7 +594,6 @@
         if (this.startSet.has(n.id)) rectCls += " start-node";
         if (this.endSet.has(n.id)) rectCls += " end-node";
         if (this.selectedNodeId === n.id) rectCls += " selected";
-        if (!matchesSearch) rectCls += " dimmed";
 
         const rect = createEl("rect", {
           width: NODE_W,
@@ -710,7 +715,7 @@
         ".node-rect.start-node { stroke: #10b981; stroke-width: 2.6; fill: #0f2f26; }",
         ".node-rect.end-node { stroke: #f59e0b; stroke-width: 2.6; fill: #33230c; }",
         ".node-rect.selected { stroke: #f472b6; stroke-width: 2.8; }",
-        ".node-rect.dimmed { opacity: 0.25; }",
+        ".node-group.dimmed { opacity: 0.25; }",
         ".node-title { fill: #f1f5f9; font-size: 12px; font-weight: 600; }",
         ".node-meta { fill: #94a3b8; font-size: 10px; }",
       ].join("\n");

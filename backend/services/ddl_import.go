@@ -42,6 +42,8 @@ func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, err
 
 	var tables []schemaTableInput
 	var fks []domain.ForeignKeyInfo
+	var alters []alterTableResult
+	var indexes []createIndexResult
 	tableSeen := make(map[string]bool)
 	tableIdxByName := make(map[string]int)
 
@@ -61,17 +63,25 @@ func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, err
 			continue
 		}
 
-		if alterTbl, alterFKs, okAlter := parseAlterTableForeignKeys(stmt); okAlter {
-			fks = append(fks, alterFKs...)
-			if idx, exists := tableIdxByName[alterTbl]; exists {
-				for _, fk := range alterFKs {
-					for fi := range tables[idx].Fields {
-						if tables[idx].Fields[fi].Field == fk.ColumnName && tables[idx].Fields[fi].Key == "" {
-							tables[idx].Fields[fi].Key = "MUL"
-						}
-					}
-				}
-			}
+		if alterRes, okAlter := parseAlterTableConstraints(stmt); okAlter {
+			fks = append(fks, alterRes.fks...)
+			alters = append(alters, alterRes)
+			continue
+		}
+
+		if idxRes, okIdx := parseCreateIndexStatement(stmt); okIdx {
+			indexes = append(indexes, idxRes)
+		}
+	}
+
+	for _, alterRes := range alters {
+		if idx, exists := tableIdxByName[alterRes.table]; exists {
+			applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
+		}
+	}
+	for _, idxRes := range indexes {
+		if idx, exists := tableIdxByName[idxRes.table]; exists {
+			applyTableFieldKeys(tables[idx].Fields, nil, idxRes.uniqueCols, idxRes.mulCols)
 		}
 	}
 
@@ -418,13 +428,39 @@ func parseCreateTableStatement(stmt string) (schemaTableInput, []domain.ForeignK
 		return schemaTableInput{}, nil, false, fmt.Errorf("table %q contains no parseable columns", tableName)
 	}
 
+	applyTableKeySets(fields, pkSet, uniqueSet, mulSet)
+
+	return schemaTableInput{Table: tableName, Fields: fields}, fks, true, nil
+}
+
+func applyTableFieldKeys(fields []domain.FieldInfo, pkCols, uniqueCols, mulCols []string) {
+	pkSet := make(map[string]bool, len(pkCols))
+	for _, col := range pkCols {
+		pkSet[col] = true
+	}
+	uniqueSet := make(map[string]bool, len(uniqueCols))
+	for _, col := range uniqueCols {
+		uniqueSet[col] = true
+	}
+	mulSet := make(map[string]bool, len(mulCols))
+	for _, col := range mulCols {
+		mulSet[col] = true
+	}
+	applyTableKeySets(fields, pkSet, uniqueSet, mulSet)
+}
+
+func applyTableKeySets(fields []domain.FieldInfo, pkSet, uniqueSet, mulSet map[string]bool) {
+	fieldIdx := make(map[string]int, len(fields))
+	for i, f := range fields {
+		fieldIdx[f.Field] = i
+	}
 	for col := range mulSet {
 		if idx, ok := fieldIdx[col]; ok && fields[idx].Key == "" {
 			fields[idx].Key = "MUL"
 		}
 	}
 	for col := range uniqueSet {
-		if idx, ok := fieldIdx[col]; ok {
+		if idx, ok := fieldIdx[col]; ok && fields[idx].Key != "PRI" {
 			fields[idx].Key = "UNI"
 		}
 	}
@@ -434,8 +470,6 @@ func parseCreateTableStatement(stmt string) (schemaTableInput, []domain.ForeignK
 			fields[idx].Null = "NO"
 		}
 	}
-
-	return schemaTableInput{Table: tableName, Fields: fields}, fks, true, nil
 }
 
 func parseForeignKeyClause(tableName, constraintName, work string) ([]domain.ForeignKeyInfo, []string) {
@@ -483,26 +517,50 @@ func parseForeignKeyClause(tableName, constraintName, work string) ([]domain.For
 	return fks, validLocal
 }
 
-func parseAlterTableForeignKeys(stmt string) (string, []domain.ForeignKeyInfo, bool) {
+type alterTableResult struct {
+	table      string
+	fks        []domain.ForeignKeyInfo
+	pkCols     []string
+	uniqueCols []string
+	mulCols    []string
+}
+
+type createIndexResult struct {
+	table      string
+	uniqueCols []string
+	mulCols    []string
+}
+
+func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 	trimmed := strings.TrimSpace(stmt)
 	if trimmed == "" {
-		return "", nil, false
+		return alterTableResult{}, false
 	}
 
 	pos := 0
 	tok, nextPos := readWordOrQuoted(trimmed, pos)
 	if !strings.EqualFold(tok, "ALTER") {
-		return "", nil, false
+		return alterTableResult{}, false
 	}
 	pos = nextPos
 	tok, nextPos = readWordOrQuoted(trimmed, pos)
 	if !strings.EqualFold(tok, "TABLE") {
-		return "", nil, false
+		return alterTableResult{}, false
 	}
 	pos = nextPos
 
-	// Optional PostgreSQL ONLY keyword
+	// Optional IF EXISTS
 	savePos := pos
+	t1, p1 := readWordOrQuoted(trimmed, pos)
+	t2, p2 := readWordOrQuoted(trimmed, p1)
+	if strings.EqualFold(t1, "IF") && strings.EqualFold(t2, "EXISTS") {
+		pos = p2
+	} else {
+		pos = savePos
+	}
+
+	// Optional PostgreSQL ONLY keyword
+	savePos = pos
 	tok, nextPos = readWordOrQuoted(trimmed, pos)
 	if strings.EqualFold(tok, "ONLY") {
 		pos = nextPos
@@ -513,19 +571,19 @@ func parseAlterTableForeignKeys(stmt string) (string, []domain.ForeignKeyInfo, b
 	rawTable, pos := readTableIdent(trimmed, pos)
 	tableName := cleanTableIdent(rawTable)
 	if tableName == "" {
-		return "", nil, false
+		return alterTableResult{}, false
 	}
 	if err := myUtils.ValidateIdentifier(tableName); err != nil {
-		return "", nil, false
+		return alterTableResult{}, false
 	}
 
 	rest := strings.TrimSpace(trimmed[pos:])
 	if rest == "" {
-		return "", nil, false
+		return alterTableResult{}, false
 	}
 
 	actions := splitTopLevelComma(rest)
-	var out []domain.ForeignKeyInfo
+	out := alterTableResult{table: tableName}
 	for _, act := range actions {
 		work := strings.TrimSpace(act)
 		w1, np1 := readWordOrQuoted(work, 0)
@@ -542,15 +600,117 @@ func parseAlterTableForeignKeys(stmt string) (string, []domain.ForeignKeyInfo, b
 		}
 		kw1, kwEnd1 := readWordOrQuoted(rem, 0)
 		kw2, _ := readWordOrQuoted(rem, kwEnd1)
-		if strings.EqualFold(kw1, "FOREIGN") && strings.EqualFold(kw2, "KEY") {
-			parsedFKs, _ := parseForeignKeyClause(tableName, constraintName, rem)
-			out = append(out, parsedFKs...)
+		upper1 := strings.ToUpper(kw1)
+		upper2 := strings.ToUpper(kw2)
+
+		switch {
+		case upper1 == "FOREIGN" && upper2 == "KEY":
+			parsedFKs, localCols := parseForeignKeyClause(tableName, constraintName, rem)
+			out.fks = append(out.fks, parsedFKs...)
+			out.mulCols = append(out.mulCols, localCols...)
+
+		case upper1 == "PRIMARY" && upper2 == "KEY":
+			cols := extractFirstParenIdentList(rem)
+			out.pkCols = append(out.pkCols, cols...)
+
+		case upper1 == "UNIQUE":
+			cols := extractFirstParenIdentList(rem)
+			if len(cols) == 1 {
+				out.uniqueCols = append(out.uniqueCols, cols[0])
+			} else if len(cols) > 1 {
+				out.mulCols = append(out.mulCols, cols...)
+			}
+
+		case upper1 == "KEY" || upper1 == "INDEX":
+			cols := extractFirstParenIdentList(rem)
+			if len(cols) > 0 {
+				out.mulCols = append(out.mulCols, cols[0])
+			}
 		}
 	}
-	if len(out) == 0 {
-		return "", nil, false
+
+	if len(out.fks) == 0 && len(out.pkCols) == 0 && len(out.uniqueCols) == 0 && len(out.mulCols) == 0 {
+		return alterTableResult{}, false
 	}
-	return tableName, out, true
+	return out, true
+}
+
+func parseCreateIndexStatement(stmt string) (createIndexResult, bool) {
+	trimmed := strings.TrimSpace(stmt)
+	if trimmed == "" {
+		return createIndexResult{}, false
+	}
+
+	pos := 0
+	tok, nextPos := readWordOrQuoted(trimmed, pos)
+	if !strings.EqualFold(tok, "CREATE") {
+		return createIndexResult{}, false
+	}
+	pos = nextPos
+
+	isUnique := false
+	tok, nextPos = readWordOrQuoted(trimmed, pos)
+	if strings.EqualFold(tok, "UNIQUE") {
+		isUnique = true
+		pos = nextPos
+		tok, nextPos = readWordOrQuoted(trimmed, pos)
+	}
+	if !strings.EqualFold(tok, "INDEX") {
+		return createIndexResult{}, false
+	}
+	pos = nextPos
+
+	foundOn := false
+	for pos < len(trimmed) {
+		w, np := readWordOrQuoted(trimmed, pos)
+		if w == "" {
+			if np <= pos {
+				pos++
+			} else {
+				pos = np
+			}
+			continue
+		}
+		pos = np
+		if !strings.HasPrefix(w, `"`) && !strings.HasPrefix(w, "`") && strings.EqualFold(w, "ON") {
+			foundOn = true
+			break
+		}
+	}
+	if !foundOn {
+		return createIndexResult{}, false
+	}
+
+	// Optional PostgreSQL ONLY keyword after ON
+	savePos := pos
+	tok, nextPos = readWordOrQuoted(trimmed, pos)
+	if strings.EqualFold(tok, "ONLY") {
+		pos = nextPos
+	} else {
+		pos = savePos
+	}
+
+	rawTable, pos := readTableIdent(trimmed, pos)
+	tableName := cleanTableIdent(rawTable)
+	if tableName == "" {
+		return createIndexResult{}, false
+	}
+	if err := myUtils.ValidateIdentifier(tableName); err != nil {
+		return createIndexResult{}, false
+	}
+
+	cols := extractFirstParenIdentList(trimmed[pos:])
+	if len(cols) == 0 {
+		return createIndexResult{}, false
+	}
+
+	out := createIndexResult{table: tableName}
+	if isUnique && len(cols) == 1 {
+		out.uniqueCols = []string{cols[0]}
+	} else {
+		out.mulCols = cols
+	}
+	return out, true
 }
 
 func readSchemaTableFromTokens(tokens []sqlTok, startIdx int) (string, int) {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"songKey/dao"
 	"strings"
 	"sync"
@@ -160,7 +161,21 @@ func marshalError(id *json.RawMessage, code int, msg string, data any) []byte {
 	return out
 }
 
-func (s *Server) handleSingle(ctx context.Context, raw json.RawMessage) (any, bool, int) {
+func (s *Server) handleSingle(ctx context.Context, raw json.RawMessage) (resp any, send bool, errCode int) {
+	var req JSONRPCRequest
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[mcp] recovered panic: %v", r)
+			resp = rpcErrorWire{
+				JSONRPC: JSONRPCVersion,
+				ID:      req.ID,
+				Error:   &JSONRPCError{Code: CodeInternalError, Message: fmt.Sprintf("internal error: %v", r)},
+			}
+			send = true
+			errCode = CodeInternalError
+		}
+	}()
+
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return rpcErrorWire{
@@ -170,13 +185,17 @@ func (s *Server) handleSingle(ctx context.Context, raw json.RawMessage) (any, bo
 		}, true, CodeInvalidRequest
 	}
 
-	var req JSONRPCRequest
 	if err := json.Unmarshal(trimmed, &req); err != nil {
 		return rpcErrorWire{
 			JSONRPC: JSONRPCVersion,
 			ID:      nil,
 			Error:   &JSONRPCError{Code: CodeInvalidRequest, Message: "invalid JSON-RPC request: " + err.Error()},
 		}, true, CodeInvalidRequest
+	}
+
+	// JSON-RPC responses sent by a peer/client (e.g. bidirectional stdio) must not trigger an error response.
+	if req.JSONRPC == JSONRPCVersion && req.ID != nil && strings.TrimSpace(req.Method) == "" && (len(bytes.TrimSpace(req.Result)) > 0 || req.Error != nil) {
+		return nil, false, 0
 	}
 
 	if req.JSONRPC != JSONRPCVersion || strings.TrimSpace(req.Method) == "" {

@@ -374,3 +374,181 @@ func TestServeStdioEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+type panicGraphStore struct {
+	*memory.MemoryStore
+}
+
+func (p panicGraphStore) GetAllGraph(ctx context.Context) (*domain.Result, error) {
+	panic("boom")
+}
+
+func callToolJSONHelper(t *testing.T, srv *Server, id int, tool string, args any) CallToolResult {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      tool,
+			"arguments": args,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal tool call: %v", err)
+	}
+	resp, hasResp, _ := callRPCPayload(t, srv, string(payload))
+	if !hasResp || resp.Error != nil {
+		t.Fatalf("%s RPC failed: %+v", tool, resp.Error)
+	}
+	var res CallToolResult
+	if err := json.Unmarshal(resp.Result, &res); err != nil {
+		t.Fatalf("unmarshal CallToolResult: %v", err)
+	}
+	return res
+}
+
+func TestMCPClientResponseAndNullArgs(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	if _, hasResp, _ := srv.HandleHTTPPayload(context.Background(), []byte(`{"jsonrpc":"2.0","id":99,"result":{}}`)); hasResp {
+		t.Fatalf("expected peer result response to produce no reply")
+	}
+	if _, hasResp, _ := srv.HandleHTTPPayload(context.Background(), []byte(`{"jsonrpc":"2.0","id":100,"error":{"code":-32000,"message":"client err"}}`)); hasResp {
+		t.Fatalf("expected peer error response to produce no reply")
+	}
+
+	resp, hasResp, _ := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"songkey_get_graph","arguments":null}}`)
+	if !hasResp || resp.Error != nil {
+		t.Fatalf("expected null arguments to default to {}, got %+v", resp.Error)
+	}
+}
+
+func TestMCPManageNodeUpdateWithFieldRename(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	res := callToolJSONHelper(t, srv, 1, "songkey_manage_node", map[string]any{
+		"action": "update",
+		"field":  "users.email",
+		"name":   "work_email",
+		"unique": true,
+	})
+	if res.IsError || len(res.Content) == 0 {
+		t.Fatalf("expected update to succeed, got %+v", res)
+	}
+	var updated domain.Result
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &updated); err != nil {
+		t.Fatalf("unmarshal update result: %v", err)
+	}
+	if len(updated.Nodes) != 1 || updated.Nodes[0].Name != "work_email" || !updated.Nodes[0].IsUnique {
+		t.Fatalf("unexpected updated node: %+v", updated.Nodes)
+	}
+
+	// Updating only unique by numeric ID should preserve label & name.
+	nodeID := updated.Nodes[0].Id
+	res2 := callToolJSONHelper(t, srv, 2, "songkey_manage_node", map[string]any{
+		"action": "update",
+		"id":     nodeID,
+		"unique": false,
+	})
+	if res2.IsError {
+		t.Fatalf("expected id-only update to succeed, got %+v", res2)
+	}
+	var updated2 domain.Result
+	_ = json.Unmarshal([]byte(res2.Content[0].Text), &updated2)
+	if len(updated2.Nodes) != 1 || updated2.Nodes[0].Label != "users" || updated2.Nodes[0].Name != "work_email" || updated2.Nodes[0].IsUnique {
+		t.Fatalf("expected preserved label/name on id update, got %+v", updated2.Nodes)
+	}
+}
+
+func TestMCPNilGraphStoreReturnsToolErrorNotPanic(t *testing.T) {
+	srv := NewServer(nil, nil, "memory")
+
+	res1 := callToolJSONHelper(t, srv, 1, "songkey_manage_node", map[string]any{
+		"action": "update",
+		"field":  "users.id",
+		"unique": true,
+	})
+	if !res1.IsError || len(res1.Content) == 0 || !strings.Contains(res1.Content[0].Text, "not initialized") {
+		t.Fatalf("expected tool error for nil store node update, got %+v", res1)
+	}
+
+	res2 := callToolJSONHelper(t, srv, 2, "songkey_manage_relation", map[string]any{
+		"action":     "create",
+		"from_field": "orders.user_id",
+		"to_field":   "users.id",
+	})
+	if !res2.IsError || len(res2.Content) == 0 || !strings.Contains(res2.Content[0].Text, "not initialized") {
+		t.Fatalf("expected tool error for nil store relation create, got %+v", res2)
+	}
+}
+
+func TestMCPBidirectionalRelationDoesNotDuplicateNodes(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	res := callToolJSONHelper(t, srv, 1, "songkey_manage_relation", map[string]any{
+		"action":        "create",
+		"from_field":    "users.email",
+		"to_field":      "orders.order_no",
+		"type":          "LINK",
+		"bidirectional": true,
+	})
+	if res.IsError || len(res.Content) == 0 {
+		t.Fatalf("bidirectional create failed: %+v", res)
+	}
+	var relRes domain.Result
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &relRes); err != nil {
+		t.Fatalf("unmarshal relation result: %v", err)
+	}
+	if len(relRes.Relations) != 2 {
+		t.Fatalf("expected 2 relations, got %d", len(relRes.Relations))
+	}
+	if len(relRes.Nodes) != 2 {
+		t.Fatalf("expected 2 deduplicated endpoint nodes, got %d", len(relRes.Nodes))
+	}
+}
+
+func TestMCPGetGraphFilteredSummaryShowsRemoteEndpoints(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	res := callToolJSONHelper(t, srv, 1, "songkey_get_graph", map[string]any{
+		"label":        "orders",
+		"summary_only": true,
+	})
+	if res.IsError || len(res.Content) == 0 {
+		t.Fatalf("songkey_get_graph failed: %+v", res)
+	}
+	var summary struct {
+		CrossTableRelations []struct {
+			From string `json:"from"`
+			To   string `json:"to"`
+		} `json:"cross_table_relations"`
+	}
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &summary); err != nil {
+		t.Fatalf("unmarshal summary: %v", err)
+	}
+	foundRemote := false
+	for _, e := range summary.CrossTableRelations {
+		if e.To == "users.id" || e.From == "users.id" {
+			foundRemote = true
+		}
+		if strings.HasPrefix(e.From, "#") || strings.HasPrefix(e.To, "#") {
+			t.Fatalf("unexpected numeric fallback endpoint in filtered summary: %+v", e)
+		}
+	}
+	if !foundRemote {
+		t.Fatalf("expected readable remote endpoint users.id in filtered summary, got %+v", summary.CrossTableRelations)
+	}
+}
+
+func TestMCPPanicRecoveryReturnsInternalError(t *testing.T) {
+	srv := NewServer(panicGraphStore{MemoryStore: memory.NewEmptyMemoryStore()}, nil, "memory")
+	resp, hasResp, code := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"songkey_get_graph","arguments":{}}}`)
+	if !hasResp || code != CodeInternalError || resp.Error == nil || resp.Error.Code != CodeInternalError {
+		t.Fatalf("expected -32603 internal error from panic recovery, got code=%d resp=%+v", code, resp)
+	}
+}

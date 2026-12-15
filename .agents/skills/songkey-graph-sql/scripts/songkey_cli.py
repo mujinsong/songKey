@@ -66,16 +66,33 @@ def summarize_graph(graph_obj):
     for cols in tables.values():
         cols.sort(key=lambda c: c["id"])
 
+    def _format_endpoint(ep):
+        if not isinstance(ep, dict):
+            return ""
+        nid = ep.get("id")
+        if nid in node_names:
+            return node_names[nid]
+        props = ep.get("properties") or {}
+        lbl = (ep.get("label") or "").strip()
+        col = (ep.get("name") or props.get("name") or "").strip()
+        if lbl and col:
+            return f"{lbl}.{col}"
+        if lbl:
+            return f"{lbl}.#{nid}"
+        if col:
+            return col
+        return f"#{nid}"
+
     cross = []
     for r in rels:
         if r.get("type") == "SAME_TABLE":
             continue
-        fn = r.get("from_node") or {}
-        tn = r.get("to_node") or {}
+        fn = r.get("from_node")
+        tn = r.get("to_node")
         cross.append({
             "id": r.get("id"),
-            "from": node_names.get(fn.get("id"), f"#{fn.get('id')}"),
-            "to": node_names.get(tn.get("id"), f"#{tn.get('id')}"),
+            "from": _format_endpoint(fn),
+            "to": _format_endpoint(tn),
             "type": r.get("type"),
             "to_node_is_unique": bool(r.get("to_node_is_unique")),
             "constraint": (r.get("properties") or {}).get("constraint", ""),

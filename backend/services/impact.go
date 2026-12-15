@@ -57,7 +57,10 @@ func AnalyzeImpactWithStore(ctx context.Context, store dao.GraphStore, req *doma
 
 	var origin domain.Node
 	found := false
-	if req.NodeID != nil && *req.NodeID >= 0 {
+	if req.NodeID != nil {
+		if *req.NodeID < 0 {
+			return nil, fmt.Errorf("node_id must be >= 0 (got %d)", *req.NodeID)
+		}
 		if nd, ok := nodeByID[*req.NodeID]; ok {
 			origin = nd
 			found = true

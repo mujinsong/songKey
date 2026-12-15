@@ -303,3 +303,140 @@ ALTER TABLE ONLY "public"."members"
 		t.Fatalf("expected unquoteIdent doubled backtick -> a`b, got %q", got)
 	}
 }
+
+func TestPgDumpAlterTableAndCreateIndexParsing(t *testing.T) {
+	ddl := `
+CREATE TABLE public.accounts (
+    account_id bigint NOT NULL,
+    email character varying(128) NOT NULL,
+    tenant_id bigint NOT NULL,
+    code character varying(32)
+);
+ALTER TABLE ONLY public.accounts ADD CONSTRAINT accounts_pkey PRIMARY KEY (account_id);
+ALTER TABLE ONLY public.accounts ADD CONSTRAINT accounts_code_key UNIQUE (code);
+CREATE UNIQUE INDEX accounts_email_key ON public.accounts USING btree (email);
+CREATE INDEX accounts_tenant_idx ON public.accounts USING btree (tenant_id);
+`
+	tables, _, err := ParseMySQLDDL(ddl)
+	if err != nil {
+		t.Fatalf("ParseMySQLDDL failed: %v", err)
+	}
+	if len(tables) != 1 || tables[0].Table != "accounts" {
+		t.Fatalf("unexpected tables: %+v", tables)
+	}
+	fieldByName := make(map[string]domain.FieldInfo)
+	for _, f := range tables[0].Fields {
+		fieldByName[f.Field] = f
+	}
+	if fieldByName["account_id"].Key != "PRI" || fieldByName["account_id"].Null != "NO" {
+		t.Fatalf("expected account_id PRI NOT NULL, got %+v", fieldByName["account_id"])
+	}
+	if fieldByName["email"].Key != "UNI" {
+		t.Fatalf("expected email UNI from CREATE UNIQUE INDEX, got %+v", fieldByName["email"])
+	}
+	if fieldByName["code"].Key != "UNI" {
+		t.Fatalf("expected code UNI from ALTER TABLE ADD CONSTRAINT UNIQUE, got %+v", fieldByName["code"])
+	}
+	if fieldByName["tenant_id"].Key != "MUL" {
+		t.Fatalf("expected tenant_id MUL from CREATE INDEX, got %+v", fieldByName["tenant_id"])
+	}
+
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: ddl}); err != nil {
+		t.Fatalf("ImportDDLWithStore failed: %v", err)
+	}
+	acctID := findDemoNodeID(t, store, "accounts", "account_id")
+	acctRes, _ := store.MatchNode(ctx, &domain.Node{Id: acctID})
+	if len(acctRes.Nodes) != 1 || !acctRes.Nodes[0].IsUnique {
+		t.Fatalf("expected accounts.account_id unique=true after import, got %+v", acctRes.Nodes)
+	}
+	emailID := findDemoNodeID(t, store, "accounts", "email")
+	emailRes, _ := store.MatchNode(ctx, &domain.Node{Id: emailID})
+	if len(emailRes.Nodes) != 1 || !emailRes.Nodes[0].IsUnique {
+		t.Fatalf("expected accounts.email unique=true after import, got %+v", emailRes.Nodes)
+	}
+	codeID := findDemoNodeID(t, store, "accounts", "code")
+	codeRes, _ := store.MatchNode(ctx, &domain.Node{Id: codeID})
+	if len(codeRes.Nodes) != 1 || !codeRes.Nodes[0].IsUnique {
+		t.Fatalf("expected accounts.code unique=true after import, got %+v", codeRes.Nodes)
+	}
+	tenantID := findDemoNodeID(t, store, "accounts", "tenant_id")
+	tenantRes, _ := store.MatchNode(ctx, &domain.Node{Id: tenantID})
+	if len(tenantRes.Nodes) != 1 || tenantRes.Nodes[0].IsUnique {
+		t.Fatalf("expected accounts.tenant_id unique=false after import, got %+v", tenantRes.Nodes)
+	}
+}
+
+func TestIncrementalInferRelationsAcrossDDLBatches(t *testing.T) {
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `CREATE TABLE accounts (account_id BIGINT PRIMARY KEY, name VARCHAR(64));`,
+	}); err != nil {
+		t.Fatalf("batch 1 import failed: %v", err)
+	}
+
+	res2, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL:            `CREATE TABLE invoices (id BIGINT PRIMARY KEY, account_id BIGINT, amount INT);`,
+		InferRelations: true,
+	})
+	if err != nil {
+		t.Fatalf("batch 2 incremental import failed: %v", err)
+	}
+
+	inferredFound := false
+	for _, r := range res2.Relations {
+		if r.Type == "INFERRED_FK" {
+			inferredFound = true
+			break
+		}
+	}
+	if !inferredFound {
+		t.Fatalf("expected INFERRED_FK linking invoices.account_id to existing accounts.account_id, got %+v", res2.Relations)
+	}
+
+	invID := findDemoNodeID(t, store, "invoices", "id")
+	acctName := findDemoNodeID(t, store, "accounts", "name")
+	paths, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartNode: []int64{invID},
+		EndNode:   []int64{acctName},
+		Max:       5,
+	})
+	if err != nil {
+		t.Fatalf("QueryPathWithStore failed: %v", err)
+	}
+	if len(paths.Paths) == 0 {
+		t.Fatalf("expected multi-hop path from invoices.id to accounts.name via incremental INFERRED_FK")
+	}
+}
+
+func TestImportGraphEmptyDisplayNameNegativeID(t *testing.T) {
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+
+	res, err := ImportGraphWithStore(ctx, store, &domain.GraphSnapshot{
+		Nodes: []domain.Node{
+			{Id: -1, Label: "logs", Name: "", IsUnique: false},
+			{Id: -1, Label: "logs", Name: "", IsUnique: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ImportGraphWithStore failed on negative id with empty name: %v", err)
+	}
+	if len(res.Nodes) != 2 {
+		t.Fatalf("expected 2 imported nodes with distinct fallback names, got %d", len(res.Nodes))
+	}
+}
+
+func TestAnalyzeImpactNegativeNodeIDReturnsError(t *testing.T) {
+	store := memory.NewMemoryStore()
+	ctx := context.Background()
+	negID := int64(-1)
+	if _, err := AnalyzeImpactWithStore(ctx, store, &domain.ImpactAnalysisRequest{
+		NodeID: &negID,
+	}); err == nil || !strings.Contains(err.Error(), "node_id must be >= 0") {
+		t.Fatalf("expected node_id >= 0 error, got %v", err)
+	}
+}

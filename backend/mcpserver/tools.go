@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"songKey/dao"
 	"songKey/domain"
 	"songKey/myUtils"
 	"songKey/services"
@@ -184,7 +185,8 @@ func (s *Server) listTools() []Tool {
 }
 
 func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) (*CallToolResult, *JSONRPCError) {
-	if len(bytes.TrimSpace(rawArgs)) == 0 {
+	trimmedArgs := bytes.TrimSpace(rawArgs)
+	if len(trimmedArgs) == 0 || bytes.Equal(trimmedArgs, []byte("null")) {
 		rawArgs = json.RawMessage("{}")
 	}
 
@@ -364,19 +366,24 @@ func (s *Server) handleManageNode(ctx context.Context, rawArgs json.RawMessage) 
 		return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
 	}
 
-	label := strings.TrimSpace(args.Label)
-	colName := strings.TrimSpace(args.Name)
+	explicitLabel := strings.TrimSpace(args.Label)
+	explicitName := strings.TrimSpace(args.Name)
+	var fieldTable, fieldCol string
 	if strings.TrimSpace(args.Field) != "" {
 		tbl, col, err := splitFieldIdent(args.Field)
 		if err != nil {
 			return toolError(err.Error()), nil
 		}
-		if label == "" {
-			label = tbl
-		}
-		if colName == "" {
-			colName = col
-		}
+		fieldTable = tbl
+		fieldCol = col
+	}
+	label := explicitLabel
+	if label == "" {
+		label = fieldTable
+	}
+	colName := explicitName
+	if colName == "" {
+		colName = fieldCol
 	}
 
 	switch strings.ToLower(strings.TrimSpace(args.Action)) {
@@ -420,6 +427,12 @@ func (s *Server) handleManageNode(ctx context.Context, rawArgs json.RawMessage) 
 				return toolError(fmt.Sprintf("node id %d not found", *args.ID)), nil
 			}
 			existing = mRes.Nodes[0]
+		} else if fieldTable != "" && fieldCol != "" {
+			resolved, err := resolveSingleFieldNode(ctx, s.Graph, fieldTable, fieldCol)
+			if err != nil {
+				return toolError(err.Error()), nil
+			}
+			existing = resolved
 		} else if label != "" && colName != "" {
 			resolved, err := resolveSingleFieldNode(ctx, s.Graph, label, colName)
 			if err != nil {
@@ -434,14 +447,25 @@ func (s *Server) handleManageNode(ctx context.Context, rawArgs json.RawMessage) 
 		if args.Unique != nil {
 			isUnique = *args.Unique
 		}
+		targetLabel := explicitLabel
+		if targetLabel == "" {
+			targetLabel = existing.Label
+		}
+		targetName := explicitName
+		if targetName == "" {
+			targetName = strings.TrimSpace(args.Properties["name"])
+		}
+		if targetName == "" {
+			targetName = existing.Name
+		}
 		props := copyStringMap(args.Properties)
-		if colName != "" {
-			props["name"] = colName
+		if targetName != "" {
+			props["name"] = targetName
 		}
 		up := &domain.Node{
 			Id:         existing.Id,
-			Label:      label,
-			Name:       colName,
+			Label:      targetLabel,
+			Name:       targetName,
 			IsUnique:   isUnique,
 			Properties: props,
 		}
@@ -524,9 +548,26 @@ func (s *Server) handleManageRelation(ctx context.Context, rawArgs json.RawMessa
 			if err != nil {
 				return toolError(err.Error()), nil
 			}
+			combinedNodes := make([]domain.Node, 0, len(fwdRes.Nodes))
+			seenNodes := make(map[int64]bool, len(fwdRes.Nodes))
+			for _, n := range fwdRes.Nodes {
+				if !seenNodes[n.Id] {
+					seenNodes[n.Id] = true
+					combinedNodes = append(combinedNodes, n)
+				}
+			}
+			for _, n := range revRes.Nodes {
+				if !seenNodes[n.Id] {
+					seenNodes[n.Id] = true
+					combinedNodes = append(combinedNodes, n)
+				}
+			}
+			combinedRels := make([]domain.Relation, 0, len(fwdRes.Relations)+len(revRes.Relations))
+			combinedRels = append(combinedRels, fwdRes.Relations...)
+			combinedRels = append(combinedRels, revRes.Relations...)
 			combined := &domain.Result{
-				Nodes:     append(fwdRes.Nodes, revRes.Nodes...),
-				Relations: append(fwdRes.Relations, revRes.Relations...),
+				Nodes:     combinedNodes,
+				Relations: combinedRels,
 			}
 			return toolJSON(combined)
 		}
@@ -614,8 +655,8 @@ func (s *Server) resolveEndpointNode(ctx context.Context, idPtr *int64, field, s
 	return domain.Node{}, fmt.Errorf("%s_node_id or %s_field (table.column) is required", side, side)
 }
 
-func resolveSingleFieldNode(ctx context.Context, store daoGraphReader, table, col string) (domain.Node, error) {
-	res, err := store.MatchNode(ctx, &domain.Node{
+func resolveSingleFieldNode(ctx context.Context, store dao.GraphStore, table, col string) (domain.Node, error) {
+	res, err := services.MatchNodeWithStore(ctx, store, &domain.Node{
 		Id:         -1,
 		Label:      table,
 		Name:       col,
@@ -631,10 +672,6 @@ func resolveSingleFieldNode(ctx context.Context, store daoGraphReader, table, co
 		return domain.Node{}, fmt.Errorf("field node %s.%s matched multiple (%d) nodes; pass numeric id", table, col, len(res.Nodes))
 	}
 	return res.Nodes[0], nil
-}
-
-type daoGraphReader interface {
-	MatchNode(ctx context.Context, node *domain.Node) (*domain.Result, error)
 }
 
 func buildNodeFilter(idPtr *int64, label, name string, uniquePtr *bool, degreePtr *int, props map[string]string) *domain.Node {
@@ -771,19 +808,8 @@ func buildGraphSummary(res *domain.Result) map[string]any {
 			if r.Type == "SAME_TABLE" {
 				continue
 			}
-			fromName, toName := "", ""
-			if r.FromNode != nil {
-				fromName = nodeNameByID[r.FromNode.Id]
-				if fromName == "" {
-					fromName = fmt.Sprintf("#%d", r.FromNode.Id)
-				}
-			}
-			if r.ToNode != nil {
-				toName = nodeNameByID[r.ToNode.Id]
-				if toName == "" {
-					toName = fmt.Sprintf("#%d", r.ToNode.Id)
-				}
-			}
+			fromName := formatEndpointSummary(r.FromNode, nodeNameByID)
+			toName := formatEndpointSummary(r.ToNode, nodeNameByID)
 			crossEdges = append(crossEdges, edgeSummary{
 				ID:             r.Id,
 				From:           fromName,
@@ -802,6 +828,30 @@ func buildGraphSummary(res *domain.Result) map[string]any {
 		"tables":                tables,
 		"cross_table_relations": crossEdges,
 	}
+}
+
+func formatEndpointSummary(nd *domain.Node, nodeNameByID map[int64]string) string {
+	if nd == nil {
+		return ""
+	}
+	if name := nodeNameByID[nd.Id]; name != "" {
+		return name
+	}
+	col := strings.TrimSpace(nd.DisplayName())
+	if col == "" && nd.Properties != nil {
+		col = strings.TrimSpace(nd.Properties["name"])
+	}
+	lbl := strings.TrimSpace(nd.Label)
+	if lbl != "" && col != "" {
+		return lbl + "." + col
+	}
+	if lbl != "" {
+		return fmt.Sprintf("%s.#%d", lbl, nd.Id)
+	}
+	if col != "" {
+		return col
+	}
+	return fmt.Sprintf("#%d", nd.Id)
 }
 
 func toolJSON(v any) (*CallToolResult, *JSONRPCError) {

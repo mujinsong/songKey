@@ -32,6 +32,8 @@ type JSONRPCRequest struct {
 	ID      *json.RawMessage `json:"id,omitempty"`
 	Method  string           `json:"method"`
 	Params  json.RawMessage  `json:"params,omitempty"`
+	Result  json.RawMessage  `json:"result,omitempty"`
+	Error   *JSONRPCError    `json:"error,omitempty"`
 }
 
 // JSONRPCError describes a structured JSON-RPC 2.0 error payload.
