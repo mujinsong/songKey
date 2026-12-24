@@ -195,3 +195,31 @@ func TestHydrateRelationsAndNeoPathToRawPath(t *testing.T) {
 		t.Fatalf("expected hydrated ToNode, got %+v", rel.ToNode)
 	}
 }
+
+func TestConvertNeoNodeAndRelDoNotLeakInternalUniqueProperty(t *testing.T) {
+	nd := ConvertNeoNode(&neo4j.Node{
+		Id:     1,
+		Labels: []string{"users"},
+		Props:  map[string]any{"name": "id", "unique": true, "degree": int64(2), "type": "bigint"},
+	})
+	if !nd.IsUnique || nd.Degree != 2 || nd.Properties["type"] != "bigint" {
+		t.Fatalf("unexpected converted node: %+v", nd)
+	}
+	if _, leaked := nd.Properties["unique"]; leaked {
+		t.Fatalf("internal unique property must not leak into node.Properties: %+v", nd.Properties)
+	}
+
+	rel := ConvertNeoRelationship(&neo4j.Relationship{
+		Id:      9,
+		StartId: 1,
+		EndId:   2,
+		Type:    "FK",
+		Props:   map[string]any{"unique": true, "constraint": "fk_test"},
+	})
+	if !rel.ToNodeIsUnique || rel.Properties["constraint"] != "fk_test" {
+		t.Fatalf("unexpected converted relation: %+v", rel)
+	}
+	if _, leaked := rel.Properties["unique"]; leaked {
+		t.Fatalf("internal unique property must not leak into rel.Properties: %+v", rel.Properties)
+	}
+}

@@ -288,6 +288,7 @@ func (s *MemoryStore) CreateNode(ctx context.Context, node *domain.Node) (*domai
 	defer s.mu.Unlock()
 
 	cp := cloneNode(*node)
+	delete(cp.Properties, "unique")
 	for k := range cp.Properties {
 		if err := myUtils.ValidateIdentifier(k); err != nil {
 			return nil, err
@@ -527,6 +528,9 @@ func (s *MemoryStore) CreateRelation(ctx context.Context, relation *domain.Relat
 		return nil, err
 	}
 	for k := range relation.Properties {
+		if k == "unique" {
+			continue
+		}
 		if err := myUtils.ValidateIdentifier(k); err != nil {
 			return nil, err
 		}
@@ -543,6 +547,9 @@ func (s *MemoryStore) CreateRelation(ctx context.Context, relation *domain.Relat
 
 	props := make(map[string]string, len(relation.Properties))
 	for k, v := range relation.Properties {
+		if k == "unique" {
+			continue
+		}
 		props[k] = v
 	}
 	toUnique := relation.ToNodeIsUnique || relation.ToNode.IsUnique
@@ -969,6 +976,9 @@ func (s *MemoryStore) MergeRelation(ctx context.Context, fromID, toID int64, rel
 		return nil, err
 	}
 	for k := range props {
+		if k == "unique" {
+			continue
+		}
 		if err := myUtils.ValidateIdentifier(k); err != nil {
 			return nil, err
 		}
@@ -988,6 +998,9 @@ func (s *MemoryStore) MergeRelation(ctx context.Context, fromID, toID int64, rel
 			existing.FromNode.Id == fromID && existing.ToNode.Id == toID && existing.Type == relType {
 			existing.ToNodeIsUnique = toUnique
 			for k, v := range props {
+				if k == "unique" {
+					continue
+				}
 				existing.Properties[k] = v
 			}
 			s.relations[id] = existing
@@ -998,6 +1011,9 @@ func (s *MemoryStore) MergeRelation(ctx context.Context, fromID, toID int64, rel
 
 	cpProps := make(map[string]string, len(props))
 	for k, v := range props {
+		if k == "unique" {
+			continue
+		}
 		cpProps[k] = v
 	}
 	rel := domain.Relation{
@@ -1075,7 +1091,7 @@ func (s *MemoryStore) GetForeignKeys(ctx context.Context, tables []string) ([]do
 	}
 	var out []domain.ForeignKeyInfo
 	for _, fk := range schema.foreignKeys {
-		if filter[fk.TableName] {
+		if filter[fk.TableName] || filter[fk.ReferencedTableName] {
 			out = append(out, fk)
 		}
 	}

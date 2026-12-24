@@ -133,18 +133,38 @@ func QueryPathWithStore(ctx context.Context, store dao.GraphStore, query *domain
 	filtered := FilterPathsByDegree(startIDs, rawPaths)
 	filtered.SQL = GenerateSQLWithDialect(startIDs, endIDs, filtered, query.JoinType, query.Dialect)
 
-	// Populate dedicated SQL for each individual valid path
+	// Populate dedicated SQL for each individual valid path (pulling in sibling paths
+	// when a path traverses degree > 1 composite-key nodes).
 	for i := range filtered.Paths {
 		p := filtered.Paths[i]
 		if len(p.Nodes) == 0 {
 			continue
 		}
-		singleStart := []int64{p.Nodes[0].Id}
+		subStarts, subPaths := supportingPathsForSingle(startIDs, i, filtered.Paths)
+		subNodes := make([]domain.Node, 0)
+		subRels := make([]domain.Relation, 0)
+		seenNode := make(map[int64]bool)
+		seenRel := make(map[string]bool)
+		for _, sp := range subPaths {
+			for _, nd := range sp.Nodes {
+				if !seenNode[nd.Id] {
+					seenNode[nd.Id] = true
+					subNodes = append(subNodes, nd)
+				}
+			}
+			for _, r := range sp.Relations {
+				rk := edgeKey(r)
+				if !seenRel[rk] {
+					seenRel[rk] = true
+					subRels = append(subRels, r)
+				}
+			}
+		}
 		singleEnd := []int64{p.Nodes[len(p.Nodes)-1].Id}
-		singleRes := GenerateSQLWithDialect(singleStart, singleEnd, &domain.PathQueryResult{
-			Nodes:     p.Nodes,
-			Relations: p.Relations,
-			Paths:     []domain.PathDetail{p},
+		singleRes := GenerateSQLWithDialect(subStarts, singleEnd, &domain.PathQueryResult{
+			Nodes:     subNodes,
+			Relations: subRels,
+			Paths:     subPaths,
 		}, query.JoinType, query.Dialect)
 		if singleRes != nil {
 			filtered.Paths[i].SQL = singleRes.SQL
@@ -154,6 +174,211 @@ func QueryPathWithStore(ctx context.Context, store dao.GraphStore, query *domain
 	return filtered, nil
 }
 
+func pathSignature(p domain.PathDetail) string {
+	var b strings.Builder
+	for _, n := range p.Nodes {
+		b.WriteString(fmt.Sprintf("%d,", n.Id))
+	}
+	b.WriteByte('|')
+	for _, r := range p.Relations {
+		b.WriteString(edgeKey(r))
+		b.WriteByte(',')
+	}
+	return b.String()
+}
+
+func supportingPathsForSingle(allStarts []int64, targetIdx int, allPaths []domain.PathDetail) ([]int64, []domain.PathDetail) {
+	target := allPaths[targetIdx]
+	solo := FilterPathsByDegree([]int64{target.Nodes[0].Id}, []domain.RawPath{{
+		Nodes:     target.Nodes,
+		Relations: target.Relations,
+	}})
+	if len(solo.Paths) > 0 {
+		return []int64{target.Nodes[0].Id}, []domain.PathDetail{target}
+	}
+
+	targetSig := pathSignature(target)
+	startSet := make(map[int64]bool, len(allStarts))
+	for _, id := range allStarts {
+		startSet[id] = true
+	}
+
+	selected := []domain.PathDetail{target}
+	used := map[int]bool{targetIdx: true}
+
+	for len(selected) < len(allPaths) {
+		rawSub := make([]domain.RawPath, 0, len(selected))
+		seenEdges := make(map[string]bool)
+		inCount := make(map[int64]int)
+		selectedNodes := make(map[int64]domain.Node)
+		for _, sp := range selected {
+			rawSub = append(rawSub, domain.RawPath{Nodes: sp.Nodes, Relations: sp.Relations})
+			for _, nd := range sp.Nodes {
+				nd.Normalize()
+				selectedNodes[nd.Id] = nd
+			}
+			for idx, rel := range sp.Relations {
+				k := edgeKey(rel)
+				if seenEdges[k] {
+					continue
+				}
+				seenEdges[k] = true
+				toID := int64(-1)
+				if rel.ToNode != nil {
+					toID = rel.ToNode.Id
+				} else if idx+1 < len(sp.Nodes) {
+					toID = sp.Nodes[idx+1].Id
+				}
+				if toID >= 0 {
+					inCount[toID]++
+				}
+			}
+		}
+
+		subFiltered := FilterPathsByDegree(allStarts, rawSub)
+		survived := false
+		for _, fp := range subFiltered.Paths {
+			if pathSignature(fp) == targetSig {
+				survived = true
+				break
+			}
+		}
+		if survived {
+			break
+		}
+
+		underSatisfied := make(map[int64]bool)
+		for id, nd := range selectedNodes {
+			if !startSet[id] && inCount[id] < nd.EffectiveDegree() {
+				underSatisfied[id] = true
+			}
+		}
+
+		chosen := -1
+		if len(underSatisfied) > 0 {
+			for i, cand := range allPaths {
+				if used[i] {
+					continue
+				}
+				for idx, rel := range cand.Relations {
+					if seenEdges[edgeKey(rel)] {
+						continue
+					}
+					toID := int64(-1)
+					if rel.ToNode != nil {
+						toID = rel.ToNode.Id
+					} else if idx+1 < len(cand.Nodes) {
+						toID = cand.Nodes[idx+1].Id
+					}
+					if toID >= 0 && underSatisfied[toID] {
+						chosen = i
+						break
+					}
+				}
+				if chosen >= 0 {
+					break
+				}
+			}
+		}
+		if chosen < 0 {
+			for i := range allPaths {
+				if !used[i] {
+					chosen = i
+					break
+				}
+			}
+		}
+		if chosen < 0 {
+			break
+		}
+		used[chosen] = true
+		selected = append(selected, allPaths[chosen])
+	}
+
+	subStartSet := make(map[int64]bool)
+	for _, sp := range selected {
+		if len(sp.Nodes) > 0 {
+			subStartSet[sp.Nodes[0].Id] = true
+		}
+	}
+	subStarts := make([]int64, 0, len(subStartSet))
+	added := make(map[int64]bool, len(subStartSet))
+	for _, id := range allStarts {
+		if subStartSet[id] && !added[id] {
+			added[id] = true
+			subStarts = append(subStarts, id)
+		}
+	}
+	for _, sp := range selected {
+		if len(sp.Nodes) > 0 && !added[sp.Nodes[0].Id] {
+			added[sp.Nodes[0].Id] = true
+			subStarts = append(subStarts, sp.Nodes[0].Id)
+		}
+	}
+	return subStarts, selected
+}
+
+func resolveFieldsFromNodesOrStore(ctx context.Context, store dao.GraphStore, nodes []domain.Node, ids []int64, fields []string) ([]int64, error) {
+	seen := make(map[int64]bool, len(ids)+len(fields))
+	out := make([]int64, 0, len(ids)+len(fields))
+	for _, id := range ids {
+		if id >= 0 && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+
+	var unmatched []string
+	for _, raw := range fields {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		parts := strings.Split(trimmed, ".")
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			return nil, fmt.Errorf("invalid field selector %q: expected format \"table.field\"", raw)
+		}
+		table := strings.TrimSpace(parts[0])
+		field := strings.TrimSpace(parts[1])
+		if err := myUtils.ValidateIdentifier(table); err != nil {
+			return nil, err
+		}
+		if err := myUtils.ValidateIdentifier(field); err != nil {
+			return nil, err
+		}
+		matched := false
+		for _, n := range nodes {
+			if n.Label == table && n.DisplayName() == field {
+				matched = true
+				if !seen[n.Id] {
+					seen[n.Id] = true
+					out = append(out, n.Id)
+				}
+			}
+		}
+		if !matched {
+			unmatched = append(unmatched, trimmed)
+		}
+	}
+
+	if len(unmatched) > 0 {
+		if store == nil {
+			return nil, fmt.Errorf("field node %q not found", unmatched[0])
+		}
+		resolved, err := resolveFieldSelectors(ctx, store, nil, unmatched)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range resolved {
+			if !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	return out, nil
+}
+
 // GenerateSQLWithStore generates SQL either from a path query or directly from provided nodes/relations.
 func GenerateSQLWithStore(ctx context.Context, store dao.GraphStore, req *domain.GenerateSQLRequest) (*domain.SQLResult, error) {
 	if req == nil {
@@ -161,7 +386,7 @@ func GenerateSQLWithStore(ctx context.Context, store dao.GraphStore, req *domain
 	}
 	hasStarts := len(req.StartNode) > 0 || len(req.StartFields) > 0
 	hasEnds := len(req.EndNode) > 0 || len(req.EndFields) > 0
-	if hasStarts && hasEnds {
+	if hasStarts && hasEnds && len(req.Nodes) == 0 && len(req.Relations) == 0 {
 		res, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
 			StartNode:   req.StartNode,
 			EndNode:     req.EndNode,
@@ -183,9 +408,18 @@ func GenerateSQLWithStore(ctx context.Context, store dao.GraphStore, req *domain
 		return nil, fmt.Errorf("provide either start_node/end_node (or start_fields/end_fields) or nodes/relations")
 	}
 
+	startIDs, err := resolveFieldsFromNodesOrStore(ctx, store, req.Nodes, req.StartNode, req.StartFields)
+	if err != nil {
+		return nil, err
+	}
+	endIDs, err := resolveFieldsFromNodesOrStore(ctx, store, req.Nodes, req.EndNode, req.EndFields)
+	if err != nil {
+		return nil, err
+	}
+
 	pqr := &domain.PathQueryResult{
 		Nodes:     req.Nodes,
 		Relations: req.Relations,
 	}
-	return GenerateSQLWithDialect(req.StartNode, req.EndNode, pqr, req.JoinType, req.Dialect), nil
+	return GenerateSQLWithDialect(startIDs, endIDs, pqr, req.JoinType, req.Dialect), nil
 }

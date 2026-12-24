@@ -44,6 +44,7 @@ func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, err
 	var fks []domain.ForeignKeyInfo
 	var alters []alterTableResult
 	var indexes []createIndexResult
+	var comments []columnCommentResult
 	tableSeen := make(map[string]bool)
 	tableIdxByName := make(map[string]int)
 
@@ -71,6 +72,11 @@ func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, err
 
 		if idxRes, okIdx := parseCreateIndexStatement(stmt); okIdx {
 			indexes = append(indexes, idxRes)
+			continue
+		}
+
+		if tbl, col, comment, okCmt := parseCommentOnColumnStatement(stmt); okCmt {
+			comments = append(comments, columnCommentResult{table: tbl, col: col, comment: comment})
 		}
 	}
 
@@ -84,11 +90,87 @@ func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, err
 			applyTableFieldKeys(tables[idx].Fields, nil, idxRes.uniqueCols, idxRes.mulCols)
 		}
 	}
+	for _, cmt := range comments {
+		if idx, exists := tableIdxByName[cmt.table]; exists {
+			for fi := range tables[idx].Fields {
+				if tables[idx].Fields[fi].Field == cmt.col {
+					tables[idx].Fields[fi].Comment = cmt.comment
+					break
+				}
+			}
+		}
+	}
+
+	// Resolve implicit REFERENCES parent (without explicit column list) against parsed PK/UNI columns.
+	ordByConstraint := make(map[string]int)
+	for i := range fks {
+		if fks[i].ReferencedColumnName != "" {
+			continue
+		}
+		ck := fks[i].TableName + "\x00" + fks[i].ConstraintName + "\x00" + fks[i].ReferencedTableName
+		ord := ordByConstraint[ck]
+		ordByConstraint[ck] = ord + 1
+
+		idx, exists := tableIdxByName[fks[i].ReferencedTableName]
+		if !exists {
+			continue // leave empty so syncSchemaToGraph can resolve against existing graph PKs
+		}
+		var pks []string
+		var unis []string
+		for _, f := range tables[idx].Fields {
+			if f.Key == "PRI" {
+				pks = append(pks, f.Field)
+			} else if f.Key == "UNI" {
+				unis = append(unis, f.Field)
+			}
+		}
+		if len(pks) == 0 && len(unis) == 1 {
+			pks = unis
+		}
+		if ord < len(pks) {
+			fks[i].ReferencedColumnName = pks[ord]
+		} else if len(pks) == 1 {
+			fks[i].ReferencedColumnName = pks[0]
+		} else {
+			fks[i].ReferencedColumnName = "id"
+		}
+	}
 
 	if len(tables) == 0 && len(fks) == 0 {
 		return nil, nil, fmt.Errorf("no valid CREATE TABLE or ALTER TABLE FOREIGN KEY statements found in DDL")
 	}
 	return tables, fks, nil
+}
+
+func matchDollarQuoteTag(s string, pos int) string {
+	n := len(s)
+	if pos >= n || s[pos] != '$' {
+		return ""
+	}
+	j := pos + 1
+	if j < n && s[j] == '$' {
+		return "$$"
+	}
+	if j >= n {
+		return ""
+	}
+	c := s[j]
+	if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+		return ""
+	}
+	j++
+	for j < n {
+		c = s[j]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			j++
+			continue
+		}
+		break
+	}
+	if j < n && s[j] == '$' {
+		return s[pos : j+1]
+	}
+	return ""
 }
 
 func stripSQLComments(sql string) string {
@@ -143,6 +225,23 @@ func stripSQLComments(sql string) string {
 				}
 			}
 			continue
+		}
+
+		// PostgreSQL dollar-quoted string $$...$$ or $tag$...$tag$
+		if ch == '$' {
+			if tag := matchDollarQuoteTag(sql, i); tag != "" {
+				b.WriteString(tag)
+				i += len(tag)
+				endIdx := strings.Index(sql[i:], tag)
+				if endIdx >= 0 {
+					b.WriteString(sql[i : i+endIdx+len(tag)])
+					i += endIdx + len(tag) - 1
+				} else {
+					b.WriteString(sql[i:])
+					break
+				}
+				continue
+			}
 		}
 
 		// Block comment /* ... */
@@ -237,6 +336,23 @@ func splitSQLStatements(sql string) []string {
 			continue
 		}
 
+		// PostgreSQL dollar-quoted string $$...$$ or $tag$...$tag$
+		if ch == '$' {
+			if tag := matchDollarQuoteTag(sql, i); tag != "" {
+				cur.WriteString(tag)
+				i += len(tag)
+				endIdx := strings.Index(sql[i:], tag)
+				if endIdx >= 0 {
+					cur.WriteString(sql[i : i+endIdx+len(tag)])
+					i += endIdx + len(tag) - 1
+				} else {
+					cur.WriteString(sql[i:])
+					break
+				}
+				continue
+			}
+		}
+
 		switch ch {
 		case '\'':
 			inSingle = true
@@ -287,7 +403,11 @@ func parseCreateTableStatement(stmt string) (schemaTableInput, []domain.ForeignK
 	}
 	pos = nextPos
 	tok, nextPos = readWordOrQuoted(trimmed, pos)
-	if strings.EqualFold(tok, "TEMPORARY") {
+	for strings.EqualFold(tok, "GLOBAL") ||
+		strings.EqualFold(tok, "LOCAL") ||
+		strings.EqualFold(tok, "TEMPORARY") ||
+		strings.EqualFold(tok, "TEMP") ||
+		strings.EqualFold(tok, "UNLOGGED") {
 		pos = nextPos
 		tok, nextPos = readWordOrQuoted(trimmed, pos)
 	}
@@ -492,14 +612,16 @@ func parseForeignKeyClause(tableName, constraintName, work string) ([]domain.For
 		if err := myUtils.ValidateIdentifier(lcol); err != nil {
 			continue
 		}
-		rcol := "id"
+		rcol := ""
 		if i < len(refCols) && refCols[i] != "" {
 			rcol = refCols[i]
 		} else if len(refCols) == 1 && refCols[0] != "" {
 			rcol = refCols[0]
 		}
-		if err := myUtils.ValidateIdentifier(rcol); err != nil {
-			continue
+		if rcol != "" {
+			if err := myUtils.ValidateIdentifier(rcol); err != nil {
+				continue
+			}
 		}
 		cname := constraintName
 		if cname == "" {
@@ -529,6 +651,75 @@ type createIndexResult struct {
 	table      string
 	uniqueCols []string
 	mulCols    []string
+}
+
+type columnCommentResult struct {
+	table   string
+	col     string
+	comment string
+}
+
+func parseCommentOnColumnStatement(stmt string) (table, col, comment string, ok bool) {
+	trimmed := strings.TrimSpace(stmt)
+	if trimmed == "" {
+		return "", "", "", false
+	}
+	pos := 0
+	t1, p1 := readWordOrQuoted(trimmed, pos)
+	t2, p2 := readWordOrQuoted(trimmed, p1)
+	t3, p3 := readWordOrQuoted(trimmed, p2)
+	if !strings.EqualFold(t1, "COMMENT") || !strings.EqualFold(t2, "ON") || !strings.EqualFold(t3, "COLUMN") {
+		return "", "", "", false
+	}
+	pos = p3
+
+	var parts []string
+	first, np := readWordOrQuoted(trimmed, pos)
+	if first == "" {
+		return "", "", "", false
+	}
+	parts = append(parts, first)
+	pos = np
+	for {
+		tmp := pos
+		for tmp < len(trimmed) && isSpace(trimmed[tmp]) {
+			tmp++
+		}
+		if tmp >= len(trimmed) || trimmed[tmp] != '.' {
+			break
+		}
+		nextPart, np2 := readWordOrQuoted(trimmed, tmp+1)
+		if nextPart == "" {
+			return "", "", "", false
+		}
+		parts = append(parts, nextPart)
+		pos = np2
+	}
+	if len(parts) < 2 {
+		return "", "", "", false
+	}
+	col = unquoteIdent(parts[len(parts)-1])
+	table = unquoteIdent(parts[len(parts)-2])
+	if myUtils.ValidateIdentifier(table) != nil || myUtils.ValidateIdentifier(col) != nil {
+		return "", "", "", false
+	}
+
+	isTok, afterIs := readWordOrQuoted(trimmed, pos)
+	if !strings.EqualFold(isTok, "IS") {
+		return "", "", "", false
+	}
+	rest := strings.TrimSpace(trimmed[afterIs:])
+	if rest == "" || strings.EqualFold(rest, "NULL") {
+		return table, col, "", true
+	}
+	tokens := tokenizeOutsideQuotes(rest)
+	if len(tokens) == 0 {
+		return table, col, "", true
+	}
+	if strings.EqualFold(tokens[0].raw, "E") && len(tokens) > 1 && strings.HasPrefix(tokens[1].raw, "'") {
+		return table, col, unquoteStringLiteral(tokens[1].raw), true
+	}
+	return table, col, unquoteStringLiteral(tokens[0].raw), true
 }
 
 func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
@@ -699,13 +890,14 @@ func parseCreateIndexStatement(stmt string) (createIndexResult, bool) {
 		return createIndexResult{}, false
 	}
 
-	cols := extractFirstParenIdentList(trimmed[pos:])
+	cols, afterCols := extractFirstParenIdentListWithPos(trimmed[pos:])
 	if len(cols) == 0 {
 		return createIndexResult{}, false
 	}
+	hasWhere := findKeywordOutsideQuotes(trimmed[pos+afterCols:], "WHERE") >= 0
 
 	out := createIndexResult{table: tableName}
-	if isUnique && len(cols) == 1 {
+	if isUnique && len(cols) == 1 && !hasWhere {
 		out.uniqueCols = []string{cols[0]}
 	} else {
 		out.mulCols = cols
@@ -825,7 +1017,7 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 			}
 		case "REFERENCES":
 			refTable, nextIdx := readSchemaTableFromTokens(tokens, i+1)
-			refCol := "id"
+			refCol := ""
 			if nextIdx < len(tokens) && strings.HasPrefix(tokens[nextIdx].raw, "(") {
 				cols := extractFirstParenIdentList(tokens[nextIdx].raw)
 				if len(cols) > 0 {
@@ -838,7 +1030,7 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 				cname = fmt.Sprintf("fk_%s_%s", tableName, colName)
 			}
 			inlineConstraintName = ""
-			if refTable != "" && myUtils.ValidateIdentifier(refTable) == nil && myUtils.ValidateIdentifier(refCol) == nil {
+			if refTable != "" && myUtils.ValidateIdentifier(refTable) == nil && (refCol == "" || myUtils.ValidateIdentifier(refCol) == nil) {
 				fk = &domain.ForeignKeyInfo{
 					TableName:            tableName,
 					ColumnName:           colName,
@@ -1143,6 +1335,23 @@ func splitTopLevelComma(body string) []string {
 			}
 			continue
 		}
+		// PostgreSQL dollar-quoted string $$...$$ or $tag$...$tag$
+		if ch == '$' {
+			if tag := matchDollarQuoteTag(body, i); tag != "" {
+				cur.WriteString(tag)
+				i += len(tag)
+				endIdx := strings.Index(body[i:], tag)
+				if endIdx >= 0 {
+					cur.WriteString(body[i : i+endIdx+len(tag)])
+					i += endIdx + len(tag) - 1
+				} else {
+					cur.WriteString(body[i:])
+					break
+				}
+				continue
+			}
+		}
+
 		switch ch {
 		case '\'':
 			inSingle = true

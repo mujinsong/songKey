@@ -282,12 +282,16 @@ func (s *Neo4jStore) SetRelation(ctx context.Context, relation *domain.Relation)
 	cy.MatchRelation(&domain.Relation{Id: relation.Id}).
 		WhereAnd("r0", relation, []string{"id"}).
 		Set("r0", relation, []string{"all"}).
-		ReturnRelation()
+		ReturnAll()
 	q, params, err := cy.Build()
 	if err != nil {
 		return nil, err
 	}
-	return RunWriteWithParams(ctx, s.driver, s.database, q, params)
+	res, err := RunWriteWithParams(ctx, s.driver, s.database, q, params)
+	if err == nil && res != nil {
+		res.Nodes = make([]domain.Node, 0)
+	}
+	return res, err
 }
 
 func (s *Neo4jStore) DeleteRelations(ctx context.Context, req *domain.DeleteRelationsRequest) (*domain.Result, error) {
@@ -320,7 +324,7 @@ func (s *Neo4jStore) DeleteRelations(ctx context.Context, req *domain.DeleteRela
 		seen := make(map[int64]bool)
 
 		if len(req.Ids) > 0 {
-			selRes, err := tx.Run(ctx, "MATCH ()-[r]->() WHERE id(r) IN $ids RETURN r", map[string]any{"ids": req.Ids})
+			selRes, err := tx.Run(ctx, "MATCH (a)-[r]->(b) WHERE id(r) IN $ids RETURN a, b, r", map[string]any{"ids": req.Ids})
 			if err != nil {
 				return nil, err
 			}
@@ -350,7 +354,7 @@ func (s *Neo4jStore) DeleteRelations(ctx context.Context, req *domain.DeleteRela
 				WhereAnd("n0", rel.FromNode, []string{"all"}).
 				WhereAnd("n1", rel.ToNode, []string{"all"}).
 				WhereAnd("r0", rel, []string{"all"}).
-				ReturnRelation()
+				ReturnAll()
 			mq, mparams, err := matchCy.Build()
 			if err != nil {
 				return nil, err
@@ -544,7 +548,7 @@ func (s *Neo4jStore) MergeRelation(ctx context.Context, fromID, toID int64, relT
 			"MATCH (b) WHERE id(b) = $toId "+
 			"MERGE (a)-[r:%s]->(b) "+
 			"SET r += $props "+
-			"RETURN r",
+			"RETURN a, b, r",
 		relType,
 	)
 	res, err := RunWriteWithParams(ctx, s.driver, s.database, cypher, map[string]any{

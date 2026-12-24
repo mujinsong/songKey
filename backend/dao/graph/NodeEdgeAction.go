@@ -282,14 +282,16 @@ func ConvertNeoNode(node *neo4j.Node) domain.Node {
 	}
 	for k, v := range node.Props {
 		strVal := fmt.Sprintf("%v", v)
-		nd.Properties[k] = strVal
-		switch k {
-		case "unique":
+		if k == "unique" {
 			if b, ok := v.(bool); ok {
 				nd.IsUnique = b
 			} else if strVal == "true" {
 				nd.IsUnique = true
 			}
+			continue
+		}
+		nd.Properties[k] = strVal
+		switch k {
 		case "degree":
 			switch d := v.(type) {
 			case int64:
@@ -320,14 +322,15 @@ func ConvertNeoRelationship(relation *neo4j.Relationship) domain.Relation {
 	}
 	for k, v := range relation.Props {
 		strVal := fmt.Sprintf("%v", v)
-		rls.Properties[k] = strVal
 		if k == "unique" {
 			if b, ok := v.(bool); ok {
 				rls.ToNodeIsUnique = b
 			} else if strVal == "true" {
 				rls.ToNodeIsUnique = true
 			}
+			continue
 		}
+		rls.Properties[k] = strVal
 	}
 	return rls
 }

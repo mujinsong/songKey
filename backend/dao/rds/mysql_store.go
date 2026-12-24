@@ -193,14 +193,15 @@ func (s *MySQLStore) GetForeignKeys(ctx context.Context, tables []string) ([]dom
 		REFERENCED_COLUMN_NAME AS referenced_column_name,
 		CONSTRAINT_NAME AS constraint_name
 	FROM information_schema.KEY_COLUMN_USAGE
-	WHERE TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL`
+	WHERE TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL
+	  AND (REFERENCED_TABLE_SCHEMA IS NULL OR REFERENCED_TABLE_SCHEMA = TABLE_SCHEMA)`
 
 	var err error
 	if len(tables) > 0 {
-		query += ` AND TABLE_NAME IN ? ORDER BY TABLE_NAME, COLUMN_NAME`
-		err = db.WithContext(ctx).Raw(query, dbName, tables).Scan(&fks).Error
+		query += ` AND (TABLE_NAME IN ? OR REFERENCED_TABLE_NAME IN ?) ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION`
+		err = db.WithContext(ctx).Raw(query, dbName, tables, tables).Scan(&fks).Error
 	} else {
-		query += ` ORDER BY TABLE_NAME, COLUMN_NAME`
+		query += ` ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION`
 		err = db.WithContext(ctx).Raw(query, dbName).Scan(&fks).Error
 	}
 	if err != nil {

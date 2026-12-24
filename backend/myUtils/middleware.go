@@ -84,6 +84,9 @@ func GlobalErrorHandler(ctx context.Context, c *app.RequestContext) {
 		msg = err.Error()
 	}
 	log.Printf("request error [%s %s]: %v", string(c.Method()), string(c.Path()), msg)
+	if len(c.Response.Body()) > 0 {
+		return
+	}
 
 	c.JSON(consts.StatusBadRequest, utils.H{
 		"status_code": constants.INVALID_PARAMS,

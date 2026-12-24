@@ -440,3 +440,115 @@ func TestAnalyzeImpactNegativeNodeIDReturnsError(t *testing.T) {
 		t.Fatalf("expected node_id >= 0 error, got %v", err)
 	}
 }
+
+func TestPgDumpDollarQuotingUnloggedCommentAndImplicitRefPK(t *testing.T) {
+	ddl := `
+CREATE FUNCTION public.fn_noop() RETURNS void LANGUAGE plpgsql AS $fn$
+BEGIN
+  PERFORM 1; -- semicolon inside dollar quote;
+END;
+$fn$;
+CREATE UNLOGGED TABLE public.parents (
+    parent_id bigint PRIMARY KEY,
+    note text
+);
+CREATE TABLE public.children (
+    id bigint PRIMARY KEY,
+    parent_id bigint REFERENCES public.parents,
+    status text,
+    tenant_id bigint
+);
+CREATE UNIQUE INDEX idx_children_active_status ON public.children (status) WHERE tenant_id = 1;
+COMMENT ON COLUMN public.parents.note IS E'parent\'s note';
+`
+	tables, fks, err := ParseMySQLDDL(ddl)
+	if err != nil {
+		t.Fatalf("ParseMySQLDDL failed: %v", err)
+	}
+	if len(tables) != 2 {
+		t.Fatalf("expected 2 tables (parents, children), got %+v", tables)
+	}
+	tblFields := make(map[string]map[string]domain.FieldInfo)
+	for _, ti := range tables {
+		m := make(map[string]domain.FieldInfo, len(ti.Fields))
+		for _, f := range ti.Fields {
+			m[f.Field] = f
+		}
+		tblFields[ti.Table] = m
+	}
+	if got := tblFields["parents"]["note"].Comment; got != "parent's note" {
+		t.Fatalf("expected COMMENT ON COLUMN 'parent's note', got %q", got)
+	}
+	if got := tblFields["children"]["status"].Key; got != "MUL" {
+		t.Fatalf("expected partial unique index column status to be MUL (not UNI), got %q", got)
+	}
+	if len(fks) != 1 || fks[0].ReferencedTableName != "parents" || fks[0].ReferencedColumnName != "parent_id" {
+		t.Fatalf("expected implicit REFERENCES parent to resolve to parent_id, got %+v", fks)
+	}
+
+	store := memory.NewEmptyMemoryStore()
+	if _, err := ImportDDLWithStore(context.Background(), store, &domain.ImportDDLRequest{DDL: ddl}); err != nil {
+		t.Fatalf("ImportDDLWithStore failed: %v", err)
+	}
+	fkRes, err := store.MatchRelation(context.Background(), &domain.Relation{Id: -1, Type: "FK"})
+	if err != nil || len(fkRes.Relations) != 2 {
+		t.Fatalf("expected 2 bidirectional FK edges, got %+v (err=%v)", fkRes, err)
+	}
+}
+
+func TestOutOfOrderIncrementalSyncAndInference(t *testing.T) {
+	// Case A: DDL out-of-order inference (child imported before parent)
+	ddlStore := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+	if _, err := ImportDDLWithStore(ctx, ddlStore, &domain.ImportDDLRequest{
+		DDL: `CREATE TABLE orders (id BIGINT PRIMARY KEY, customer_id BIGINT);`,
+	}); err != nil {
+		t.Fatalf("batch 1 failed: %v", err)
+	}
+	res2, err := ImportDDLWithStore(ctx, ddlStore, &domain.ImportDDLRequest{
+		DDL:            `CREATE TABLE customers (customer_id BIGINT PRIMARY KEY, name VARCHAR(64));`,
+		InferRelations: true,
+	})
+	if err != nil {
+		t.Fatalf("batch 2 failed: %v", err)
+	}
+	hasInferred := false
+	for _, r := range res2.Relations {
+		if r.Type == "INFERRED_FK" {
+			hasInferred = true
+			break
+		}
+	}
+	if !hasInferred {
+		t.Fatalf("expected Pass B to infer FK from existing orders.customer_id to newly added customers.customer_id, got %+v", res2.Relations)
+	}
+
+	// Case B: MemoryStore GetForeignKeys includes incoming references
+	rdsStore := memory.NewEmptyMemoryStore()
+	fks, err := rdsStore.GetForeignKeys(ctx, []string{"users"})
+	if err != nil {
+		t.Fatalf("GetForeignKeys failed: %v", err)
+	}
+	hasIncoming := false
+	for _, fk := range fks {
+		if fk.TableName == "orders" && fk.ReferencedTableName == "users" {
+			hasIncoming = true
+			break
+		}
+	}
+	if !hasIncoming {
+		t.Fatalf("expected incoming FK orders.user_id -> users.id for table filter [users], got %+v", fks)
+	}
+
+	// Case C: SyncRDSToGraph out-of-order (orders first, then users) links declared FK
+	if _, err := SyncRDSToGraphWithStore(ctx, rdsStore, rdsStore, &domain.SyncRDSRequest{Tables: []string{"orders"}}); err != nil {
+		t.Fatalf("sync orders failed: %v", err)
+	}
+	if _, err := SyncRDSToGraphWithStore(ctx, rdsStore, rdsStore, &domain.SyncRDSRequest{Tables: []string{"users"}}); err != nil {
+		t.Fatalf("sync users failed: %v", err)
+	}
+	fkRes, err := rdsStore.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "FK"})
+	if err != nil || len(fkRes.Relations) != 2 {
+		t.Fatalf("expected 2 bidirectional FK edges after out-of-order RDS sync, got %+v (err=%v)", fkRes, err)
+	}
+}

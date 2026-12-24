@@ -399,22 +399,40 @@
         }
       }
 
+      // Pre-compute search matches for table dimming, edge dimming, and node dimming.
+      const matchedNodeIds = new Set();
+      const matchedTables = new Set();
+      if (this.searchTerm) {
+        for (const n of this.nodes) {
+          const tbl = n.label || "default";
+          const fieldName = n.name || (n.properties && n.properties.name) || `node_${n.id}`;
+          if (tbl.toLowerCase().includes(this.searchTerm)) {
+            matchedTables.add(tbl);
+          }
+          if (`${n.label}.${fieldName}`.toLowerCase().includes(this.searchTerm)) {
+            matchedNodeIds.add(n.id);
+            matchedTables.add(tbl);
+          }
+        }
+      }
+
       for (const [tbl, b] of tableBounds.entries()) {
         const gx = b.minX - TABLE_PAD_X;
         const gy = b.minY - TABLE_HEADER_H;
         const gw = b.maxX - b.minX + TABLE_PAD_X * 2;
         const gh = b.maxY - b.minY + TABLE_HEADER_H + TABLE_PAD_BOTTOM;
+        const tblDim = this.searchTerm && !matchedTables.has(tbl) ? " dimmed" : "";
         const groupRect = createEl("rect", {
           x: gx,
           y: gy,
           width: gw,
           height: gh,
-          class: "table-group-rect",
+          class: "table-group-rect" + tblDim,
         });
         const title = createEl("text", {
           x: gx + 12,
           y: gy + 19,
-          class: "table-group-title",
+          class: "table-group-title" + tblDim,
         });
         title.textContent = tbl;
 
@@ -538,6 +556,15 @@
           cls += " edge-selected";
           marker = "url(#arrow-selected)";
         }
+        const edgeDim =
+          this.searchTerm &&
+          !isHighlighted &&
+          !isSelected &&
+          !matchedNodeIds.has(a) &&
+          !matchedNodeIds.has(b);
+        if (edgeDim) {
+          cls += " dimmed";
+        }
 
         const onEdgeClick = (e) => {
           e.stopPropagation();
@@ -562,11 +589,15 @@
         this.layerEdges.appendChild(hitEl);
 
         if (rel.type !== "SAME_TABLE" || isHighlighted || isSelected) {
+          let lblCls = isHighlighted ? "edge-label highlight" : "edge-label";
+          if (edgeDim) {
+            lblCls += " dimmed";
+          }
           const lbl = createEl("text", {
             x: lx,
             y: ly,
             "text-anchor": labelAnchor,
-            class: isHighlighted ? "edge-label highlight" : "edge-label",
+            class: lblCls,
           });
           lbl.textContent = rel.type || "REL";
           this.layerEdges.appendChild(lbl);
@@ -580,8 +611,7 @@
 
         const fieldName = n.name || (n.properties && n.properties.name) || `node_${n.id}`;
         const deg = n.degree || (n.properties && parseInt(n.properties.degree || "1", 10)) || 1;
-        const hay = `${n.label}.${fieldName}`.toLowerCase();
-        const matchesSearch = !this.searchTerm || hay.includes(this.searchTerm);
+        const matchesSearch = !this.searchTerm || matchedNodeIds.has(n.id);
         const g = createEl("g", {
           transform: `translate(${pos.x}, ${pos.y})`,
           class: matchesSearch ? "node-group" : "node-group dimmed",
@@ -716,6 +746,7 @@
         ".node-rect.end-node { stroke: #f59e0b; stroke-width: 2.6; fill: #33230c; }",
         ".node-rect.selected { stroke: #f472b6; stroke-width: 2.8; }",
         ".node-group.dimmed { opacity: 0.25; }",
+        ".table-group-rect.dimmed, .table-group-title.dimmed, .edge-line.dimmed, .edge-label.dimmed { opacity: 0.18; }",
         ".node-title { fill: #f1f5f9; font-size: 12px; font-weight: 600; }",
         ".node-meta { fill: #94a3b8; font-size: 10px; }",
       ].join("\n");

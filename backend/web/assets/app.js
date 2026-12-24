@@ -157,6 +157,12 @@
       const tables = (res.attach && res.attach.result) || [];
       const db = (res.attach && res.attach.database) || "--";
       state.tables = tables;
+      const tableSet = new Set(tables);
+      for (const t of Array.from(state.selectedTables)) {
+        if (!tableSet.has(t)) {
+          state.selectedTables.delete(t);
+        }
+      }
       $("current-db-name").textContent = db;
       renderTableChecklist();
       updateStats();
@@ -499,9 +505,12 @@
   }
 
   function clearHighlights() {
-    state.lastQueryResult = null;
     document.querySelectorAll(".path-card").forEach((c) => c.classList.remove("active"));
-    $("btn-show-combined-sql").style.display = "none";
+    const combinedBtn = $("btn-show-combined-sql");
+    if (state.lastQueryResult && state.lastQueryResult.sql && combinedBtn.style.display !== "none") {
+      $("sql-output").textContent = state.lastQueryResult.sql.sql || "-- 未能生成 SQL";
+    }
+    combinedBtn.style.display = "none";
     const impactBox = $("impact-summary-box");
     if (impactBox) {
       impactBox.style.display = "none";
@@ -593,6 +602,16 @@
     };
 
     $("btn-query-path").onclick = runQueryPath;
+    $("select-join-type").onchange = () => {
+      if (state.lastQueryResult && state.startIds.length > 0 && state.endIds.length > 0) {
+        runQueryPath();
+      }
+    };
+    $("select-dialect").onchange = () => {
+      if (state.lastQueryResult && state.startIds.length > 0 && state.endIds.length > 0) {
+        runQueryPath();
+      }
+    };
     $("btn-copy-sql").onclick = async () => {
       const txt = $("sql-output").textContent;
       try {
@@ -922,6 +941,11 @@
       }
       try {
         await api(`/changeRdsDb?dbName=${encodeURIComponent(dbName)}`);
+        state.selectedTables.clear();
+        const syncBox = $("sync-result-box");
+        syncBox.style.display = "none";
+        syncBox.textContent = "";
+        $("rds-fields-preview").innerHTML = '<div class="empty-hint">点击上方任意表名可查看字段结构</div>';
         showToast(`已切换数据库为 ${dbName}`);
         await loadHealth();
         await loadRDSTables();

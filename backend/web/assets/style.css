@@ -796,6 +796,13 @@ body {
   opacity: 0.25;
 }
 
+.table-group-rect.dimmed,
+.table-group-title.dimmed,
+.edge-line.dimmed,
+.edge-label.dimmed {
+  opacity: 0.18;
+}
+
 .node-title {
   fill: #f1f5f9;
   font-size: 12px;

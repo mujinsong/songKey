@@ -552,3 +552,27 @@ func TestMCPPanicRecoveryReturnsInternalError(t *testing.T) {
 		t.Fatalf("expected -32603 internal error from panic recovery, got code=%d resp=%+v", code, resp)
 	}
 }
+
+func TestMCPManageNodeAndRelationRejectInvalidNegativeIDAndZeroDegree(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	for _, tc := range []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{"node negative id", "songkey_manage_node", map[string]any{"action": "match", "id": -1}},
+		{"node create zero degree", "songkey_manage_node", map[string]any{"action": "create", "field": "users.extra", "degree": 0}},
+		{"node update zero degree", "songkey_manage_node", map[string]any{"action": "update", "field": "users.email", "degree": 0}},
+		{"rel negative id", "songkey_manage_relation", map[string]any{"action": "match", "id": -1}},
+		{"rel negative from_node_id", "songkey_manage_relation", map[string]any{"action": "create", "from_node_id": -1, "to_field": "users.id"}},
+		{"rel negative to_node_id", "songkey_manage_relation", map[string]any{"action": "create", "from_field": "orders.user_id", "to_node_id": -1}},
+		{"rel negative ids entry", "songkey_manage_relation", map[string]any{"action": "delete", "ids": []int64{1, -2}}},
+	} {
+		res := callToolJSONHelper(t, srv, 50, tc.tool, tc.args)
+		if !res.IsError {
+			t.Fatalf("case %q: expected tool error, got success: %+v", tc.name, res)
+		}
+	}
+}

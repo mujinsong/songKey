@@ -49,11 +49,21 @@ def summarize_graph(graph_obj):
     tables = {}
     node_names = {}
 
+    def _parse_degree(n, props):
+        raw = n.get("degree")
+        if raw is None or raw == "":
+            raw = props.get("degree")
+        try:
+            deg = int(raw) if raw not in (None, "") else 1
+        except (TypeError, ValueError):
+            deg = 1
+        return max(1, deg)
+
     for n in nodes:
         props = n.get("properties") or {}
         lbl = n.get("label") or "default"
         col = n.get("name") or props.get("name") or f"node_{n.get('id')}"
-        deg = n.get("degree") or int(props.get("degree") or 1)
+        deg = _parse_degree(n, props)
         node_names[n.get("id")] = f"{lbl}.{col}"
         tables.setdefault(lbl, []).append({
             "id": n.get("id"),
@@ -172,7 +182,11 @@ def cmd_query_path(args):
     result = (res.get("attach") or {}).get("result", {})
     if args.sql_only:
         sql_obj = result.get("sql") or {}
-        print(sql_obj.get("sql", ""))
+        sql_text = sql_obj.get("sql", "")
+        if not sql_text:
+            for warn in sql_obj.get("warnings") or []:
+                print(f"warning: {warn}", file=sys.stderr)
+        print(sql_text)
         return
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
@@ -203,6 +217,21 @@ def cmd_sync_rds(args):
 
 def cmd_export(args):
     res = request_json(args.url, "GET", "/exportGraph")
+    print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
+
+
+def cmd_import_graph(args):
+    if args.file and args.file != "-":
+        with open(args.file, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    else:
+        raw = sys.stdin.read()
+
+    if not raw.strip():
+        raise RuntimeError("empty snapshot JSON input; pass --file PATH or pipe JSON via stdin")
+
+    payload = json.loads(raw)
+    res = request_json(args.url, "POST", "/importGraph", payload)
     print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
 
 
@@ -259,6 +288,10 @@ def build_parser():
 
     p_exp = sub.add_parser("export", parents=[common], help="Export GraphSnapshot JSON")
     p_exp.set_defaults(func=cmd_export)
+
+    p_imp_g = sub.add_parser("import-graph", parents=[common], help="Import GraphSnapshot JSON")
+    p_imp_g.add_argument("--file", default="", help="Path to GraphSnapshot JSON file (reads stdin if omitted or '-')")
+    p_imp_g.set_defaults(func=cmd_import_graph)
 
     return parser
 

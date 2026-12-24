@@ -248,49 +248,35 @@ func syncSchemaToGraph(
 	}
 
 	fkPairs := make(map[string]bool)
-
-	// 3. Import declared foreign keys
-	if importFK {
-		for _, fk := range fks {
-			src, okSrc := lookupNode(fk.TableName, fk.ColumnName)
-			dst, okDst := lookupNode(fk.ReferencedTableName, fk.ReferencedColumnName)
-			if !okSrc || !okDst {
-				continue
+	tableSet := make(map[string]bool, len(tables))
+	batchTableSet := make(map[string]bool, len(tables))
+	tableSinglePK := make(map[string]domain.Node, len(tables))
+	for _, t := range tables {
+		tableSet[t] = true
+		batchTableSet[t] = true
+		if len(tablePKs[t]) == 1 {
+			if nd, ok := nodeByKey[t+"."+tablePKs[t][0].Field]; ok {
+				tableSinglePK[t] = nd
 			}
-			props := map[string]string{"constraint": fk.ConstraintName}
-			r1, err := graphStore.MergeRelation(ctx, src.Id, dst.Id, "FK", props, dst.IsUnique)
-			if err != nil {
-				return nil, err
-			}
-			addRel(r1)
-			r2, err := graphStore.MergeRelation(ctx, dst.Id, src.Id, "FK", props, src.IsUnique)
-			if err != nil {
-				return nil, err
-			}
-			addRel(r2)
-			fkPairs[fmt.Sprintf("%d->%d", src.Id, dst.Id)] = true
-			fkPairs[fmt.Sprintf("%d->%d", dst.Id, src.Id)] = true
 		}
 	}
 
-	// 4. Optional heuristic FK inference based on *_id naming conventions
-	if inferRelations {
-		tableSet := make(map[string]bool, len(tables))
-		batchTableSet := make(map[string]bool, len(tables))
-		tableSinglePK := make(map[string]domain.Node, len(tables))
-		for _, t := range tables {
-			tableSet[t] = true
-			batchTableSet[t] = true
-			if len(tablePKs[t]) == 1 {
-				if nd, ok := nodeByKey[t+"."+tablePKs[t][0].Field]; ok {
-					tableSinglePK[t] = nd
-				}
+	needExisting := inferRelations
+	if !needExisting {
+		for _, fk := range fks {
+			if fk.ReferencedColumnName == "" {
+				needExisting = true
+				break
 			}
 		}
+	}
 
-		// Seed existing graph tables, single PKs, and existing FK pairs so incremental imports
-		// can infer relations toward tables created in earlier imports without duplicating real FKs.
-		if existingGraph, gErr := graphStore.GetAllGraph(ctx); gErr == nil && existingGraph != nil {
+	// Seed existing graph tables, single PKs, and existing FK pairs upfront so implicit
+	// FK references and bidirectional incremental inference work regardless of import order.
+	var existingGraph *domain.Result
+	if needExisting {
+		if eg, gErr := graphStore.GetAllGraph(ctx); gErr == nil && eg != nil {
+			existingGraph = eg
 			existingPKs := make(map[string][]domain.Node)
 			for _, nd := range existingGraph.Nodes {
 				nd.Normalize()
@@ -317,7 +303,75 @@ func syncSchemaToGraph(
 				}
 			}
 		}
+	}
 
+	// 3. Import declared foreign keys
+	if importFK {
+		for _, fk := range fks {
+			refCol := fk.ReferencedColumnName
+			if refCol == "" {
+				if pkNode, ok := tableSinglePK[fk.ReferencedTableName]; ok {
+					refCol = pkNode.DisplayName()
+				}
+				if refCol == "" {
+					refCol = "id"
+				}
+			}
+			src, okSrc := lookupNode(fk.TableName, fk.ColumnName)
+			dst, okDst := lookupNode(fk.ReferencedTableName, refCol)
+			if !okSrc || !okDst {
+				continue
+			}
+			props := map[string]string{"constraint": fk.ConstraintName}
+			r1, err := graphStore.MergeRelation(ctx, src.Id, dst.Id, "FK", props, dst.IsUnique)
+			if err != nil {
+				return nil, err
+			}
+			addRel(r1)
+			r2, err := graphStore.MergeRelation(ctx, dst.Id, src.Id, "FK", props, src.IsUnique)
+			if err != nil {
+				return nil, err
+			}
+			addRel(r2)
+			fkPairs[fmt.Sprintf("%d->%d", src.Id, dst.Id)] = true
+			fkPairs[fmt.Sprintf("%d->%d", dst.Id, src.Id)] = true
+		}
+	}
+
+	// 4. Optional heuristic FK inference based on *_id naming conventions (both directions across incremental imports)
+	if inferRelations {
+		resolveInferTarget := func(targetTable, prefix string) (domain.Node, bool) {
+			if dst, ok := lookupNode(targetTable, "id"); ok {
+				return dst, true
+			}
+			if pkNode, ok := tableSinglePK[targetTable]; ok {
+				return pkNode, true
+			}
+			return lookupNode(targetTable, prefix+"_id")
+		}
+		addInferredPair := func(src, dst domain.Node) error {
+			fwdKey := fmt.Sprintf("%d->%d", src.Id, dst.Id)
+			revKey := fmt.Sprintf("%d->%d", dst.Id, src.Id)
+			if fkPairs[fwdKey] {
+				return nil
+			}
+			props := map[string]string{"inferred": "true"}
+			r1, err := graphStore.MergeRelation(ctx, src.Id, dst.Id, "INFERRED_FK", props, dst.IsUnique)
+			if err != nil {
+				return err
+			}
+			addRel(r1)
+			r2, err := graphStore.MergeRelation(ctx, dst.Id, src.Id, "INFERRED_FK", props, src.IsUnique)
+			if err != nil {
+				return err
+			}
+			addRel(r2)
+			fkPairs[fwdKey] = true
+			fkPairs[revKey] = true
+			return nil
+		}
+
+		// Pass A: columns in the current batch referencing any table in tableSet
 		for _, table := range tables {
 			for _, f := range fieldsByTable[table] {
 				if !strings.HasSuffix(f.Field, "_id") || f.Field == "id" {
@@ -332,32 +386,43 @@ func syncSchemaToGraph(
 				if !okSrc {
 					continue
 				}
-				dst, okDst := lookupNode(targetTable, "id")
-				if !okDst {
-					if pkNode, okPK := tableSinglePK[targetTable]; okPK {
-						dst, okDst = pkNode, true
-					}
-				}
-				if !okDst {
-					dst, okDst = lookupNode(targetTable, prefix+"_id")
-				}
+				dst, okDst := resolveInferTarget(targetTable, prefix)
 				if !okDst {
 					continue
 				}
-				if fkPairs[fmt.Sprintf("%d->%d", src.Id, dst.Id)] {
+				if err := addInferredPair(src, dst); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		// Pass B: existing graph columns referencing newly imported tables in this batch
+		if existingGraph != nil {
+			for _, nd := range existingGraph.Nodes {
+				nd.Normalize()
+				if batchTableSet[nd.Label] || nd.Label == "" {
 					continue
 				}
-				props := map[string]string{"inferred": "true"}
-				r1, err := graphStore.MergeRelation(ctx, src.Id, dst.Id, "INFERRED_FK", props, dst.IsUnique)
-				if err != nil {
+				col := nd.DisplayName()
+				if !strings.HasSuffix(col, "_id") || col == "id" {
+					continue
+				}
+				prefix := strings.TrimSuffix(col, "_id")
+				targetTable := resolveTargetTable(prefix, batchTableSet)
+				if targetTable == "" || targetTable == nd.Label {
+					continue
+				}
+				src, okSrc := lookupNode(nd.Label, col)
+				if !okSrc {
+					continue
+				}
+				dst, okDst := resolveInferTarget(targetTable, prefix)
+				if !okDst {
+					continue
+				}
+				if err := addInferredPair(src, dst); err != nil {
 					return nil, err
 				}
-				addRel(r1)
-				r2, err := graphStore.MergeRelation(ctx, dst.Id, src.Id, "INFERRED_FK", props, src.IsUnique)
-				if err != nil {
-					return nil, err
-				}
-				addRel(r2)
 			}
 		}
 	}

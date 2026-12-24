@@ -386,8 +386,15 @@ func (s *Server) handleManageNode(ctx context.Context, rawArgs json.RawMessage) 
 		colName = fieldCol
 	}
 
+	if args.ID != nil && *args.ID < 0 {
+		return toolError(fmt.Sprintf("id must be >= 0 (got %d)", *args.ID)), nil
+	}
+
 	switch strings.ToLower(strings.TrimSpace(args.Action)) {
 	case "create":
+		if args.Degree != nil && *args.Degree < 1 {
+			return toolError(fmt.Sprintf("degree must be >= 1 (got %d)", *args.Degree)), nil
+		}
 		props := copyStringMap(args.Properties)
 		if colName != "" {
 			props["name"] = colName
@@ -417,6 +424,9 @@ func (s *Server) handleManageNode(ctx context.Context, rawArgs json.RawMessage) 
 		return toolJSON(res)
 
 	case "update":
+		if args.Degree != nil && *args.Degree < 1 {
+			return toolError(fmt.Sprintf("degree must be >= 1 (got %d)", *args.Degree)), nil
+		}
 		var existing domain.Node
 		if args.ID != nil && *args.ID >= 0 {
 			mRes, err := services.MatchNodeWithStore(ctx, s.Graph, &domain.Node{Id: *args.ID})
@@ -507,6 +517,21 @@ func (s *Server) handleManageRelation(ctx context.Context, rawArgs json.RawMessa
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
+	}
+
+	if args.ID != nil && *args.ID < 0 {
+		return toolError(fmt.Sprintf("id must be >= 0 (got %d)", *args.ID)), nil
+	}
+	if args.FromNodeID != nil && *args.FromNodeID < 0 {
+		return toolError(fmt.Sprintf("from_node_id must be >= 0 (got %d)", *args.FromNodeID)), nil
+	}
+	if args.ToNodeID != nil && *args.ToNodeID < 0 {
+		return toolError(fmt.Sprintf("to_node_id must be >= 0 (got %d)", *args.ToNodeID)), nil
+	}
+	for _, id := range args.IDs {
+		if id < 0 {
+			return toolError(fmt.Sprintf("ids entries must be >= 0 (got %d)", id)), nil
+		}
 	}
 
 	switch strings.ToLower(strings.TrimSpace(args.Action)) {

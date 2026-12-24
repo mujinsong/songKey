@@ -581,3 +581,111 @@ func TestMemoryStoreHardeningFixes(t *testing.T) {
 		t.Fatalf("expected 0 deleted relations for non-matching Name selector, got %d (err=%v)", len(delRes.Relations), err)
 	}
 }
+
+func TestFilterPathsByDegreeRejectsMutualCyclicBootstrapping(t *testing.T) {
+	// S1 -> A(deg=2), S2 -> B(deg=2), A <-> B, A -> T, B -> T
+	// Total raw in-degree of A and B is 2, but only 1 edge to each comes from start nodes {1, 5}.
+	raw := []domain.RawPath{
+		{
+			Nodes: []domain.Node{
+				{Id: 1, Label: "s1", Name: "id", Degree: 1},
+				{Id: 2, Label: "a", Name: "k", Degree: 2},
+				{Id: 3, Label: "b", Name: "k", Degree: 2},
+				{Id: 4, Label: "t", Name: "val", Degree: 1},
+			},
+			Relations: []domain.Relation{
+				{Id: 1, FromNode: &domain.Node{Id: 1}, ToNode: &domain.Node{Id: 2}, Type: "FK"},
+				{Id: 2, FromNode: &domain.Node{Id: 2}, ToNode: &domain.Node{Id: 3}, Type: "FK"},
+				{Id: 3, FromNode: &domain.Node{Id: 3}, ToNode: &domain.Node{Id: 4}, Type: "FK"},
+			},
+		},
+		{
+			Nodes: []domain.Node{
+				{Id: 5, Label: "s2", Name: "id", Degree: 1},
+				{Id: 3, Label: "b", Name: "k", Degree: 2},
+				{Id: 2, Label: "a", Name: "k", Degree: 2},
+				{Id: 4, Label: "t", Name: "val", Degree: 1},
+			},
+			Relations: []domain.Relation{
+				{Id: 4, FromNode: &domain.Node{Id: 5}, ToNode: &domain.Node{Id: 3}, Type: "FK"},
+				{Id: 5, FromNode: &domain.Node{Id: 3}, ToNode: &domain.Node{Id: 2}, Type: "FK"},
+				{Id: 6, FromNode: &domain.Node{Id: 2}, ToNode: &domain.Node{Id: 4}, Type: "FK"},
+			},
+		},
+	}
+
+	filtered := FilterPathsByDegree([]int64{1, 5}, raw)
+	if len(filtered.Paths) != 0 {
+		t.Fatalf("expected forward reachability filter to reject mutually bootstrapping cycle, got %d paths", len(filtered.Paths))
+	}
+}
+
+func TestSelfJoinSameColumnStartAndEndUsesDistinctAliases(t *testing.T) {
+	empID := domain.Node{Id: 1, Label: "employees", Name: "id"}
+	res := GenerateSQLWithDialect([]int64{1}, []int64{1}, &domain.PathQueryResult{
+		Nodes: []domain.Node{empID},
+		Paths: []domain.PathDetail{
+			{
+				Nodes: []domain.Node{empID, empID},
+				Relations: []domain.Relation{
+					{Id: 10, FromNode: &empID, ToNode: &empID, Type: "FK"},
+				},
+			},
+		},
+	}, "LEFT", "mysql")
+
+	if !strings.Contains(res.SQL, "SELECT `t1`.`id`") {
+		t.Fatalf("expected SELECT to target t1.id, got:\n%s", res.SQL)
+	}
+	if !strings.Contains(res.SQL, "FROM `employees` AS `t0`") || !strings.Contains(res.SQL, "LEFT JOIN `employees` AS `t1`") {
+		t.Fatalf("expected distinct self-join aliases t0 and t1, got:\n%s", res.SQL)
+	}
+	if !strings.Contains(res.SQL, "WHERE `t0`.`id` = ?") {
+		t.Fatalf("expected WHERE to filter start alias t0.id, got:\n%s", res.SQL)
+	}
+}
+
+func TestPerPathSQLIncludesCompositeDegreeDependencies(t *testing.T) {
+	store := memory.NewMemoryStore()
+	res, err := QueryPathWithStore(context.Background(), store, &domain.RelationQuery{
+		StartFields: []string{"users.id", "roles.id"},
+		EndFields:   []string{"user_roles.granted_at"},
+		Max:         6,
+	})
+	if err != nil {
+		t.Fatalf("QueryPathWithStore failed: %v", err)
+	}
+	if len(res.Paths) != 2 {
+		t.Fatalf("expected 2 paths, got %d", len(res.Paths))
+	}
+	for i, p := range res.Paths {
+		for _, tbl := range []string{"`users`", "`roles`", "`user_roles`"} {
+			if !strings.Contains(p.SQL, tbl) {
+				t.Fatalf("expected per-path SQL [%d] to include composite dependency %s, got:\n%s", i, tbl, p.SQL)
+			}
+		}
+	}
+}
+
+func TestGenerateSQLDirectFallbackResolvesFieldNames(t *testing.T) {
+	res, err := GenerateSQLWithStore(context.Background(), nil, &domain.GenerateSQLRequest{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"orders.order_no"},
+		JoinType:    "INNER",
+		Nodes: []domain.Node{
+			{Id: 1, Label: "users", Name: "id"},
+			{Id: 2, Label: "orders", Name: "user_id"},
+			{Id: 3, Label: "orders", Name: "order_no"},
+		},
+		Relations: []domain.Relation{
+			{Id: 10, FromNode: &domain.Node{Id: 1}, ToNode: &domain.Node{Id: 2}, Type: "FK"},
+			{Id: 11, FromNode: &domain.Node{Id: 2}, ToNode: &domain.Node{Id: 3}, Type: "SAME_TABLE"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("GenerateSQLWithStore direct fallback failed: %v", err)
+	}
+	if !strings.Contains(res.SQL, "SELECT `t1`.`order_no`") || !strings.Contains(res.SQL, "WHERE `t0`.`id` = ?") {
+		t.Fatalf("expected resolved start/end field names in direct SQL, got:\n%s", res.SQL)
+	}
+}

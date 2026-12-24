@@ -38,7 +38,7 @@ Use songKey as an application-layer schema graph engine instead of guessing JOIN
 
 ### 4. Custom Logical Links & Snapshots
 - Use `songkey_manage_node` and `songkey_manage_relation` (with `from_field` / `to_field` and `bidirectional: true`) to model undocumented application-level joins without adding database foreign keys.
-- Use `songkey_graph_snapshot` (`action: "export"` / `"import"`) or `scripts/songkey_cli.py export` to back up or transfer graph state across environments.
+- Use `songkey_graph_snapshot` (`action: "export"` / `"import"`), `scripts/songkey_cli.py export`, or `scripts/songkey_cli.py import-graph --file snapshot.json` to back up or transfer graph state across environments.
 
 ---
 

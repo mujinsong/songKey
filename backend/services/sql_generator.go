@@ -49,6 +49,11 @@ type joinCondition struct {
 	stepDesc   string
 }
 
+type boundNodeInstance struct {
+	node    domain.Node
+	instKey string
+}
+
 // SelectMinimalCoveringPaths picks a minimal shortest-path subset of paths that covers every
 // reachable (startID, endID) pair while preserving all node degree constraints.
 func SelectMinimalCoveringPaths(startIDs []int64, paths []domain.PathDetail) []domain.PathDetail {
@@ -245,7 +250,28 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 
 	// Track per-node table instance keys so repeated table visits within a single path
 	// get distinct aliases while normal multi-path convergence shares table aliases.
+	// Keep startInstanceKey and endTargets distinct so self-joins never conflate WHERE (t0) and SELECT (t1).
 	nodeInstanceKey := make(map[int64]string)
+	startInstanceKey := make(map[int64]string)
+	endSet := make(map[int64]bool, len(endIDs))
+	for _, eid := range endIDs {
+		endSet[eid] = true
+	}
+	endTargets := make([]boundNodeInstance, 0)
+	endTargetSeen := make(map[string]bool)
+	endTargetIDSeen := make(map[int64]bool)
+	addEndTarget := func(nd domain.Node, instKey string) {
+		if instKey == "" {
+			return
+		}
+		bk := fmt.Sprintf("%d@%s", nd.Id, instKey)
+		if endTargetSeen[bk] {
+			return
+		}
+		endTargetSeen[bk] = true
+		endTargetIDSeen[nd.Id] = true
+		endTargets = append(endTargets, boundNodeInstance{node: nd, instKey: instKey})
+	}
 	instanceOrder := make([]string, 0)
 	instanceTable := make(map[string]string)
 
@@ -309,6 +335,18 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 			registerInstance(key, tbl)
 			if _, ok := nodeInstanceKey[n.Id]; !ok {
 				nodeInstanceKey[n.Id] = key
+			}
+		}
+
+		if len(p.Nodes) > 0 {
+			startNode := p.Nodes[0]
+			if _, ok := startInstanceKey[startNode.Id]; !ok {
+				startInstanceKey[startNode.Id] = pathInstKeys[0]
+			}
+			lastIdx := len(p.Nodes) - 1
+			lastNode := p.Nodes[lastIdx]
+			if len(endSet) == 0 || endSet[lastNode.Id] {
+				addEndTarget(lastNode, pathInstKeys[lastIdx])
 			}
 		}
 
@@ -404,14 +442,28 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 		}
 	}
 
+	// Ensure any requested endID not yet bound via path endpoints resolves to its registered instance.
+	for _, eid := range endIDs {
+		if endTargetIDSeen[eid] {
+			continue
+		}
+		if nd, ok := nodeMap[eid]; ok {
+			addEndTarget(nd, nodeInstanceKey[eid])
+		}
+	}
+
 	if len(instanceOrder) == 0 {
 		out.Warnings = append(out.Warnings, "未识别到有效的表节点")
 		return out
 	}
 
-	// Pick FROM root instance (prefer first start node's instance)
+	// Pick FROM root instance (prefer first start node's start instance)
 	rootKey := instanceOrder[0]
 	for _, sid := range startIDs {
+		if k, ok := startInstanceKey[sid]; ok && k != "" {
+			rootKey = k
+			break
+		}
 		if k, ok := nodeInstanceKey[sid]; ok && k != "" {
 			rootKey = k
 			break
@@ -499,7 +551,7 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 	}
 
 	var sqlBuilder strings.Builder
-	selectExprs := buildSelectColumns(endIDs, res, nodeMap, nodeInstanceKey, keyToAlias, instances, quote)
+	selectExprs := buildSelectColumns(endTargets, keyToAlias, instances, quote)
 	sqlBuilder.WriteString("SELECT ")
 	sqlBuilder.WriteString(strings.Join(selectExprs, ", "))
 	sqlBuilder.WriteString("\nFROM ")
@@ -553,7 +605,10 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 		if !ok {
 			continue
 		}
-		key := nodeInstanceKey[sid]
+		key := startInstanceKey[sid]
+		if key == "" {
+			key = nodeInstanceKey[sid]
+		}
 		alias := keyToAlias[key]
 		if alias == "" {
 			continue
@@ -592,42 +647,22 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 }
 
 func buildSelectColumns(
-	endIDs []int64,
-	res *domain.PathQueryResult,
-	nodeMap map[int64]domain.Node,
-	nodeInstanceKey map[int64]string,
+	endTargets []boundNodeInstance,
 	keyToAlias map[string]string,
 	instances []tableInstance,
 	quote func(string) string,
 ) []string {
-	targets := make([]domain.Node, 0)
-	targetSeen := make(map[int64]bool)
-
-	for _, eid := range endIDs {
-		if nd, ok := nodeMap[eid]; ok && !targetSeen[nd.Id] {
-			targetSeen[nd.Id] = true
-			targets = append(targets, nd)
-		}
-	}
-	if len(targets) == 0 && res != nil {
-		for _, p := range res.Paths {
-			if len(p.Nodes) > 0 {
-				last := p.Nodes[len(p.Nodes)-1]
-				if !targetSeen[last.Id] {
-					targetSeen[last.Id] = true
-					targets = append(targets, last)
-				}
-			}
-		}
-	}
-	if len(targets) == 0 {
+	if len(endTargets) == 0 {
 		return []string{fmt.Sprintf("%s.*", quote(instances[len(instances)-1].alias))}
 	}
 
+	targets := make([]boundNodeInstance, len(endTargets))
+	copy(targets, endTargets)
+
 	// Count duplicate column names to decide whether to emit AS alias
 	colCount := make(map[string]int)
-	for _, nd := range targets {
-		col := nd.DisplayName()
+	for _, bt := range targets {
+		col := bt.node.DisplayName()
 		if col == "" {
 			col = "id"
 		}
@@ -636,10 +671,16 @@ func buildSelectColumns(
 
 	exprs := make([]string, 0, len(targets))
 	exprSeen := make(map[string]bool)
-	sort.SliceStable(targets, func(i, j int) bool { return targets[i].Id < targets[j].Id })
-	for _, nd := range targets {
-		key := nodeInstanceKey[nd.Id]
-		alias := keyToAlias[key]
+	usedColAliases := make(map[string]bool)
+	sort.SliceStable(targets, func(i, j int) bool {
+		if targets[i].node.Id != targets[j].node.Id {
+			return targets[i].node.Id < targets[j].node.Id
+		}
+		return targets[i].instKey < targets[j].instKey
+	})
+	for _, bt := range targets {
+		nd := bt.node
+		alias := keyToAlias[bt.instKey]
 		if alias == "" {
 			continue
 		}
@@ -649,7 +690,12 @@ func buildSelectColumns(
 		}
 		expr := fmt.Sprintf("%s.%s", quote(alias), quote(col))
 		if colCount[col] > 1 && nd.Label != "" {
-			expr = fmt.Sprintf("%s AS %s", expr, quote(nd.Label+"_"+col))
+			colAlias := nd.Label + "_" + col
+			if usedColAliases[colAlias] {
+				colAlias = nd.Label + "_" + alias + "_" + col
+			}
+			usedColAliases[colAlias] = true
+			expr = fmt.Sprintf("%s AS %s", expr, quote(colAlias))
 		}
 		if !exprSeen[expr] {
 			exprSeen[expr] = true
