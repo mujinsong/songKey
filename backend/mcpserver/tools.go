@@ -140,8 +140,9 @@ func (s *Server) listTools() []Tool {
 					"label":      map[string]any{"type": "string", "description": "Table name (label)."},
 					"name":       map[string]any{"type": "string", "description": "Column name."},
 					"unique":     map[string]any{"type": "boolean"},
-					"degree":     map[string]any{"type": "integer", "description": "Minimum incoming edges required to traverse through this field."},
-					"properties": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+					"degree":             map[string]any{"type": "integer", "description": "Minimum incoming edges required to traverse through this field."},
+					"properties":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+					"replace_properties": map[string]any{"type": "boolean", "description": "When action=update, replace all existing custom properties instead of merging."},
 				},
 			},
 			Annotations: &ToolAnnotations{Title: "Manage Graph Nodes"},
@@ -162,8 +163,9 @@ func (s *Server) listTools() []Tool {
 					"to_field":          map[string]any{"type": "string", "description": "End field formatted as table.column."},
 					"type":              map[string]any{"type": "string", "description": "Relationship type (e.g. FK, INFERRED_FK, SAME_TABLE)."},
 					"to_node_is_unique": map[string]any{"type": "boolean"},
-					"bidirectional":     map[string]any{"type": "boolean", "description": "When action=create, also create the reverse directed edge."},
-					"properties":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+					"bidirectional":      map[string]any{"type": "boolean", "description": "When action=create, also create the reverse directed edge."},
+					"properties":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+					"replace_properties": map[string]any{"type": "boolean", "description": "When action=update, replace all existing custom properties instead of merging."},
 				},
 			},
 			Annotations: &ToolAnnotations{Title: "Manage Graph Relations"},
@@ -353,14 +355,15 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 
 func (s *Server) handleManageNode(ctx context.Context, rawArgs json.RawMessage) (*CallToolResult, *JSONRPCError) {
 	var args struct {
-		Action     string            `json:"action"`
-		ID         *int64            `json:"id"`
-		Field      string            `json:"field"`
-		Label      string            `json:"label"`
-		Name       string            `json:"name"`
-		Unique     *bool             `json:"unique"`
-		Degree     *int              `json:"degree"`
-		Properties map[string]string `json:"properties"`
+		Action            string            `json:"action"`
+		ID                *int64            `json:"id"`
+		Field             string            `json:"field"`
+		Label             string            `json:"label"`
+		Name              string            `json:"name"`
+		Unique            *bool             `json:"unique"`
+		Degree            *int              `json:"degree"`
+		Properties        map[string]string `json:"properties"`
+		ReplaceProperties bool              `json:"replace_properties"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
@@ -473,11 +476,13 @@ func (s *Server) handleManageNode(ctx context.Context, rawArgs json.RawMessage) 
 			props["name"] = targetName
 		}
 		up := &domain.Node{
-			Id:         existing.Id,
-			Label:      targetLabel,
-			Name:       targetName,
-			IsUnique:   isUnique,
-			Properties: props,
+			Id:                existing.Id,
+			Label:             targetLabel,
+			Name:              targetName,
+			IsUnique:          isUnique,
+			Degree:            existing.EffectiveDegree(),
+			Properties:        props,
+			ReplaceProperties: args.ReplaceProperties,
 		}
 		if args.Degree != nil {
 			up.Degree = *args.Degree
@@ -503,17 +508,18 @@ func (s *Server) handleManageNode(ctx context.Context, rawArgs json.RawMessage) 
 
 func (s *Server) handleManageRelation(ctx context.Context, rawArgs json.RawMessage) (*CallToolResult, *JSONRPCError) {
 	var args struct {
-		Action         string            `json:"action"`
-		ID             *int64            `json:"id"`
-		IDs            []int64           `json:"ids"`
-		FromNodeID     *int64            `json:"from_node_id"`
-		ToNodeID       *int64            `json:"to_node_id"`
-		FromField      string            `json:"from_field"`
-		ToField        string            `json:"to_field"`
-		Type           string            `json:"type"`
-		ToNodeIsUnique *bool             `json:"to_node_is_unique"`
-		Bidirectional  bool              `json:"bidirectional"`
-		Properties     map[string]string `json:"properties"`
+		Action            string            `json:"action"`
+		ID                *int64            `json:"id"`
+		IDs               []int64           `json:"ids"`
+		FromNodeID        *int64            `json:"from_node_id"`
+		ToNodeID          *int64            `json:"to_node_id"`
+		FromField         string            `json:"from_field"`
+		ToField           string            `json:"to_field"`
+		Type              string            `json:"type"`
+		ToNodeIsUnique    *bool             `json:"to_node_is_unique"`
+		Bidirectional     bool              `json:"bidirectional"`
+		Properties        map[string]string `json:"properties"`
+		ReplaceProperties bool              `json:"replace_properties"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
@@ -625,9 +631,10 @@ func (s *Server) handleManageRelation(ctx context.Context, rawArgs json.RawMessa
 			toUnique = *args.ToNodeIsUnique
 		}
 		res, err := services.SetRelationWithStore(ctx, s.Graph, &domain.Relation{
-			Id:             *args.ID,
-			ToNodeIsUnique: toUnique,
-			Properties:     copyStringMap(args.Properties),
+			Id:                *args.ID,
+			ToNodeIsUnique:    toUnique,
+			Properties:        copyStringMap(args.Properties),
+			ReplaceProperties: args.ReplaceProperties,
 		})
 		if err != nil {
 			return toolError(err.Error()), nil

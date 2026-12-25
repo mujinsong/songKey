@@ -183,53 +183,6 @@ func syncSchemaToGraph(
 		}
 	}
 
-	// 2. Link intra-table fields (PK/UNI -> non-PK fields; avoid linking composite PK columns to each other)
-	if linkTable {
-		for _, table := range tables {
-			fields := fieldsByTable[table]
-			pks := tablePKs[table]
-			isCompositePK := len(pks) > 1
-			if len(pks) == 0 {
-				for _, f := range fields {
-					if f.Key == "UNI" {
-						pks = append(pks, f)
-						break
-					}
-				}
-			}
-			for _, pk := range pks {
-				pkNode, okPK := nodeByKey[table+"."+pk.Field]
-				if !okPK {
-					continue
-				}
-				for _, f := range fields {
-					if f.Field == pk.Field {
-						continue
-					}
-					if isCompositePK && f.Key == "PRI" {
-						continue
-					}
-					otherNode, okOther := nodeByKey[table+"."+f.Field]
-					if !okOther {
-						continue
-					}
-					rel, err := graphStore.MergeRelation(ctx, pkNode.Id, otherNode.Id, "SAME_TABLE", map[string]string{"table": table}, otherNode.IsUnique)
-					if err != nil {
-						return nil, err
-					}
-					addRel(rel)
-					if !isCompositePK && (f.Key == "MUL" || f.Key == "UNI" || strings.HasSuffix(f.Field, "_id")) {
-						backRel, err := graphStore.MergeRelation(ctx, otherNode.Id, pkNode.Id, "SAME_TABLE", map[string]string{"table": table}, pkNode.IsUnique)
-						if err != nil {
-							return nil, err
-						}
-						addRel(backRel)
-					}
-				}
-			}
-		}
-	}
-
 	lookupNode := func(table, field string) (domain.Node, bool) {
 		if nd, ok := nodeByKey[table+"."+field]; ok {
 			return nd, true
@@ -270,9 +223,17 @@ func syncSchemaToGraph(
 			}
 		}
 	}
+	if !needExisting && linkTable {
+		for _, t := range tables {
+			if len(tablePKs[t]) == 0 {
+				needExisting = true
+				break
+			}
+		}
+	}
 
 	// Seed existing graph tables, single PKs, and existing FK pairs upfront so implicit
-	// FK references and bidirectional incremental inference work regardless of import order.
+	// FK references, incremental ALTER TABLE column linking, and bidirectional inference work regardless of import order.
 	var existingGraph *domain.Result
 	if needExisting {
 		if eg, gErr := graphStore.GetAllGraph(ctx); gErr == nil && eg != nil {
@@ -293,13 +254,65 @@ func syncSchemaToGraph(
 				}
 			}
 			for tbl, pks := range existingPKs {
-				if !batchTableSet[tbl] && len(pks) == 1 {
+				if len(tablePKs[tbl]) == 0 && len(pks) == 1 {
 					tableSinglePK[tbl] = pks[0]
 				}
 			}
 			for _, r := range existingGraph.Relations {
 				if r.Type == "FK" && r.FromNode != nil && r.ToNode != nil {
 					fkPairs[fmt.Sprintf("%d->%d", r.FromNode.Id, r.ToNode.Id)] = true
+				}
+			}
+		}
+	}
+
+	// 2. Link intra-table fields (PK/UNI -> non-PK fields; avoid linking composite PK columns to each other)
+	if linkTable {
+		for _, table := range tables {
+			fields := fieldsByTable[table]
+			pks := tablePKs[table]
+			isCompositePK := len(pks) > 1
+			if len(pks) == 0 {
+				if pkNode, ok := tableSinglePK[table]; ok {
+					pks = append(pks, domain.FieldInfo{Field: pkNode.DisplayName(), Key: "PRI"})
+				}
+			}
+			if len(pks) == 0 {
+				for _, f := range fields {
+					if f.Key == "UNI" {
+						pks = append(pks, f)
+						break
+					}
+				}
+			}
+			for _, pk := range pks {
+				pkNode, okPK := nodeByKey[table+"."+pk.Field]
+				if !okPK {
+					continue
+				}
+				for _, f := range fields {
+					if f.Field == pk.Field {
+						continue
+					}
+					if isCompositePK && f.Key == "PRI" {
+						continue
+					}
+					otherNode, okOther := nodeByKey[table+"."+f.Field]
+					if !okOther {
+						continue
+					}
+					rel, err := graphStore.MergeRelation(ctx, pkNode.Id, otherNode.Id, "SAME_TABLE", map[string]string{"table": table}, otherNode.IsUnique)
+					if err != nil {
+						return nil, err
+					}
+					addRel(rel)
+					if !isCompositePK && (f.Key == "MUL" || f.Key == "UNI" || strings.HasSuffix(f.Field, "_id")) {
+						backRel, err := graphStore.MergeRelation(ctx, otherNode.Id, pkNode.Id, "SAME_TABLE", map[string]string{"table": table}, pkNode.IsUnique)
+						if err != nil {
+							return nil, err
+						}
+						addRel(backRel)
+					}
 				}
 			}
 		}

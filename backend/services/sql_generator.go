@@ -417,7 +417,7 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 			}
 			fromKey := nodeInstanceKey[fn.Id]
 			toKey := nodeInstanceKey[tn.Id]
-			if fromKey == "" || toKey == "" || fromKey == toKey {
+			if fromKey == "" || toKey == "" {
 				continue
 			}
 			fromCol := fn.DisplayName()
@@ -427,6 +427,14 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 			}
 			if toCol == "" {
 				toCol = "id"
+			}
+			relType := rel.Type
+			if relType == "" {
+				relType = "REL"
+			}
+			addStep(fmt.Sprintf("%s.%s -[%s]-> %s.%s", instanceTable[fromKey], fromCol, relType, instanceTable[toKey], toCol))
+			if fromKey == toKey {
+				continue
 			}
 			sig := fmt.Sprintf("%s.%s=%s.%s", fromKey, fromCol, toKey, toCol)
 			revSig := fmt.Sprintf("%s.%s=%s.%s", toKey, toCol, fromKey, fromCol)

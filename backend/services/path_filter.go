@@ -202,23 +202,27 @@ func FilterPathsByDegree(startIDs []int64, rawPaths []domain.RawPath) *domain.Pa
 		}
 
 		steps := make([]string, 0, len(p.Relations))
-		for idx, r := range p.Relations {
-			var fromNode, toNode domain.Node
-			if idx < len(p.Nodes) {
-				fromNode = p.Nodes[idx]
-			} else if r.FromNode != nil {
-				fromNode = nodeLookup[r.FromNode.Id]
+		if len(p.Relations) == 0 && len(p.Nodes) == 1 {
+			steps = []string{fmt.Sprintf("%s (起点即终点)", formatNodeLabel(p.Nodes[0]))}
+		} else {
+			for idx, r := range p.Relations {
+				var fromNode, toNode domain.Node
+				if idx < len(p.Nodes) {
+					fromNode = p.Nodes[idx]
+				} else if r.FromNode != nil {
+					fromNode = nodeLookup[r.FromNode.Id]
+				}
+				if idx+1 < len(p.Nodes) {
+					toNode = p.Nodes[idx+1]
+				} else if r.ToNode != nil {
+					toNode = nodeLookup[r.ToNode.Id]
+				}
+				relType := r.Type
+				if relType == "" {
+					relType = "REL"
+				}
+				steps = append(steps, fmt.Sprintf("%s -[%s]-> %s", formatNodeLabel(fromNode), relType, formatNodeLabel(toNode)))
 			}
-			if idx+1 < len(p.Nodes) {
-				toNode = p.Nodes[idx+1]
-			} else if r.ToNode != nil {
-				toNode = nodeLookup[r.ToNode.Id]
-			}
-			relType := r.Type
-			if relType == "" {
-				relType = "REL"
-			}
-			steps = append(steps, fmt.Sprintf("%s -[%s]-> %s", formatNodeLabel(fromNode), relType, formatNodeLabel(toNode)))
 		}
 
 		out.Paths = append(out.Paths, domain.PathDetail{

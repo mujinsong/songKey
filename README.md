@@ -121,11 +121,10 @@ flowchart LR
 ### 固定点入度裁剪原理
 
 当用户提交起点字段集合 $S$ 与终点字段集合 $T$ 时：
-1. 图存储层检索 $S$ 到 $T$ 在跳数范围 `[min, max]` 内的无环简单路径（按路径长度升序）；
-2. 迭代统计当前存活子图中各节点的去重入边数 `inCount[v]`；
-3. 若节点 $v \notin S$ 且 `inCount[v] < v.degree`，剔除所有经过 $v$ 的路径；
-4. 重复步骤 2–3 直到存活路径集合收敛（确保上游失效时能级联裁剪下游依赖节点）；
-5. 基于最小覆盖路径集生成精简 SQL，并为每条有效路径附带中文推导步骤与独立 SQL。
+1. 图存储层检索 $S$ 到 $T$ 在跳数范围 `[min, max]` 内的无环简单路径（按路径长度升序；若同一字段同时位于 $S$ 与 $T$ 且未限定 `is_direct=true`，也支持 0 跳查询）；
+2. 从 $S$ 出发执行单调前向可达闭包：仅统计来自**已可达节点**的去重入边数，仅当节点 $v$ 的可达入边数达到 `v.degree` 时才将 $v$ 标记为可达（防止 `A(degree>=2) <-> B(degree>=2)` 等互引环路互相“自举”通过校验）；
+3. 剔除所有包含不可达节点或不可达边端点的路径，并迭代收敛直到存活路径集合不再变化；
+4. 基于最小覆盖路径集生成精简 SQL，并为每条有效路径附带中文推导步骤与独立 SQL（经过 `degree > 1` 复合节点时自动拉取必要的 sibling 依赖路径）。
 
 ---
 
@@ -280,7 +279,7 @@ cd backend && go run .
 | | `POST /getFieldMessage` | 查询指定表数组（如 `["users","orders"]`）的字段结构 |
 | | `GET /ChangeRdsDb?dbName=xxx` | 线程安全切换 MySQL 数据库（兼容别名 `/changeRdsDb`） |
 | | `POST /syncRdsToGraph` | 一键同步指定表或全库字段、表内连通、外键与逻辑推断边 |
-| | `POST /importDdl` | 离线解析 `CREATE TABLE` / `ALTER TABLE ... ADD FOREIGN KEY`（含行内 `REFERENCES`、PostgreSQL DDL、复合主键 `degree`）并幂等导入图谱 |
+| | `POST /importDdl` | 离线解析 `CREATE TABLE`、`ALTER TABLE ADD COLUMN / PRIMARY KEY / UNIQUE / FOREIGN KEY`、`CREATE [UNIQUE] INDEX` 与 `COMMENT ON COLUMN`（含行内 `REFERENCES`、PostgreSQL `pg_dump` dollar-quoted 语法、复合主键 `degree`）并幂等导入图谱 |
 
 ### `curl` 实战示例
 
@@ -372,6 +371,7 @@ curl -s -X POST http://localhost:8090/importGraph \
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 graph --summary
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 query-path --start users.id,roles.id --end user_roles.granted_at --dialect postgres
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 impact orders.user_id --direction both
+  python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 import-graph --file snapshot.json
   ```
 
 ---
@@ -384,7 +384,7 @@ curl -s -X POST http://localhost:8090/importGraph \
    - **路径 & SQL**：支持多选起点/终点字段（或一键运行预置演示场景），设置跳数范围、`LEFT`/`INNER JOIN` 与 **SQL 方言**（`MySQL` / `PostgreSQL` / `ANSI`），点击任一路径卡片可在画布高亮该路径并切换查看该条路径专属 SQL（支持「综合 SQL」恢复与「复制 SQL」）。
    - **节点 & 关系**：可视化创建字段节点与关系，支持「同时创建反向边（双向外键）」。
    - **MySQL**：切换数据库、点击表名预览字段类型、勾选表并配置外键/表内连通/`*_id` 推断后一键同步。
-   - **DDL 导入**：无需直连数据库，直接粘贴 `CREATE TABLE` / `ALTER TABLE ... ADD FOREIGN KEY` DDL（兼容行内 `REFERENCES` 与 PostgreSQL 语法，或点击「填入示例」）即可自动解析列、复合主键 `degree` 与外键关系并导入图谱。
+   - **DDL 导入**：无需直连数据库，直接粘贴 `CREATE TABLE`、`ALTER TABLE ADD COLUMN / PRIMARY KEY / UNIQUE / FOREIGN KEY`、`CREATE [UNIQUE] INDEX` 与 `COMMENT ON COLUMN` DDL（兼容行内 `REFERENCES`、PostgreSQL `pg_dump` dollar-quoted 块与复合主键 `degree`，或点击「填入示例」）即可自动解析并导入图谱。
 2. **中央交互式 SVG 画布**：
    - 按表名自动分簇展示字段，高亮标识 `UNI`（唯一键）与 `deg > 1`（复合入度），悬浮字段可查看类型与注释详情；
    - 支持滚轮缩放、拖拽背景平移、**拖拽单节点或按表卡片整表拖拽**、按关键字搜索高亮、隐藏/显示表内 `SAME_TABLE` 连线、**一键清除高亮**、**导出 SVG** 与顶部 **导出 JSON / 导入 JSON** 快照迁移。

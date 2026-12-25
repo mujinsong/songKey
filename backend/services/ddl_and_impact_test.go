@@ -552,3 +552,81 @@ func TestOutOfOrderIncrementalSyncAndInference(t *testing.T) {
 		t.Fatalf("expected 2 bidirectional FK edges after out-of-order RDS sync, got %+v (err=%v)", fkRes, err)
 	}
 }
+
+func TestDDLAlterTableAddColumnMigrationAndBannerComments(t *testing.T) {
+	// Batch 1: banner comment without trailing space + CREATE TABLE + ALTER TABLE ADD COLUMN ... AFTER ...
+	ddl1 := `--====================================
+CREATE TABLE users (
+  id BIGINT PRIMARY KEY,
+  name VARCHAR(64) NOT NULL
+);
+CREATE TABLE reviewers (
+  id BIGINT PRIMARY KEY,
+  name VARCHAR(64) NOT NULL
+);
+CREATE TABLE orders (
+  id BIGINT PRIMARY KEY,
+  user_id BIGINT NOT NULL REFERENCES users(id)
+);
+CREATE TABLE user_summary AS SELECT id FROM users WHERE id IN (1, 2);
+CREATE TABLE orders_2026 PARTITION OF orders FOR VALUES FROM (1) TO (100);
+ALTER TABLE orders ADD COLUMN status TINYINT DEFAULT 1 AFTER user_id;
+--trailing comment without space`
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+	res1, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: ddl1})
+	if err != nil {
+		t.Fatalf("batch 1 DDL import failed: %v", err)
+	}
+	if len(res1.SyncedTables) != 3 {
+		t.Fatalf("expected 3 tables in batch 1 (CTAS/PARTITION OF skipped), got %v", res1.SyncedTables)
+	}
+	statusID := findDemoNodeID(t, store, "orders", "status")
+	statusRes, _ := store.MatchNode(ctx, &domain.Node{Id: statusID})
+	if len(statusRes.Nodes) != 1 || statusRes.Nodes[0].Properties["type"] != "tinyint" {
+		t.Fatalf("expected orders.status type tinyint (without AFTER leaking), got %+v", statusRes.Nodes)
+	}
+
+	// Batch 2: standalone incremental ALTER TABLE ADD COLUMN referencing existing reviewers.id
+	ddl2 := `--migration-2
+ALTER TABLE orders ADD COLUMN reviewer_id BIGINT REFERENCES reviewers(id) AFTER status;`
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: ddl2}); err != nil {
+		t.Fatalf("batch 2 incremental ALTER TABLE import failed: %v", err)
+	}
+
+	// Verify orders.id <-> orders.reviewer_id (SAME_TABLE) and orders.reviewer_id <-> reviewers.id (FK)
+	revID := findDemoNodeID(t, store, "orders", "reviewer_id")
+	ordersID := findDemoNodeID(t, store, "orders", "id")
+	reviewerPK := findDemoNodeID(t, store, "reviewers", "id")
+	sameRes, err := store.MatchRelation(ctx, &domain.Relation{
+		Id:       -1,
+		Type:     "SAME_TABLE",
+		FromNode: &domain.Node{Id: ordersID},
+		ToNode:   &domain.Node{Id: revID},
+	})
+	if err != nil || len(sameRes.Relations) != 1 {
+		t.Fatalf("expected SAME_TABLE link orders.id -> orders.reviewer_id, got %+v (err=%v)", sameRes, err)
+	}
+	fkRes, err := store.MatchRelation(ctx, &domain.Relation{
+		Id:       -1,
+		Type:     "FK",
+		FromNode: &domain.Node{Id: revID},
+		ToNode:   &domain.Node{Id: reviewerPK},
+	})
+	if err != nil || len(fkRes.Relations) != 1 {
+		t.Fatalf("expected FK link orders.reviewer_id -> reviewers.id, got %+v (err=%v)", fkRes, err)
+	}
+
+	// Path from orders.id to reviewers.name should traverse orders.reviewer_id
+	pRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"orders.id"},
+		EndFields:   []string{"reviewers.name"},
+		Max:         5,
+	})
+	if err != nil || len(pRes.Paths) == 0 {
+		t.Fatalf("expected reachable path from orders.id to reviewers.name (err=%v, paths=%d)", err, len(pRes.Paths))
+	}
+	if pRes.SQL == nil || !strings.Contains(pRes.SQL.SQL, "reviewer_id") {
+		t.Fatalf("expected generated SQL to join via reviewer_id, got %+v", pRes.SQL)
+	}
+}

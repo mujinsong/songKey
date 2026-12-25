@@ -6,6 +6,7 @@ import (
 	"songKey/dao"
 	"songKey/domain"
 	"songKey/myUtils"
+	"sort"
 	"strings"
 	"time"
 )
@@ -60,11 +61,17 @@ func ExportGraphWithStore(ctx context.Context, store dao.GraphStore) (*domain.Gr
 	if err != nil {
 		return nil, err
 	}
+	nodes := make([]domain.Node, len(res.Nodes))
+	copy(nodes, res.Nodes)
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Id < nodes[j].Id })
+	rels := make([]domain.Relation, len(res.Relations))
+	copy(rels, res.Relations)
+	sort.Slice(rels, func(i, j int) bool { return rels[i].Id < rels[j].Id })
 	return &domain.GraphSnapshot{
 		Version:    "1.0",
 		ExportedAt: time.Now().UTC().Format(time.RFC3339),
-		Nodes:      res.Nodes,
-		Relations:  res.Relations,
+		Nodes:      nodes,
+		Relations:  rels,
 	}, nil
 }
 

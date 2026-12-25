@@ -102,12 +102,40 @@ func loadDotEnv(path string) {
 			continue
 		}
 		key := strings.TrimSpace(line[:idx])
-		val := strings.TrimSpace(line[idx+1:])
-		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
-			val = val[1 : len(val)-1]
-		}
+		val := parseDotEnvValue(line[idx+1:])
 		if _, exists := os.LookupEnv(key); !exists {
 			_ = os.Setenv(key, val)
 		}
 	}
+}
+
+func parseDotEnvValue(raw string) string {
+	val := strings.TrimSpace(raw)
+	if len(val) > 0 && (val[0] == '"' || val[0] == '\'') {
+		quote := val[0]
+		var b strings.Builder
+		for i := 1; i < len(val); i++ {
+			ch := val[i]
+			if quote == '"' && ch == '\\' && i+1 < len(val) {
+				next := val[i+1]
+				if next == '"' || next == '\\' {
+					b.WriteByte(next)
+					i++
+					continue
+				}
+			}
+			if ch == quote {
+				return b.String()
+			}
+			b.WriteByte(ch)
+		}
+		return b.String()
+	}
+	for i := 0; i < len(val); i++ {
+		if val[i] == '#' && (i == 0 || val[i-1] == ' ' || val[i-1] == '\t') {
+			val = strings.TrimSpace(val[:i])
+			break
+		}
+	}
+	return val
 }

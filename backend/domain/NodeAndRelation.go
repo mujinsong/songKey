@@ -10,15 +10,19 @@ import (
 // ErrEmptySelector is returned when a delete operation is invoked without any filtering criteria.
 var ErrEmptySelector = errors.New("delete selector must not be empty")
 
+// ErrDuplicateNode is returned when creating or renaming a field node would duplicate an existing (label, name) pair.
+var ErrDuplicateNode = errors.New("duplicate field node")
+
 // Node represents a table field vertex in the foreign-key graph.
 // Every node should carry a single label (typically the table name).
 type Node struct {
-	Id         int64             `json:"id"`
-	IsUnique   bool              `json:"unique"`
-	Label      string            `json:"label"`
-	Name       string            `json:"name,omitempty"`
-	Degree     int               `json:"degree,omitempty"`
-	Properties map[string]string `json:"properties"`
+	Id                int64             `json:"id"`
+	IsUnique          bool              `json:"unique"`
+	Label             string            `json:"label"`
+	Name              string            `json:"name,omitempty"`
+	Degree            int               `json:"degree,omitempty"`
+	Properties        map[string]string `json:"properties"`
+	ReplaceProperties bool              `json:"replace_properties,omitempty"`
 }
 
 // NewNode constructs a Node with default Id=-1 and initialized Properties map.
@@ -102,12 +106,13 @@ func (n *Node) HasSelector() bool {
 // UnmarshalJSON ensures omitted "id" defaults to -1 while explicit "id": 0 is preserved.
 func (n *Node) UnmarshalJSON(data []byte) error {
 	type nodeJSON struct {
-		Id         *int64            `json:"id"`
-		IsUnique   bool              `json:"unique"`
-		Label      string            `json:"label"`
-		Name       string            `json:"name"`
-		Degree     int               `json:"degree"`
-		Properties map[string]string `json:"properties"`
+		Id                *int64            `json:"id"`
+		IsUnique          bool              `json:"unique"`
+		Label             string            `json:"label"`
+		Name              string            `json:"name"`
+		Degree            int               `json:"degree"`
+		Properties        map[string]string `json:"properties"`
+		ReplaceProperties bool              `json:"replace_properties"`
 	}
 	var aux nodeJSON
 	if err := json.Unmarshal(data, &aux); err != nil {
@@ -122,6 +127,7 @@ func (n *Node) UnmarshalJSON(data []byte) error {
 	n.Label = aux.Label
 	n.Name = aux.Name
 	n.Degree = aux.Degree
+	n.ReplaceProperties = aux.ReplaceProperties
 	if aux.Properties != nil {
 		n.Properties = aux.Properties
 	} else {
@@ -133,12 +139,13 @@ func (n *Node) UnmarshalJSON(data []byte) error {
 
 // Relation represents a directed edge between two field nodes.
 type Relation struct {
-	FromNode       *Node             `json:"from_node"`
-	ToNode         *Node             `json:"to_node"`
-	Id             int64             `json:"id"`
-	ToNodeIsUnique bool              `json:"to_node_is_unique"`
-	Type           string            `json:"type"`
-	Properties     map[string]string `json:"properties"`
+	FromNode          *Node             `json:"from_node"`
+	ToNode            *Node             `json:"to_node"`
+	Id                int64             `json:"id"`
+	ToNodeIsUnique    bool              `json:"to_node_is_unique"`
+	Type              string            `json:"type"`
+	Properties        map[string]string `json:"properties"`
+	ReplaceProperties bool              `json:"replace_properties,omitempty"`
 }
 
 // NewRelation constructs a Relation with default Id=-1 and initialized Properties map.
@@ -165,12 +172,13 @@ func (r *Relation) HasSelector() bool {
 // UnmarshalJSON ensures omitted "id" defaults to -1 while explicit "id": 0 is preserved.
 func (r *Relation) UnmarshalJSON(data []byte) error {
 	type relationJSON struct {
-		FromNode       *Node             `json:"from_node"`
-		ToNode         *Node             `json:"to_node"`
-		Id             *int64            `json:"id"`
-		ToNodeIsUnique bool              `json:"to_node_is_unique"`
-		Type           string            `json:"type"`
-		Properties     map[string]string `json:"properties"`
+		FromNode          *Node             `json:"from_node"`
+		ToNode            *Node             `json:"to_node"`
+		Id                *int64            `json:"id"`
+		ToNodeIsUnique    bool              `json:"to_node_is_unique"`
+		Type              string            `json:"type"`
+		Properties        map[string]string `json:"properties"`
+		ReplaceProperties bool              `json:"replace_properties"`
 	}
 	var aux relationJSON
 	if err := json.Unmarshal(data, &aux); err != nil {
@@ -185,6 +193,7 @@ func (r *Relation) UnmarshalJSON(data []byte) error {
 	}
 	r.ToNodeIsUnique = aux.ToNodeIsUnique
 	r.Type = aux.Type
+	r.ReplaceProperties = aux.ReplaceProperties
 	if aux.Properties != nil {
 		r.Properties = aux.Properties
 	} else {

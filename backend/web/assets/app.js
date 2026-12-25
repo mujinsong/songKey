@@ -282,8 +282,14 @@
       showToast("请至少选择一个起点字段和一个终点字段", true);
       return;
     }
-    const min = parseInt($("input-min-hops").value || "1", 10);
-    const max = parseInt($("input-max-hops").value || "8", 10);
+    const rawMin = $("input-min-hops").value.trim();
+    const rawMax = $("input-max-hops").value.trim();
+    const min = rawMin === "" ? 1 : parseInt(rawMin, 10);
+    const max = rawMax === "" ? 8 : parseInt(rawMax, 10);
+    if (isNaN(min) || isNaN(max) || min < 0 || max < 1 || max > 15 || min > max) {
+      showToast("跳数范围不合法：需满足 0 ≤ 最小跳数 ≤ 最大跳数 ≤ 15", true);
+      return;
+    }
     const joinType = $("select-join-type").value;
     const dialect = $("select-dialect").value;
 
@@ -675,6 +681,11 @@
 
     window.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        const searchEl = $("search-input");
+        if (searchEl && searchEl.value) {
+          searchEl.value = "";
+          canvas.setSearch("");
+        }
         clearInspector();
       }
     });
@@ -758,6 +769,12 @@
     };
 
     // Create Relation
+    $("create-rel-to").onchange = (e) => {
+      const toId = parseInt(e.target.value, 10);
+      const toNode = !isNaN(toId) ? state.nodes.find((n) => n.id === toId) : null;
+      $("create-rel-unique").checked = !!(toNode && toNode.unique);
+    };
+
     $("form-create-rel").onsubmit = async (e) => {
       e.preventDefault();
       const fromId = parseInt($("create-rel-from").value, 10);
@@ -810,6 +827,7 @@
     $("btn-insp-rel-to").onclick = () => {
       if (state.selectedNode) {
         $("create-rel-to").value = String(state.selectedNode.id);
+        $("create-rel-unique").checked = !!state.selectedNode.unique;
         document.querySelector('.tab[data-tab="crud"]').click();
       }
     };
@@ -821,6 +839,7 @@
           node_id: state.selectedNode.id,
           direction,
           max_depth: 4,
+          include_same_table: $("toggle-same-table").checked,
         });
         const r = (res.attach && res.attach.result) || {};
         const nodes = r.nodes || [];
@@ -875,6 +894,7 @@
             unique: $("edit-node-unique").checked,
             degree: deg,
             properties: props,
+            replace_properties: true,
           },
         ]);
         showToast("节点更新成功");
@@ -911,6 +931,7 @@
           id: parseInt($("edit-rel-id").value, 10),
           to_node_is_unique: $("edit-rel-unique").checked,
           properties: props,
+          replace_properties: true,
         });
         showToast("关系更新成功");
         await loadGraph(false);
@@ -1037,6 +1058,15 @@
       onSelectNode: showNodeInspector,
       onSelectRelation: showRelationInspector,
       onClearSelection: clearInspector,
+      onQuickEndpoint: (node, evt) => {
+        if ((evt && evt.shiftKey) || (state.startIds.length === 0 && !state.startIds.includes(node.id))) {
+          addStartId(node.id);
+          showToast("已添加起点: " + nodeDisplay(node));
+        } else {
+          addEndId(node.id);
+          showToast("已添加终点: " + nodeDisplay(node));
+        }
+      },
     });
     bindUI();
     await loadHealth();

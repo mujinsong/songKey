@@ -576,3 +576,89 @@ func TestMCPManageNodeAndRelationRejectInvalidNegativeIDAndZeroDegree(t *testing
 		}
 	}
 }
+
+func TestMCPManageNodeAndRelationReplacePropertiesAndDuplicateError(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	// 1. Duplicate node create returns IsError=true
+	dupRes := callToolJSONHelper(t, srv, 60, "songkey_manage_node", map[string]any{
+		"action": "create",
+		"field":  "users.email",
+	})
+	if !dupRes.IsError || len(dupRes.Content) == 0 || !strings.Contains(dupRes.Content[0].Text, "duplicate") {
+		t.Fatalf("expected duplicate node tool error, got %+v", dupRes)
+	}
+
+	// 2. Node update with replace_properties removes omitted custom keys
+	addProp := callToolJSONHelper(t, srv, 61, "songkey_manage_node", map[string]any{
+		"action":     "update",
+		"field":      "users.email",
+		"properties": map[string]string{"legacy_tag": "drop_me", "comment": "keep"},
+	})
+	if addProp.IsError {
+		t.Fatalf("failed to seed node property: %+v", addProp)
+	}
+	repNode := callToolJSONHelper(t, srv, 62, "songkey_manage_node", map[string]any{
+		"action":             "update",
+		"field":              "users.email",
+		"replace_properties": true,
+		"properties":         map[string]string{"fresh_tag": "kept"},
+	})
+	if repNode.IsError {
+		t.Fatalf("replace_properties node update failed: %+v", repNode)
+	}
+	var nr domain.Result
+	if err := json.Unmarshal([]byte(repNode.Content[0].Text), &nr); err != nil || len(nr.Nodes) != 1 {
+		t.Fatalf("unmarshal node replace result failed: %v %+v", err, nr)
+	}
+	if _, leaked := nr.Nodes[0].Properties["legacy_tag"]; leaked {
+		t.Fatalf("expected legacy_tag removed by replace_properties, got %+v", nr.Nodes[0].Properties)
+	}
+	if nr.Nodes[0].Properties["fresh_tag"] != "kept" {
+		t.Fatalf("expected fresh_tag=kept, got %+v", nr.Nodes[0].Properties)
+	}
+
+	// 3. Relation update with replace_properties removes omitted custom keys
+	crRel := callToolJSONHelper(t, srv, 63, "songkey_manage_relation", map[string]any{
+		"action":     "create",
+		"from_field": "users.email",
+		"to_field":   "orders.order_no",
+		"type":       "CUSTOM_LINK",
+		"properties": map[string]string{"old_note": "drop_me"},
+	})
+	if crRel.IsError {
+		t.Fatalf("create relation failed: %+v", crRel)
+	}
+	var rr domain.Result
+	_ = json.Unmarshal([]byte(crRel.Content[0].Text), &rr)
+	relID := rr.Relations[0].Id
+
+	repRel := callToolJSONHelper(t, srv, 64, "songkey_manage_relation", map[string]any{
+		"action":             "update",
+		"id":                 relID,
+		"replace_properties": true,
+		"properties":         map[string]string{"new_note": "kept"},
+	})
+	if repRel.IsError {
+		t.Fatalf("replace_properties relation update failed: %+v", repRel)
+	}
+	var rr2 domain.Result
+	_ = json.Unmarshal([]byte(repRel.Content[0].Text), &rr2)
+	if _, leaked := rr2.Relations[0].Properties["old_note"]; leaked {
+		t.Fatalf("expected old_note removed by replace_properties, got %+v", rr2.Relations[0].Properties)
+	}
+	if rr2.Relations[0].Properties["new_note"] != "kept" {
+		t.Fatalf("expected new_note=kept, got %+v", rr2.Relations[0].Properties)
+	}
+
+	// 4. prompts/get join_tables_sql formats JSON list & analyze_column_change rejects invalid max_depth
+	jpResp, _, _ := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":65,"method":"prompts/get","params":{"name":"join_tables_sql","arguments":{"start_fields":"users.id, roles.id","end_fields":"orders.id"}}}`)
+	if jpResp.Error != nil || !strings.Contains(string(jpResp.Result), `[\"users.id\",\"roles.id\"]`) {
+		t.Fatalf("expected JSON-formatted start_fields list in prompt, got %s (err=%+v)", string(jpResp.Result), jpResp.Error)
+	}
+	badDepthResp, _, badDepthCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":66,"method":"prompts/get","params":{"name":"analyze_column_change","arguments":{"field":"users.id","max_depth":"abc"}}}`)
+	if badDepthCode != CodeInvalidParams || badDepthResp.Error == nil {
+		t.Fatalf("expected -32602 for invalid max_depth in prompt, got code=%d resp=%+v", badDepthCode, badDepthResp)
+	}
+}

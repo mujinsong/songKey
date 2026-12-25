@@ -105,7 +105,11 @@ func (h *Handler) SetNodes(ctx context.Context, c *app.RequestContext) {
 	body, _ := c.Body()
 	nodes, err := myUtils.NodesGet(body)
 	if err != nil || len(nodes) == 0 {
-		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "传参错误，解析失败")
+		msg := "传参错误，解析失败"
+		if err != nil {
+			msg += ": " + err.Error()
+		}
+		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, msg)
 		return
 	}
 
@@ -138,7 +142,7 @@ func (h *Handler) SetNodes(ctx context.Context, c *app.RequestContext) {
 
 func (h *Handler) MatchNode(ctx context.Context, c *app.RequestContext) {
 	node := domain.NewNode()
-	if body, _ := c.Body(); len(body) > 0 {
+	if body, _ := c.Body(); hasJSONBody(body) {
 		if err := c.BindJSON(node); err != nil {
 			log.Println("MatchNode-bind-err:", err)
 			respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "传参错误，bind解析失败")
@@ -162,7 +166,11 @@ func (h *Handler) DeleteNodes(ctx context.Context, c *app.RequestContext) {
 	body, _ := c.Body()
 	nodes, err := myUtils.NodesGet(body)
 	if err != nil || len(nodes) == 0 {
-		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "传参错误，解析失败")
+		msg := "传参错误，解析失败"
+		if err != nil {
+			msg += ": " + err.Error()
+		}
+		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, msg)
 		return
 	}
 	result, err := services.DeleteNodesWithStore(ctx, h.Graph, nodes)

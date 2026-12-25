@@ -81,7 +81,32 @@ func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, err
 	}
 
 	for _, alterRes := range alters {
-		if idx, exists := tableIdxByName[alterRes.table]; exists {
+		idx, exists := tableIdxByName[alterRes.table]
+		if !exists && len(alterRes.addedFields) > 0 {
+			tableSeen[alterRes.table] = true
+			idx = len(tables)
+			tableIdxByName[alterRes.table] = idx
+			tables = append(tables, schemaTableInput{
+				Table:  alterRes.table,
+				Fields: append([]domain.FieldInfo(nil), alterRes.addedFields...),
+			})
+			exists = true
+		} else if exists && len(alterRes.addedFields) > 0 {
+			for _, af := range alterRes.addedFields {
+				replaced := false
+				for fi := range tables[idx].Fields {
+					if tables[idx].Fields[fi].Field == af.Field {
+						tables[idx].Fields[fi] = af
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					tables[idx].Fields = append(tables[idx].Fields, af)
+				}
+			}
+		}
+		if exists {
 			applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
 		}
 	}
@@ -255,7 +280,7 @@ func stripSQLComments(sql string) string {
 			break
 		}
 		// Line comment -- ... or # ...
-		if ch == '#' || (ch == '-' && i+1 < n && sql[i+1] == '-' && (i+2 >= n || isSpace(sql[i+2]))) {
+		if ch == '#' || (ch == '-' && i+1 < n && sql[i+1] == '-') {
 			nl := strings.IndexByte(sql[i:], '\n')
 			if nl >= 0 {
 				i += nl
@@ -436,13 +461,15 @@ func parseCreateTableStatement(stmt string) (schemaTableInput, []domain.ForeignK
 		return schemaTableInput{}, nil, false, fmt.Errorf("invalid table name %q in DDL: %w", tableName, err)
 	}
 
-	openIdx := strings.IndexByte(trimmed[pos:], '(')
-	if openIdx < 0 {
-		// e.g. CREATE TABLE x LIKE y — ignore without failing
+	for pos < len(trimmed) && isSpace(trimmed[pos]) {
+		pos++
+	}
+	if pos >= len(trimmed) || trimmed[pos] != '(' {
+		// Skip non-column-list variants: CREATE TABLE x LIKE y, CREATE TABLE x AS SELECT (...), CREATE TABLE x PARTITION OF y (...)
 		return schemaTableInput{}, nil, false, nil
 	}
-	bodyStart := pos + openIdx + 1
-	closeIdx := findMatchingParen(trimmed, pos+openIdx)
+	bodyStart := pos + 1
+	closeIdx := findMatchingParen(trimmed, pos)
 	if closeIdx < 0 {
 		return schemaTableInput{}, nil, false, fmt.Errorf("unclosed parenthesis in CREATE TABLE %s", tableName)
 	}
@@ -640,11 +667,29 @@ func parseForeignKeyClause(tableName, constraintName, work string) ([]domain.For
 }
 
 type alterTableResult struct {
-	table      string
-	fks        []domain.ForeignKeyInfo
-	pkCols     []string
-	uniqueCols []string
-	mulCols    []string
+	table       string
+	fks         []domain.ForeignKeyInfo
+	pkCols      []string
+	uniqueCols  []string
+	mulCols     []string
+	addedFields []domain.FieldInfo
+}
+
+func parseAlterAddedColumn(tableName, clause string) (fi domain.FieldInfo, isPK, isUni bool, fk *domain.ForeignKeyInfo, ok bool) {
+	colTok, restStart := readWordOrQuoted(clause, 0)
+	colName := unquoteIdent(colTok)
+	if colName == "" || myUtils.ValidateIdentifier(colName) != nil {
+		return domain.FieldInfo{}, false, false, nil, false
+	}
+	rest := strings.TrimSpace(clause[restStart:])
+	if rest == "" {
+		return domain.FieldInfo{}, false, false, nil, false
+	}
+	fi, isPK, isUni, fk = parseColumnDefinition(tableName, colName, rest)
+	if fi.Type == "" {
+		return domain.FieldInfo{}, false, false, nil, false
+	}
+	return fi, isPK, isUni, fk, true
 }
 
 type createIndexResult struct {
@@ -817,10 +862,50 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 			if len(cols) > 0 {
 				out.mulCols = append(out.mulCols, cols[0])
 			}
+
+		default:
+			if constraintName != "" || upper1 == "CHECK" || upper1 == "FULLTEXT" || upper1 == "SPATIAL" || upper1 == "PARTITION" {
+				continue
+			}
+			colWork := rem
+			if !strings.HasPrefix(kw1, `"`) && !strings.HasPrefix(kw1, "`") && upper1 == "COLUMN" {
+				colWork = strings.TrimSpace(rem[kwEnd1:])
+			}
+			tA, pA := readWordOrQuoted(colWork, 0)
+			tB, pB := readWordOrQuoted(colWork, pA)
+			tC, pC := readWordOrQuoted(colWork, pB)
+			if strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "NOT") && strings.EqualFold(tC, "EXISTS") {
+				colWork = strings.TrimSpace(colWork[pC:])
+			}
+			var colClauses []string
+			if strings.HasPrefix(colWork, "(") {
+				if closeIdx := findMatchingParen(colWork, 0); closeIdx > 0 {
+					colClauses = splitTopLevelComma(colWork[1:closeIdx])
+				}
+			} else if colWork != "" {
+				colClauses = []string{colWork}
+			}
+			for _, cc := range colClauses {
+				fi, isPK, isUni, fk, okCol := parseAlterAddedColumn(tableName, strings.TrimSpace(cc))
+				if !okCol {
+					continue
+				}
+				out.addedFields = append(out.addedFields, fi)
+				if isPK {
+					out.pkCols = append(out.pkCols, fi.Field)
+				}
+				if isUni {
+					out.uniqueCols = append(out.uniqueCols, fi.Field)
+				}
+				if fk != nil {
+					out.fks = append(out.fks, *fk)
+					out.mulCols = append(out.mulCols, fi.Field)
+				}
+			}
 		}
 	}
 
-	if len(out.fks) == 0 && len(out.pkCols) == 0 && len(out.uniqueCols) == 0 && len(out.mulCols) == 0 {
+	if len(out.fks) == 0 && len(out.pkCols) == 0 && len(out.uniqueCols) == 0 && len(out.mulCols) == 0 && len(out.addedFields) == 0 {
 		return alterTableResult{}, false
 	}
 	return out, true
@@ -942,6 +1027,7 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 		"PRIMARY": true, "UNIQUE": true, "COMMENT": true, "COLLATE": true,
 		"CHARSET": true, "GENERATED": true, "AS": true,
 		"ON": true, "REFERENCES": true, "CHECK": true, "CONSTRAINT": true,
+		"FIRST": true, "AFTER": true,
 	}
 
 	var typeParts []string
@@ -997,6 +1083,11 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 			}
 		case "AUTO_INCREMENT":
 			fi.Extra = "auto_increment"
+		case "AFTER":
+			if i+1 < len(tokens) {
+				i += 2
+				continue
+			}
 		case "COMMENT":
 			if i+1 < len(tokens) {
 				fi.Comment = unquoteStringLiteral(tokens[i+1].raw)

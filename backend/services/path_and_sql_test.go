@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"songKey/dao/memory"
 	"songKey/domain"
 	"strings"
@@ -687,5 +688,141 @@ func TestGenerateSQLDirectFallbackResolvesFieldNames(t *testing.T) {
 	}
 	if !strings.Contains(res.SQL, "SELECT `t1`.`order_no`") || !strings.Contains(res.SQL, "WHERE `t0`.`id` = ?") {
 		t.Fatalf("expected resolved start/end field names in direct SQL, got:\n%s", res.SQL)
+	}
+	if len(res.Steps) == 0 {
+		t.Fatalf("expected populated derivation steps in direct SQL mode, got %+v", res)
+	}
+}
+
+func TestZeroHopSameColumnQueryAndLegacyFromToNode(t *testing.T) {
+	store := memory.NewMemoryStore()
+	ctx := context.Background()
+
+	// 1. Zero-hop query where start and end are the exact same column
+	zeroRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"users.id"},
+		Max:         4,
+	})
+	if err != nil {
+		t.Fatalf("zero-hop QueryPathWithStore failed: %v", err)
+	}
+	if len(zeroRes.Paths) == 0 {
+		t.Fatalf("expected zero-hop path for users.id -> users.id")
+	}
+	if zeroRes.SQL == nil || !strings.Contains(zeroRes.SQL.SQL, "SELECT `t0`.`id`") ||
+		!strings.Contains(zeroRes.SQL.SQL, "FROM `users` AS `t0`") ||
+		!strings.Contains(zeroRes.SQL.SQL, "WHERE `t0`.`id` = ?;") {
+		t.Fatalf("unexpected zero-hop SQL: %+v", zeroRes.SQL)
+	}
+	if len(zeroRes.Paths[0].Steps) == 0 || !strings.Contains(zeroRes.Paths[0].Steps[0], "起点即终点") {
+		t.Fatalf("expected zero-hop step annotation, got %+v", zeroRes.Paths[0].Steps)
+	}
+
+	// 2. Legacy FromNode / ToNode selectors work seamlessly
+	legacyRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		FromNode: &domain.Node{Id: -1, Label: "users", Name: "id"},
+		ToNode:   &domain.Node{Id: -1, Label: "orders", Name: "order_no"},
+		Max:      6,
+	})
+	if err != nil {
+		t.Fatalf("legacy FromNode/ToNode QueryPathWithStore failed: %v", err)
+	}
+	if len(legacyRes.Paths) == 0 {
+		t.Fatalf("expected path via legacy FromNode/ToNode selectors")
+	}
+}
+
+func TestDuplicateNodePreventionIdempotentCreateRelationAndReplaceProperties(t *testing.T) {
+	store := memory.NewMemoryStore()
+	ctx := context.Background()
+
+	// 1. Duplicate (label, name) CreateNode rejected with ErrDuplicateNode
+	if _, err := store.CreateNode(ctx, &domain.Node{Label: "users", Name: "email"}); !errors.Is(err, domain.ErrDuplicateNode) {
+		t.Fatalf("expected ErrDuplicateNode on duplicate users.email, got %v", err)
+	}
+
+	// 2. Invalid column name rejected
+	if _, err := store.CreateNode(ctx, &domain.Node{Label: "users", Name: "bad-col"}); err == nil {
+		t.Fatalf("expected validation error on invalid column name bad-col")
+	}
+
+	// 3. SetNode rename collision rejected without mutating stored node
+	emailID := findDemoNodeID(t, store, "users", "email")
+	if _, err := store.SetNode(ctx, &domain.Node{Id: emailID, Label: "users", Name: "username"}); !errors.Is(err, domain.ErrDuplicateNode) {
+		t.Fatalf("expected ErrDuplicateNode renaming users.email -> users.username, got %v", err)
+	}
+	checkEmail, _ := store.MatchNode(ctx, &domain.Node{Id: emailID})
+	if len(checkEmail.Nodes) != 1 || checkEmail.Nodes[0].DisplayName() != "email" {
+		t.Fatalf("expected users.email unchanged after rejected rename, got %+v", checkEmail.Nodes)
+	}
+
+	// 4. CreateRelation is idempotent on identical (from, to, type)
+	ordersID := findDemoNodeID(t, store, "orders", "order_no")
+	r1, err := store.CreateRelation(ctx, &domain.Relation{
+		FromNode:   &domain.Node{Id: emailID},
+		ToNode:     &domain.Node{Id: ordersID},
+		Type:       "CUSTOM_FK",
+		Properties: map[string]string{"note": "first"},
+	})
+	if err != nil || len(r1.Relations) != 1 {
+		t.Fatalf("first CreateRelation failed: %+v (err=%v)", r1, err)
+	}
+	r2, err := store.CreateRelation(ctx, &domain.Relation{
+		FromNode:   &domain.Node{Id: emailID},
+		ToNode:     &domain.Node{Id: ordersID},
+		Type:       "CUSTOM_FK",
+		Properties: map[string]string{"note": "second", "extra": "v"},
+	})
+	if err != nil || len(r2.Relations) != 1 || r2.Relations[0].Id != r1.Relations[0].Id {
+		t.Fatalf("expected idempotent CreateRelation returning same edge id %d, got %+v (err=%v)", r1.Relations[0].Id, r2, err)
+	}
+	if r2.Relations[0].Properties["note"] != "second" || r2.Relations[0].Properties["extra"] != "v" {
+		t.Fatalf("expected merged properties on idempotent CreateRelation, got %+v", r2.Relations[0].Properties)
+	}
+
+	// 5. SetNode / SetRelation ReplaceProperties: false merges, ReplaceProperties: true deletes omitted keys
+	if _, err := store.SetNode(ctx, &domain.Node{Id: emailID, Label: "users", Name: "email", Properties: map[string]string{"k1": "v1", "k2": "v2"}}); err != nil {
+		t.Fatalf("SetNode merge failed: %v", err)
+	}
+	if _, err := store.SetNode(ctx, &domain.Node{Id: emailID, Label: "users", Name: "email", Properties: map[string]string{"k3": "v3"}}); err != nil {
+		t.Fatalf("SetNode merge 2 failed: %v", err)
+	}
+	afterMerge, _ := store.MatchNode(ctx, &domain.Node{Id: emailID})
+	if afterMerge.Nodes[0].Properties["k1"] != "v1" || afterMerge.Nodes[0].Properties["k3"] != "v3" {
+		t.Fatalf("expected merge to preserve k1 and add k3, got %+v", afterMerge.Nodes[0].Properties)
+	}
+	afterRep, err := store.SetNode(ctx, &domain.Node{
+		Id:                emailID,
+		Label:             "users",
+		Name:              "email",
+		ReplaceProperties: true,
+		Properties:        map[string]string{"only_key": "yes"},
+	})
+	if err != nil {
+		t.Fatalf("SetNode replace failed: %v", err)
+	}
+	if _, hasOld := afterRep.Nodes[0].Properties["k1"]; hasOld || afterRep.Nodes[0].Properties["only_key"] != "yes" {
+		t.Fatalf("expected ReplaceProperties to remove k1 and keep only_key, got %+v", afterRep.Nodes[0].Properties)
+	}
+
+	relID := r1.Relations[0].Id
+	afterRelMerge, err := store.SetRelation(ctx, &domain.Relation{
+		Id:         relID,
+		Properties: map[string]string{"keep_merge": "1"},
+	})
+	if err != nil || afterRelMerge.Relations[0].Properties["note"] != "second" || afterRelMerge.Relations[0].Properties["keep_merge"] != "1" {
+		t.Fatalf("expected SetRelation merge to keep note=second, got %+v (err=%v)", afterRelMerge, err)
+	}
+	afterRelRep, err := store.SetRelation(ctx, &domain.Relation{
+		Id:                relID,
+		ReplaceProperties: true,
+		Properties:        map[string]string{"fresh": "2"},
+	})
+	if err != nil {
+		t.Fatalf("SetRelation replace failed: %v", err)
+	}
+	if _, hasOld := afterRelRep.Relations[0].Properties["note"]; hasOld || afterRelRep.Relations[0].Properties["fresh"] != "2" {
+		t.Fatalf("expected SetRelation ReplaceProperties to remove note and keep fresh, got %+v", afterRelRep.Relations[0].Properties)
 	}
 }

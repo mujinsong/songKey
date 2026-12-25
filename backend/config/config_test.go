@@ -87,3 +87,41 @@ func TestLoadDotEnvDoesNotOverrideExistingEnv(t *testing.T) {
 		t.Fatalf("expected .env values applied when unset, got db=%q optional=%v", cfg.RDSDBName, cfg.RDSOptional)
 	}
 }
+
+func TestLoadDotEnvStripsInlineCommentsAndPreservesHashPasswords(t *testing.T) {
+	tmp := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	envContent := strings.Join([]string{
+		`SONGKEY_STORAGE_MODE=memory # inline comment`,
+		`RDS_PASSWORD=pass#123 # trailing comment`,
+		`NEO4J_PASSWORD="quoted#val\"x" # comment`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(tmp, ".env"), []byte(envContent), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
+	for _, k := range []string{"SONGKEY_STORAGE_MODE", "RDS_PASSWORD", "NEO4J_PASSWORD"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+		t.Cleanup(func() { _ = os.Unsetenv(k) })
+	}
+
+	cfg := Load()
+	if cfg.StorageMode != StorageModeMemory {
+		t.Fatalf("expected memory mode after stripping inline comment, got %q", cfg.StorageMode)
+	}
+	if cfg.RDSPassword != "pass#123" {
+		t.Fatalf("expected unquoted pass#123 preserved, got %q", cfg.RDSPassword)
+	}
+	if cfg.Neo4jPassword != `quoted#val"x` {
+		t.Fatalf("expected escaped quoted password preserved, got %q", cfg.Neo4jPassword)
+	}
+}

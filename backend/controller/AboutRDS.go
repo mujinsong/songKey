@@ -84,7 +84,7 @@ func (h *Handler) ChangeRdsDb(ctx context.Context, c *app.RequestContext) {
 
 func (h *Handler) SyncRdsToGraph(ctx context.Context, c *app.RequestContext) {
 	req := &domain.SyncRDSRequest{}
-	if body, _ := c.Body(); len(strings.TrimSpace(string(body))) > 0 {
+	if body, _ := c.Body(); hasJSONBody(body) {
 		if err := c.BindJSON(req); err != nil {
 			respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "传参错误，bind解析失败: "+err.Error())
 			return

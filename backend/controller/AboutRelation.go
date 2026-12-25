@@ -37,7 +37,7 @@ func (h *Handler) CreateRelation(ctx context.Context, c *app.RequestContext) {
 
 func (h *Handler) MatchRelation(ctx context.Context, c *app.RequestContext) {
 	rel := domain.NewRelation()
-	if body, _ := c.Body(); len(body) > 0 {
+	if body, _ := c.Body(); hasJSONBody(body) {
 		if err := c.BindJSON(rel); err != nil {
 			log.Println("MatchRelation-Bind Fail:", err)
 			respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"songKey/constants"
 	"songKey/dao"
@@ -42,6 +43,11 @@ func defaultHandler() *Handler {
 		mode = global.ActiveConfig.StorageMode
 	}
 	return NewHandler(global.Graph, global.RDS, mode)
+}
+
+func hasJSONBody(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 func respondOK(c *app.RequestContext, msg string, attach utils.H) {

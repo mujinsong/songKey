@@ -289,9 +289,27 @@ func (s *MemoryStore) CreateNode(ctx context.Context, node *domain.Node) (*domai
 
 	cp := cloneNode(*node)
 	delete(cp.Properties, "unique")
+	if colName := cp.DisplayName(); colName != "" {
+		if err := myUtils.ValidateIdentifier(colName); err != nil {
+			return nil, err
+		}
+	}
 	for k := range cp.Properties {
 		if err := myUtils.ValidateIdentifier(k); err != nil {
 			return nil, err
+		}
+	}
+	if colName := cp.DisplayName(); colName != "" {
+		ids := make([]int64, 0, len(s.nodes))
+		for id := range s.nodes {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		for _, id := range ids {
+			existing := s.nodes[id]
+			if existing.Label == cp.Label && existing.DisplayName() == colName {
+				return nil, fmt.Errorf("%w: %s.%s already exists (id=%d)", domain.ErrDuplicateNode, cp.Label, colName, id)
+			}
 		}
 	}
 	cp.Id = s.allocID()
@@ -359,6 +377,11 @@ func (s *MemoryStore) SetNode(ctx context.Context, node *domain.Node) (*domain.R
 			return nil, err
 		}
 	}
+	if colName := incoming.DisplayName(); colName != "" {
+		if err := myUtils.ValidateIdentifier(colName); err != nil {
+			return nil, err
+		}
+	}
 	for k := range incoming.Properties {
 		if k == "unique" || k == "degree" {
 			continue
@@ -386,6 +409,9 @@ func (s *MemoryStore) SetNode(ctx context.Context, node *domain.Node) (*domain.R
 	if incoming.Name != "" {
 		existing.Name = incoming.Name
 	}
+	if incoming.ReplaceProperties {
+		existing.Properties = make(map[string]string)
+	}
 	for k, v := range incoming.Properties {
 		if k == "unique" || k == "degree" {
 			continue
@@ -393,6 +419,22 @@ func (s *MemoryStore) SetNode(ctx context.Context, node *domain.Node) (*domain.R
 		existing.Properties[k] = v
 	}
 	existing.Normalize()
+	if colName := existing.DisplayName(); colName != "" {
+		ids := make([]int64, 0, len(s.nodes))
+		for id := range s.nodes {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		for _, otherID := range ids {
+			if otherID == existing.Id {
+				continue
+			}
+			other := s.nodes[otherID]
+			if other.Label == existing.Label && other.DisplayName() == colName {
+				return nil, fmt.Errorf("%w: %s.%s already exists (id=%d)", domain.ErrDuplicateNode, existing.Label, colName, otherID)
+			}
+		}
+	}
 	s.nodes[incoming.Id] = existing
 	return &domain.Result{
 		Nodes:     []domain.Node{cloneNode(existing)},
@@ -553,6 +595,26 @@ func (s *MemoryStore) CreateRelation(ctx context.Context, relation *domain.Relat
 		props[k] = v
 	}
 	toUnique := relation.ToNodeIsUnique || relation.ToNode.IsUnique
+	relIDs := make([]int64, 0, len(s.relations))
+	for id := range s.relations {
+		relIDs = append(relIDs, id)
+	}
+	sort.Slice(relIDs, func(i, j int) bool { return relIDs[i] < relIDs[j] })
+	for _, id := range relIDs {
+		existing := s.relations[id]
+		if existing.FromNode != nil && existing.ToNode != nil &&
+			existing.FromNode.Id == fromNode.Id && existing.ToNode.Id == toNode.Id && existing.Type == relation.Type {
+			existing.ToNodeIsUnique = toUnique
+			for k, v := range props {
+				existing.Properties[k] = v
+			}
+			s.relations[id] = existing
+			return &domain.Result{
+				Nodes:     []domain.Node{cloneNode(fromNode), cloneNode(toNode)},
+				Relations: []domain.Relation{cloneRelation(existing, s.nodes)},
+			}, nil
+		}
+	}
 	rel := domain.Relation{
 		Id:             s.allocID(),
 		FromNode:       &fromNode,
@@ -677,9 +739,14 @@ func (s *MemoryStore) SetRelation(ctx context.Context, relation *domain.Relation
 	if !ok {
 		return &domain.Result{Nodes: make([]domain.Node, 0), Relations: make([]domain.Relation, 0)}, nil
 	}
-	props := make(map[string]string, len(existing.Properties)+len(relation.Properties))
-	for k, v := range existing.Properties {
-		props[k] = v
+	var props map[string]string
+	if relation.ReplaceProperties {
+		props = make(map[string]string, len(relation.Properties))
+	} else {
+		props = make(map[string]string, len(existing.Properties)+len(relation.Properties))
+		for k, v := range existing.Properties {
+			props[k] = v
+		}
 	}
 	for k, v := range relation.Properties {
 		if k == "unique" {
@@ -930,6 +997,9 @@ func (s *MemoryStore) MergeFieldNode(ctx context.Context, node *domain.Node) (*d
 	if name == "" {
 		return nil, fmt.Errorf("field node name is required")
 	}
+	if err := myUtils.ValidateIdentifier(name); err != nil {
+		return nil, err
+	}
 	for k := range cp.Properties {
 		if err := myUtils.ValidateIdentifier(k); err != nil {
 			return nil, err
@@ -939,7 +1009,13 @@ func (s *MemoryStore) MergeFieldNode(ctx context.Context, node *domain.Node) (*d
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for id, existing := range s.nodes {
+	nodeIDs := make([]int64, 0, len(s.nodes))
+	for id := range s.nodes {
+		nodeIDs = append(nodeIDs, id)
+	}
+	sort.Slice(nodeIDs, func(i, j int) bool { return nodeIDs[i] < nodeIDs[j] })
+	for _, id := range nodeIDs {
+		existing := s.nodes[id]
 		if existing.Label == cp.Label && existing.DisplayName() == name {
 			existing.IsUnique = cp.IsUnique
 			// Preserve user-customized degree > 1 unless incoming degree is explicitly > 1
@@ -993,7 +1069,13 @@ func (s *MemoryStore) MergeRelation(ctx context.Context, fromID, toID int64, rel
 		return nil, fmt.Errorf("cannot merge relation: node %d or %d not found", fromID, toID)
 	}
 
-	for id, existing := range s.relations {
+	relIDs := make([]int64, 0, len(s.relations))
+	for id := range s.relations {
+		relIDs = append(relIDs, id)
+	}
+	sort.Slice(relIDs, func(i, j int) bool { return relIDs[i] < relIDs[j] })
+	for _, id := range relIDs {
+		existing := s.relations[id]
 		if existing.FromNode != nil && existing.ToNode != nil &&
 			existing.FromNode.Id == fromID && existing.ToNode.Id == toID && existing.Type == relType {
 			existing.ToNodeIsUnique = toUnique

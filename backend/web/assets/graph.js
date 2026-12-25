@@ -657,6 +657,12 @@
             this.callbacks.onSelectNode(n);
           }
         });
+        rect.addEventListener("dblclick", (e) => {
+          e.stopPropagation();
+          if (this.callbacks.onQuickEndpoint) {
+            this.callbacks.onQuickEndpoint(n, e);
+          }
+        });
 
         const title = createEl("text", { x: 10, y: 16, class: "node-title" });
         title.textContent = fieldName.length > 18 ? fieldName.slice(0, 17) + "…" : fieldName;
@@ -691,13 +697,20 @@
     exportSVG() {
       let minX = 0, minY = 0, maxX = 800, maxY = 600;
       if (this.nodes.length > 0) {
+        const selfLoopNodeIds = new Set();
+        for (const r of this.relations) {
+          if (r.from_node && r.to_node && r.from_node.id === r.to_node.id) {
+            selfLoopNodeIds.add(r.from_node.id);
+          }
+        }
         minX = Infinity; minY = Infinity; maxX = -Infinity; maxY = -Infinity;
         for (const n of this.nodes) {
           const p = this.positions.get(n.id);
           if (!p) continue;
           minX = Math.min(minX, p.x - TABLE_PAD_X - 24);
           minY = Math.min(minY, p.y - TABLE_HEADER_H - 24);
-          maxX = Math.max(maxX, p.x + NODE_W + TABLE_PAD_X + 24);
+          const rightPad = selfLoopNodeIds.has(n.id) ? 84 : TABLE_PAD_X + 24;
+          maxX = Math.max(maxX, p.x + NODE_W + rightPad);
           maxY = Math.max(maxY, p.y + NODE_H + TABLE_PAD_BOTTOM + 24);
         }
       }

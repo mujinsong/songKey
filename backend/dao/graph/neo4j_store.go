@@ -49,6 +49,27 @@ func (s *Neo4jStore) Ping(ctx context.Context) error {
 }
 
 func (s *Neo4jStore) CreateNode(ctx context.Context, node *domain.Node) (*domain.Result, error) {
+	if node != nil {
+		node.Normalize()
+		if colName := node.DisplayName(); colName != "" && node.Label != "" {
+			if err := ValidateIdentifier(node.Label); err != nil {
+				return nil, err
+			}
+			if err := ValidateIdentifier(colName); err != nil {
+				return nil, err
+			}
+			dup, err := RunReadWithParams(ctx, s.driver, s.database,
+				"MATCH (n:"+node.Label+" {name: $name}) RETURN n LIMIT 1",
+				map[string]any{"name": colName},
+			)
+			if err != nil {
+				return nil, err
+			}
+			if dup != nil && len(dup.Nodes) > 0 {
+				return nil, fmt.Errorf("%w: %s.%s already exists (id=%d)", domain.ErrDuplicateNode, node.Label, colName, dup.Nodes[0].Id)
+			}
+		}
+	}
 	cy := CypherStruct{}
 	cy.CreateNode(node).ReturnNode()
 	q, params, err := cy.Build()
@@ -58,25 +79,47 @@ func (s *Neo4jStore) CreateNode(ctx context.Context, node *domain.Node) (*domain
 	return RunWriteWithParams(ctx, s.driver, s.database, q, params)
 }
 
-// SetNode updates a node matched purely by id(n0) = $id, safely replacing its label if node.Label is provided.
+// SetNode updates a node matched purely by id(n0) = $id, safely replacing its label if node.Label is provided,
+// enforcing (label, name) uniqueness, and optionally replacing properties wholesale.
 func (s *Neo4jStore) SetNode(ctx context.Context, node *domain.Node) (*domain.Result, error) {
 	if node == nil || node.Id < 0 {
 		return nil, fmt.Errorf("valid node id >= 0 is required")
 	}
+	node.Normalize()
 	if node.Label != "" {
 		if err := ValidateIdentifier(node.Label); err != nil {
 			return nil, err
 		}
 	}
+	if colName := node.DisplayName(); colName != "" {
+		if err := ValidateIdentifier(colName); err != nil {
+			return nil, err
+		}
+	}
+	if node.ReplaceProperties {
+		for k := range node.Properties {
+			if k == "unique" || k == "degree" {
+				continue
+			}
+			if err := ValidateIdentifier(k); err != nil {
+				return nil, err
+			}
+		}
+	}
 
-	cy := CypherStruct{}
-	cy.MatchNode(&domain.Node{Id: node.Id}).
-		WhereAnd("n0", node, []string{"id"}).
-		Set("n0", node, []string{"all"}).
-		ReturnNode()
-	setQuery, setParams, err := cy.Build()
-	if err != nil {
-		return nil, err
+	var setQuery string
+	var setParams map[string]any
+	if !node.ReplaceProperties {
+		cy := CypherStruct{}
+		cy.MatchNode(&domain.Node{Id: node.Id}).
+			WhereAnd("n0", node, []string{"id"}).
+			Set("n0", node, []string{"all"}).
+			ReturnNode()
+		var err error
+		setQuery, setParams, err = cy.Build()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	session, err := s.newSession(ctx, neo4j.AccessModeWrite)
@@ -90,7 +133,7 @@ func (s *Neo4jStore) SetNode(ctx context.Context, node *domain.Node) (*domain.Re
 	}()
 
 	out, err := session.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
-		lblRes, err := tx.Run(ctx, "MATCH (n0) WHERE id(n0) = $id RETURN labels(n0) AS lbls", map[string]any{"id": node.Id})
+		lblRes, err := tx.Run(ctx, "MATCH (n0) WHERE id(n0) = $id RETURN labels(n0) AS lbls, n0.name AS curName, n0.degree AS curDeg", map[string]any{"id": node.Id})
 		if err != nil {
 			return nil, err
 		}
@@ -101,17 +144,64 @@ func (s *Neo4jStore) SetNode(ctx context.Context, node *domain.Node) (*domain.Re
 			return &domain.Result{Nodes: make([]domain.Node, 0), Relations: make([]domain.Relation, 0)}, nil
 		}
 
-		if node.Label != "" {
-			var oldLabels []string
-			if rawLbls, ok := lblRes.Record().Get("lbls"); ok {
-				if list, ok := rawLbls.([]any); ok {
-					for _, item := range list {
-						if sLbl, ok := item.(string); ok {
-							oldLabels = append(oldLabels, sLbl)
-						}
+		var oldLabels []string
+		if rawLbls, ok := lblRes.Record().Get("lbls"); ok {
+			if list, ok := rawLbls.([]any); ok {
+				for _, item := range list {
+					if sLbl, ok := item.(string); ok {
+						oldLabels = append(oldLabels, sLbl)
 					}
 				}
 			}
+		}
+		curName := ""
+		if rawName, ok := lblRes.Record().Get("curName"); ok {
+			if sName, ok := rawName.(string); ok {
+				curName = sName
+			}
+		}
+		curDeg := 1
+		if rawDeg, ok := lblRes.Record().Get("curDeg"); ok {
+			switch d := rawDeg.(type) {
+			case int64:
+				if d > 0 {
+					curDeg = int(d)
+				}
+			case int:
+				if d > 0 {
+					curDeg = d
+				}
+			}
+		}
+		if err := lblRes.Err(); err != nil {
+			return nil, err
+		}
+
+		targetLabel := node.Label
+		if targetLabel == "" && len(oldLabels) > 0 {
+			targetLabel = oldLabels[0]
+		}
+		targetName := node.DisplayName()
+		if node.ReplaceProperties && targetName == "" && curName != "" {
+			targetName = curName
+		}
+		if targetLabel != "" && targetName != "" && ValidateIdentifier(targetLabel) == nil {
+			dupRes, err := tx.Run(ctx,
+				"MATCH (dup:"+targetLabel+" {name: $name}) WHERE id(dup) <> $id RETURN id(dup) AS dupId LIMIT 1",
+				map[string]any{"name": targetName, "id": node.Id},
+			)
+			if err != nil {
+				return nil, err
+			}
+			if dupRes.Next(ctx) {
+				return nil, fmt.Errorf("%w: %s.%s already exists", domain.ErrDuplicateNode, targetLabel, targetName)
+			}
+			if err := dupRes.Err(); err != nil {
+				return nil, err
+			}
+		}
+
+		if node.Label != "" {
 			needsAdd := true
 			var removeClauses []string
 			for _, oldLbl := range oldLabels {
@@ -141,8 +231,38 @@ func (s *Neo4jStore) SetNode(ctx context.Context, node *domain.Node) (*domain.Re
 					return nil, err
 				}
 			}
-		} else if err := lblRes.Err(); err != nil {
-			return nil, err
+		}
+
+		if node.ReplaceProperties {
+			deg := node.Degree
+			if deg <= 0 {
+				if node.Properties["degree"] != "" {
+					deg = node.EffectiveDegree()
+				} else {
+					deg = curDeg
+				}
+			}
+			fullProps := map[string]any{
+				"unique": node.IsUnique,
+				"degree": deg,
+			}
+			if targetName != "" {
+				fullProps["name"] = targetName
+			}
+			for k, v := range node.Properties {
+				if k == "unique" || k == "degree" || k == "name" {
+					continue
+				}
+				fullProps[k] = v
+			}
+			res, err := tx.Run(ctx, "MATCH (n0) WHERE id(n0) = $id SET n0 = $props RETURN n0", map[string]any{
+				"id":    node.Id,
+				"props": fullProps,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return CollectResult(ctx, res, true)
 		}
 
 		res, err := tx.Run(ctx, setQuery, setParams)
@@ -245,16 +365,36 @@ func (s *Neo4jStore) CreateRelation(ctx context.Context, relation *domain.Relati
 	if relation.FromNode.Id < 0 || relation.ToNode.Id < 0 {
 		return nil, fmt.Errorf("valid from_node.id and to_node.id >= 0 are required")
 	}
-	cy := CypherStruct{}
-	cy.MatchNode(relation.FromNode).MatchNode(relation.ToNode).
-		WhereAnd("n0", relation.FromNode, []string{"id"}).WhereAnd("n1", relation.ToNode, []string{"id"}).
-		CreateOnlyRelation(relation, "n0", "n1").
-		ReturnAll()
-	q, params, err := cy.Build()
-	if err != nil {
+	if strings.TrimSpace(relation.Type) == "" {
+		return nil, fmt.Errorf("relation type is required")
+	}
+	if err := ValidateIdentifier(relation.Type); err != nil {
 		return nil, err
 	}
-	return RunWriteWithParams(ctx, s.driver, s.database, q, params)
+	props := make(map[string]any, len(relation.Properties)+1)
+	for k, v := range relation.Properties {
+		if k == "unique" {
+			continue
+		}
+		if err := ValidateIdentifier(k); err != nil {
+			return nil, err
+		}
+		props[k] = v
+	}
+	props["unique"] = relation.ToNodeIsUnique || relation.ToNode.IsUnique
+	cypher := fmt.Sprintf(
+		"MATCH (n0) WHERE id(n0) = $fromId "+
+			"MATCH (n1) WHERE id(n1) = $toId "+
+			"MERGE (n0)-[r0:%s]->(n1) "+
+			"SET r0 += $props "+
+			"RETURN n0, r0, n1",
+		relation.Type,
+	)
+	return RunWriteWithParams(ctx, s.driver, s.database, cypher, map[string]any{
+		"fromId": relation.FromNode.Id,
+		"toId":   relation.ToNode.Id,
+		"props":  props,
+	})
 }
 
 func (s *Neo4jStore) MatchRelation(ctx context.Context, relation *domain.Relation) (*domain.Result, error) {
@@ -277,6 +417,28 @@ func (s *Neo4jStore) MatchRelation(ctx context.Context, relation *domain.Relatio
 func (s *Neo4jStore) SetRelation(ctx context.Context, relation *domain.Relation) (*domain.Result, error) {
 	if relation == nil || relation.Id < 0 {
 		return nil, fmt.Errorf("valid relation id >= 0 is required")
+	}
+	if relation.ReplaceProperties {
+		fullProps := map[string]any{
+			"unique": relation.ToNodeIsUnique || (relation.ToNode != nil && relation.ToNode.IsUnique),
+		}
+		for k, v := range relation.Properties {
+			if k == "unique" {
+				continue
+			}
+			if err := ValidateIdentifier(k); err != nil {
+				return nil, err
+			}
+			fullProps[k] = v
+		}
+		res, err := RunWriteWithParams(ctx, s.driver, s.database,
+			"MATCH (n0)-[r0]->(n1) WHERE id(r0) = $id SET r0 = $props RETURN n0, r0, n1",
+			map[string]any{"id": relation.Id, "props": fullProps},
+		)
+		if err == nil && res != nil {
+			res.Nodes = make([]domain.Node, 0)
+		}
+		return res, err
 	}
 	cy := CypherStruct{}
 	cy.MatchRelation(&domain.Relation{Id: relation.Id}).
@@ -487,6 +649,9 @@ func (s *Neo4jStore) MergeFieldNode(ctx context.Context, node *domain.Node) (*do
 		return nil, fmt.Errorf("field node name is required")
 	}
 	if err := ValidateIdentifier(node.Label); err != nil {
+		return nil, err
+	}
+	if err := ValidateIdentifier(fieldName); err != nil {
 		return nil, err
 	}
 

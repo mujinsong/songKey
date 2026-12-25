@@ -369,6 +369,13 @@ func TestAllHTTPEndpointsWithMemoryStore(t *testing.T) {
 	if rid := wCRLF.Result().Header.Get("X-Request-ID"); rid == "" || strings.ContainsAny(rid, "\r\n") {
 		t.Fatalf("expected sanitized X-Request-ID header, got %q", rid)
 	}
+
+	wsRaw := []byte("   \n")
+	wWS := ut.PerformRequest(srv.Engine, http.MethodPost, "/matchNode", &ut.Body{Body: bytes.NewReader(wsRaw), Len: len(wsRaw)},
+		ut.Header{Key: "Content-Type", Value: "application/json"})
+	if wWS.Result().StatusCode() != http.StatusOK {
+		t.Fatalf("expected 200 on whitespace-only /matchNode body, got %d (%s)", wWS.Result().StatusCode(), string(wWS.Result().Body()))
+	}
 }
 
 func TestMCPStreamableHTTPEndpoints(t *testing.T) {

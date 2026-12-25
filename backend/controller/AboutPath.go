@@ -23,8 +23,9 @@ func (h *Handler) QueryPath(ctx context.Context, c *app.RequestContext) {
 		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "bind error: "+err.Error())
 		return
 	}
-	if (len(query.StartNode) == 0 && len(query.StartFields) == 0) ||
-		(len(query.EndNode) == 0 && len(query.EndFields) == 0) {
+	hasStart := len(query.StartNode) > 0 || len(query.StartFields) > 0 || (query.FromNode != nil && query.FromNode.HasSelector())
+	hasEnd := len(query.EndNode) > 0 || len(query.EndFields) > 0 || (query.ToNode != nil && query.ToNode.HasSelector())
+	if !hasStart || !hasEnd {
 		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "start_node/start_fields and end_node/end_fields must both be non-empty")
 		return
 	}

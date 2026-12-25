@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"songKey/services"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -146,6 +147,21 @@ func (s *Server) listPrompts() []Prompt {
 	}
 }
 
+func formatCSVAsJSONList(csv string) string {
+	parts := strings.Split(csv, ",")
+	items := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			items = append(items, s)
+		}
+	}
+	b, err := json.Marshal(items)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
 func (s *Server) getPrompt(name string, args map[string]string) (*GetPromptResult, *JSONRPCError) {
 	switch name {
 	case "join_tables_sql":
@@ -162,13 +178,15 @@ func (s *Server) getPrompt(name string, args map[string]string) (*GetPromptResul
 		if joinType == "" {
 			joinType = "LEFT"
 		}
+		startsJSON := formatCSVAsJSONList(starts)
+		endsJSON := formatCSVAsJSONList(ends)
 		msg := fmt.Sprintf(
-			"Find a validated JOIN path in songKey from [%s] to [%s] (dialect=%s, join_type=%s):\n"+
+			"Find a validated JOIN path in songKey from %s to %s (dialect=%s, join_type=%s):\n"+
 				"1. Call songkey_get_graph with summary_only=true if unsure about exact table.column names.\n"+
-				"2. Call songkey_query_path with start_fields=[%s], end_fields=[%s], dialect=%q, join_type=%q.\n"+
+				"2. Call songkey_query_path with start_fields=%s, end_fields=%s, dialect=%q, join_type=%q.\n"+
 				"3. If paths is empty due to a composite-key degree > 1 node, inspect the missing required columns via songkey_get_graph and re-run with all composite key columns in start_fields.\n"+
 				"4. Present the synthesized SQL and join derivation steps clearly.",
-			starts, ends, dialect, joinType, starts, ends, dialect, joinType,
+			startsJSON, endsJSON, dialect, joinType, startsJSON, endsJSON, dialect, joinType,
 		)
 		return &GetPromptResult{
 			Description: "Generate degree-validated SQL JOIN across schema tables",
@@ -189,6 +207,12 @@ func (s *Server) getPrompt(name string, args map[string]string) (*GetPromptResul
 		maxDepth := strings.TrimSpace(args["max_depth"])
 		if maxDepth == "" {
 			maxDepth = "4"
+		} else {
+			d, err := strconv.Atoi(maxDepth)
+			if err != nil || d < 1 || d > 10 {
+				return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "max_depth must be an integer between 1 and 10"}
+			}
+			maxDepth = strconv.Itoa(d)
 		}
 		msg := fmt.Sprintf(
 			"Analyze the impact of changing column %q in songKey:\n"+

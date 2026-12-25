@@ -65,8 +65,39 @@ func resolveFieldSelectors(ctx context.Context, store dao.GraphStore, ids []int6
 	return out, nil
 }
 
-// QueryPathWithStore queries paths between StartNode/StartFields and EndNode/EndFields,
-// enforces degree constraints, and generates both comprehensive and per-path SQL JOIN statements.
+func hasEndpointSelector(ids []int64, fields []string, legacy *domain.Node) bool {
+	return len(ids) > 0 || len(fields) > 0 || (legacy != nil && legacy.HasSelector())
+}
+
+func resolveQueryEndpoints(ctx context.Context, store dao.GraphStore, ids []int64, fields []string, legacy *domain.Node) ([]int64, error) {
+	out, err := resolveFieldSelectors(ctx, store, ids, fields)
+	if err != nil {
+		return nil, err
+	}
+	if legacy != nil && legacy.HasSelector() {
+		seen := make(map[int64]bool, len(out))
+		for _, id := range out {
+			seen[id] = true
+		}
+		res, err := store.MatchNode(ctx, legacy)
+		if err != nil {
+			return nil, err
+		}
+		if res == nil || len(res.Nodes) == 0 {
+			return nil, fmt.Errorf("endpoint selector matched no nodes")
+		}
+		for _, nd := range res.Nodes {
+			if !seen[nd.Id] {
+				seen[nd.Id] = true
+				out = append(out, nd.Id)
+			}
+		}
+	}
+	return out, nil
+}
+
+// QueryPathWithStore queries paths between StartNode/StartFields/FromNode and EndNode/EndFields/ToNode,
+// enforces degree constraints, supports zero-hop same-column queries, and generates comprehensive and per-path SQL JOIN statements.
 func QueryPathWithStore(ctx context.Context, store dao.GraphStore, query *domain.RelationQuery) (*domain.PathQueryResult, error) {
 	if store == nil {
 		return nil, fmt.Errorf("graph store is not initialized")
@@ -74,16 +105,16 @@ func QueryPathWithStore(ctx context.Context, store dao.GraphStore, query *domain
 	if query == nil {
 		return nil, fmt.Errorf("query payload is required")
 	}
-	if (len(query.StartNode) == 0 && len(query.StartFields) == 0) ||
-		(len(query.EndNode) == 0 && len(query.EndFields) == 0) {
+	if !hasEndpointSelector(query.StartNode, query.StartFields, query.FromNode) ||
+		!hasEndpointSelector(query.EndNode, query.EndFields, query.ToNode) {
 		return nil, fmt.Errorf("start_node/start_fields and end_node/end_fields must both be non-empty")
 	}
 
-	startIDs, err := resolveFieldSelectors(ctx, store, query.StartNode, query.StartFields)
+	startIDs, err := resolveQueryEndpoints(ctx, store, query.StartNode, query.StartFields, query.FromNode)
 	if err != nil {
 		return nil, err
 	}
-	endIDs, err := resolveFieldSelectors(ctx, store, query.EndNode, query.EndFields)
+	endIDs, err := resolveQueryEndpoints(ctx, store, query.EndNode, query.EndFields, query.ToNode)
 	if err != nil {
 		return nil, err
 	}
@@ -128,6 +159,36 @@ func QueryPathWithStore(ctx context.Context, store dao.GraphStore, query *domain
 	rawPaths, err := store.QueryRawPaths(ctx, startIDs, endIDs, minHops, maxHops, limit)
 	if err != nil {
 		return nil, err
+	}
+
+	// Support zero-hop queries where the exact same column appears in both start and end selectors.
+	if !query.IsDirect && query.Min <= 1 {
+		endSet := make(map[int64]bool, len(endIDs))
+		for _, id := range endIDs {
+			endSet[id] = true
+		}
+		for _, sid := range startIDs {
+			if !endSet[sid] {
+				continue
+			}
+			exists := false
+			for _, rp := range rawPaths {
+				if len(rp.Nodes) > 0 && rp.Nodes[0].Id == sid && rp.Nodes[len(rp.Nodes)-1].Id == sid {
+					exists = true
+					break
+				}
+			}
+			if exists {
+				continue
+			}
+			mRes, mErr := store.MatchNode(ctx, &domain.Node{Id: sid})
+			if mErr != nil {
+				return nil, mErr
+			}
+			if mRes != nil && len(mRes.Nodes) > 0 {
+				rawPaths = append(rawPaths, domain.RawPath{Nodes: []domain.Node{mRes.Nodes[0]}})
+			}
+		}
 	}
 
 	filtered := FilterPathsByDegree(startIDs, rawPaths)

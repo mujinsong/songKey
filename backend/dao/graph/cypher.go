@@ -392,6 +392,12 @@ func (cypher *CypherStruct) CreateNode(node *domain.Node) *CypherStruct {
 		return cypher
 	}
 	node.Normalize()
+	if colName := node.DisplayName(); colName != "" {
+		if err := ValidateIdentifier(colName); err != nil {
+			cypher.setErr(err)
+			return cypher
+		}
+	}
 	if err := cypher.createNodeWithDegree(node.Label, node.Properties, node.IsUnique, node.EffectiveDegree()); err != nil {
 		cypher.setErr(err)
 	}
