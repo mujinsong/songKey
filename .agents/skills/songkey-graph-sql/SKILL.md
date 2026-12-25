@@ -22,8 +22,8 @@ Use songKey as an application-layer schema graph engine instead of guessing JOIN
 
 ### 1. Discover & Ingest Schema
 - **Inspect existing graph first**: Call `songkey_get_graph` with `{"summary_only": true}` (or read resource `songkey://graph/summary`; CLI: `python3 scripts/songkey_cli.py graph --summary`) to see loaded tables, columns, `unique` keys, `degree >= 2` requirements, and cross-table links.
-- **Offline SQL DDL**: Call `songkey_import_ddl` (`import-ddl --file schema.sql [--infer]`) to parse `CREATE TABLE`, inline `REFERENCES`, `ALTER TABLE ... ADD FOREIGN KEY`, and composite-PK degrees idempotently.
-- **Live MySQL / RDS**: Call `songkey_inspect_rds` first, then `songkey_sync_rds` (`sync-rds [--tables ...] [--infer]`).
+- **Offline SQL DDL**: Call `songkey_import_ddl` (`import-ddl --file schema.sql [--infer] [--replace]`) to parse `CREATE TABLE`, inline `REFERENCES`, `ALTER TABLE ... ADD FOREIGN KEY`, and composite-PK degrees idempotently (pass `clear_existing: true` / `--replace` to clear existing graph after DDL parses cleanly).
+- **Live MySQL / RDS**: Call `songkey_inspect_rds` first, then `songkey_sync_rds` (`sync-rds [--tables ...] [--infer] [--replace]`).
 
 ### 2. Compute JOIN Paths & Executable SQL
 1. Choose exact `table.column` names for `start_fields` and `end_fields`.
@@ -37,8 +37,8 @@ Use songKey as an application-layer schema graph engine instead of guessing JOIN
 - Review `impacted_tables` and `by_depth` hops to identify downstream foreign keys, dependent queries, and upstream sources.
 
 ### 4. Custom Logical Links & Snapshots
-- Use `songkey_manage_node` and `songkey_manage_relation` (with `from_field` / `to_field` and `bidirectional: true`) to model undocumented application-level joins without adding database foreign keys.
-- Use `songkey_graph_snapshot` (`action: "export"` / `"import"`), `scripts/songkey_cli.py export`, or `scripts/songkey_cli.py import-graph --file snapshot.json` to back up or transfer graph state across environments.
+- Use `songkey_manage_node` and `songkey_manage_relation` (with `from_field` / `to_field` and `bidirectional: true`), or `scripts/songkey_cli.py link --from <table>.<col> --to <table>.<col> [--bidirectional]`, to model undocumented application-level joins without adding database foreign keys.
+- Use `songkey_graph_snapshot` (`action: "export"` / `"import"` / `"clear"`, with optional `mode: "replace"` on import), `scripts/songkey_cli.py export`, `scripts/songkey_cli.py import-graph --file snapshot.json [--replace]`, or `scripts/songkey_cli.py clear-graph` to back up, replace, clear, or transfer graph state across environments.
 
 ---
 

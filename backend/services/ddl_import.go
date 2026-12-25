@@ -6,6 +6,7 @@ import (
 	"songKey/dao"
 	"songKey/domain"
 	"songKey/myUtils"
+	"sort"
 	"strings"
 )
 
@@ -27,9 +28,74 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 		linkTable = *req.LinkTableFields
 	}
 
-	tables, fks, err := ParseMySQLDDL(req.DDL)
+	tables, fks, orphanAlters, orphanIndexes, orphanComments, err := parseMySQLDDLDetailed(req.DDL)
 	if err != nil {
 		return nil, err
+	}
+	if !req.ClearExisting && (len(orphanAlters) > 0 || len(orphanIndexes) > 0 || len(orphanComments) > 0) {
+		if eg, gErr := graphStore.GetAllGraph(ctx); gErr == nil && eg != nil {
+			nodesByTable := make(map[string][]domain.Node)
+			for _, nd := range eg.Nodes {
+				nd.Normalize()
+				col := nd.DisplayName()
+				if nd.Label == "" || col == "" {
+					continue
+				}
+				nodesByTable[nd.Label] = append(nodesByTable[nd.Label], nd)
+			}
+			hydratedIdx := make(map[string]int)
+			ensureHydrated := func(tbl string) (int, bool) {
+				if idx, ok := hydratedIdx[tbl]; ok {
+					return idx, true
+				}
+				existingNodes := nodesByTable[tbl]
+				if len(existingNodes) == 0 {
+					return -1, false
+				}
+				sort.Slice(existingNodes, func(i, j int) bool { return existingNodes[i].Id < existingNodes[j].Id })
+				fields := make([]domain.FieldInfo, 0, len(existingNodes))
+				for _, nd := range existingNodes {
+					fields = append(fields, domain.FieldInfo{
+						Field:   nd.DisplayName(),
+						Type:    nd.Properties["type"],
+						Key:     nd.Properties["key"],
+						Comment: nd.Properties["comment"],
+					})
+				}
+				idx := len(tables)
+				tables = append(tables, schemaTableInput{Table: tbl, Fields: fields})
+				hydratedIdx[tbl] = idx
+				return idx, true
+			}
+			for _, alterRes := range orphanAlters {
+				if idx, ok := ensureHydrated(alterRes.table); ok {
+					applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
+				}
+			}
+			for _, idxRes := range orphanIndexes {
+				if idx, ok := ensureHydrated(idxRes.table); ok {
+					applyTableFieldKeys(tables[idx].Fields, nil, idxRes.uniqueCols, idxRes.mulCols)
+				}
+			}
+			for _, cmt := range orphanComments {
+				if idx, ok := ensureHydrated(cmt.table); ok {
+					for fi := range tables[idx].Fields {
+						if tables[idx].Fields[fi].Field == cmt.col {
+							tables[idx].Fields[fi].Comment = cmt.comment
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(tables) == 0 && len(fks) == 0 {
+		return nil, fmt.Errorf("no valid CREATE TABLE or ALTER TABLE statements matched any table in DDL")
+	}
+	if req.ClearExisting {
+		if err := graphStore.ClearGraph(ctx); err != nil {
+			return nil, fmt.Errorf("clear graph before DDL import: %w", err)
+		}
 	}
 
 	return syncSchemaToGraph(ctx, graphStore, "ddl", tables, fks, importFK, linkTable, req.InferRelations)
@@ -37,6 +103,17 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 
 // ParseMySQLDDL parses CREATE TABLE statements (MySQL dialect) into table metadata and foreign keys.
 func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, error) {
+	tables, fks, _, _, _, err := parseMySQLDDLDetailed(ddl)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(tables) == 0 && len(fks) == 0 {
+		return nil, nil, fmt.Errorf("no valid CREATE TABLE or ALTER TABLE FOREIGN KEY statements found in DDL")
+	}
+	return tables, fks, nil
+}
+
+func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, []alterTableResult, []createIndexResult, []columnCommentResult, error) {
 	cleaned := stripSQLComments(ddl)
 	stmts := splitSQLStatements(cleaned)
 
@@ -45,13 +122,16 @@ func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, err
 	var alters []alterTableResult
 	var indexes []createIndexResult
 	var comments []columnCommentResult
+	var orphanAlters []alterTableResult
+	var orphanIndexes []createIndexResult
+	var orphanComments []columnCommentResult
 	tableSeen := make(map[string]bool)
 	tableIdxByName := make(map[string]int)
 
 	for _, stmt := range stmts {
 		ti, tableFKs, ok, err := parseCreateTableStatement(stmt)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, nil, nil, err
 		}
 		if ok {
 			if tableSeen[ti.Table] {
@@ -108,11 +188,15 @@ func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, err
 		}
 		if exists {
 			applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
+		} else if len(alterRes.pkCols) > 0 || len(alterRes.uniqueCols) > 0 || len(alterRes.mulCols) > 0 {
+			orphanAlters = append(orphanAlters, alterRes)
 		}
 	}
 	for _, idxRes := range indexes {
 		if idx, exists := tableIdxByName[idxRes.table]; exists {
 			applyTableFieldKeys(tables[idx].Fields, nil, idxRes.uniqueCols, idxRes.mulCols)
+		} else {
+			orphanIndexes = append(orphanIndexes, idxRes)
 		}
 	}
 	for _, cmt := range comments {
@@ -123,6 +207,8 @@ func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, err
 					break
 				}
 			}
+		} else {
+			orphanComments = append(orphanComments, cmt)
 		}
 	}
 
@@ -161,10 +247,7 @@ func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, err
 		}
 	}
 
-	if len(tables) == 0 && len(fks) == 0 {
-		return nil, nil, fmt.Errorf("no valid CREATE TABLE or ALTER TABLE FOREIGN KEY statements found in DDL")
-	}
-	return tables, fks, nil
+	return tables, fks, orphanAlters, orphanIndexes, orphanComments, nil
 }
 
 func matchDollarQuoteTag(s string, pos int) string {
@@ -633,7 +716,11 @@ func parseForeignKeyClause(tableName, constraintName, work string) ([]domain.For
 		return nil, nil
 	}
 
-	var fks []domain.ForeignKeyInfo
+	type fkColPair struct {
+		lcol string
+		rcol string
+	}
+	var pairs []fkColPair
 	var validLocal []string
 	for i, lcol := range localCols {
 		if err := myUtils.ValidateIdentifier(lcol); err != nil {
@@ -650,18 +737,30 @@ func parseForeignKeyClause(tableName, constraintName, work string) ([]domain.For
 				continue
 			}
 		}
-		cname := constraintName
-		if cname == "" {
-			cname = fmt.Sprintf("fk_%s_%s", tableName, lcol)
+		pairs = append(pairs, fkColPair{lcol: lcol, rcol: rcol})
+		validLocal = append(validLocal, lcol)
+	}
+	if len(pairs) == 0 {
+		return nil, nil
+	}
+	defaultCName := constraintName
+	if defaultCName == "" {
+		if len(validLocal) == 1 {
+			defaultCName = fmt.Sprintf("fk_%s_%s", tableName, validLocal[0])
+		} else {
+			defaultCName = fmt.Sprintf("fk_%s_%s", tableName, strings.Join(validLocal, "_"))
 		}
+	}
+
+	fks := make([]domain.ForeignKeyInfo, 0, len(pairs))
+	for _, p := range pairs {
 		fks = append(fks, domain.ForeignKeyInfo{
 			TableName:            tableName,
-			ColumnName:           lcol,
+			ColumnName:           p.lcol,
 			ReferencedTableName:  refTable,
-			ReferencedColumnName: rcol,
-			ConstraintName:       cname,
+			ReferencedColumnName: p.rcol,
+			ConstraintName:       defaultCName,
 		})
-		validLocal = append(validLocal, lcol)
 	}
 	return fks, validLocal
 }
@@ -1094,10 +1193,44 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 				i += 2
 				continue
 			}
+		case "GENERATED":
+			i++
+			if i < len(tokens) && strings.ToUpper(tokens[i].raw) == "ALWAYS" {
+				i++
+			} else if i+1 < len(tokens) && strings.ToUpper(tokens[i].raw) == "BY" && strings.ToUpper(tokens[i+1].raw) == "DEFAULT" {
+				i += 2
+			}
+			if i < len(tokens) && strings.ToUpper(tokens[i].raw) == "AS" {
+				i++
+			}
+			if i < len(tokens) && strings.ToUpper(tokens[i].raw) == "IDENTITY" {
+				fi.Extra = "identity"
+				i++
+				if i < len(tokens) && strings.HasPrefix(tokens[i].raw, "(") {
+					i++
+				}
+			} else if i < len(tokens) && strings.HasPrefix(tokens[i].raw, "(") {
+				i++
+				if i < len(tokens) {
+					upNext := strings.ToUpper(tokens[i].raw)
+					if upNext == "STORED" || upNext == "VIRTUAL" {
+						i++
+					}
+				}
+			}
+			continue
 		case "DEFAULT":
 			if i+1 < len(tokens) {
-				fi.Default = unquoteStringLiteral(tokens[i+1].raw)
-				i += 2
+				rawDefault := tokens[i+1].raw
+				val := unquoteStringLiteral(rawDefault)
+				step := 2
+				if !strings.HasPrefix(rawDefault, "'") && !strings.HasPrefix(rawDefault, `"`) && !strings.HasPrefix(rawDefault, "$") &&
+					i+2 < len(tokens) && strings.HasPrefix(tokens[i+2].raw, "(") {
+					val += tokens[i+2].raw
+					step = 3
+				}
+				fi.Default = val
+				i += step
 				continue
 			}
 		case "CHECK":
@@ -1214,6 +1347,22 @@ func tokenizeOutsideQuotes(s string) []sqlTok {
 				i++
 				out = append(out, sqlTok{raw: s[start:i]})
 			}
+		case '$':
+			if tag := matchDollarQuoteTag(s, i); tag != "" {
+				i += len(tag)
+				endIdx := strings.Index(s[i:], tag)
+				if endIdx >= 0 {
+					i += endIdx + len(tag)
+				} else {
+					i = n
+				}
+				out = append(out, sqlTok{raw: s[start:i]})
+				continue
+			}
+			for i < n && !isSpace(s[i]) && s[i] != '(' && s[i] != '\'' && s[i] != '"' && s[i] != '`' {
+				i++
+			}
+			out = append(out, sqlTok{raw: s[start:i]})
 		default:
 			for i < n && !isSpace(s[i]) && s[i] != '(' && s[i] != '\'' && s[i] != '"' && s[i] != '`' {
 				i++
@@ -1354,6 +1503,18 @@ func findMatchingParen(s string, openIdx int) int {
 				}
 			}
 			continue
+		}
+		// PostgreSQL dollar-quoted string $$...$$ or $tag$...$tag$
+		if ch == '$' {
+			if tag := matchDollarQuoteTag(s, i); tag != "" {
+				i += len(tag)
+				endIdx := strings.Index(s[i:], tag)
+				if endIdx < 0 {
+					return -1
+				}
+				i += endIdx + len(tag) - 1
+				continue
+			}
 		}
 		switch ch {
 		case '\'':
@@ -1547,6 +1708,18 @@ func findKeywordOutsideQuotes(s, kw string) int {
 				}
 			}
 			continue
+		}
+		// PostgreSQL dollar-quoted string $$...$$ or $tag$...$tag$
+		if ch == '$' {
+			if tag := matchDollarQuoteTag(s, i); tag != "" {
+				i += len(tag)
+				endIdx := strings.Index(s[i:], tag)
+				if endIdx >= 0 {
+					i += endIdx + len(tag) - 1
+					continue
+				}
+				break
+			}
 		}
 		switch ch {
 		case '\'':

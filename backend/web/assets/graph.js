@@ -314,7 +314,12 @@
     }
 
     fitToView() {
-      if (this.nodes.length === 0) return;
+      if (this.nodes.length === 0) {
+        this.pan = { x: 40, y: 40 };
+        this.zoom = 1;
+        this._applyTransform();
+        return;
+      }
       let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
       for (const n of this.nodes) {
         const p = this.positions.get(n.id);
@@ -712,6 +717,9 @@
           const rightPad = selfLoopNodeIds.has(n.id) ? 84 : TABLE_PAD_X + 24;
           maxX = Math.max(maxX, p.x + NODE_W + rightPad);
           maxY = Math.max(maxY, p.y + NODE_H + TABLE_PAD_BOTTOM + 24);
+        }
+        if (!isFinite(minX)) {
+          minX = 0; minY = 0; maxX = 800; maxY = 600;
         }
       }
       const w = Math.max(200, Math.ceil(maxX - minX));

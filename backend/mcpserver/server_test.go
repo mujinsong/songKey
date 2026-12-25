@@ -662,3 +662,76 @@ func TestMCPManageNodeAndRelationReplacePropertiesAndDuplicateError(t *testing.T
 		t.Fatalf("expected -32602 for invalid max_depth in prompt, got code=%d resp=%+v", badDepthCode, badDepthResp)
 	}
 }
+
+func TestMCPNullAndObjectRequestIDRejectedAndManageRelationSelectorUpdate(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	// 1. "id": null and "id": {} on requests must return -32600 CodeInvalidRequest
+	for _, raw := range []string{
+		`{"jsonrpc":"2.0","id":null,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":{},"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":true,"method":"ping"}`,
+	} {
+		resp, hasResp, code := callRPCPayload(t, srv, raw)
+		if !hasResp || code != CodeInvalidRequest || resp.Error == nil || resp.Error.Code != CodeInvalidRequest {
+			t.Fatalf("expected -32600 for invalid id in %s, got hasResp=%v code=%d resp=%+v", raw, hasResp, code, resp)
+		}
+	}
+
+	// Omitted id remains a notification (no reply); "id": null peer error response is silently ignored
+	if _, hasResp, _ := srv.HandleHTTPPayload(context.Background(), []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)); hasResp {
+		t.Fatalf("expected omitted id notification to produce no reply")
+	}
+	if _, hasResp, _ := srv.HandleHTTPPayload(context.Background(), []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"peer parse err"}}`)); hasResp {
+		t.Fatalf("expected peer error response with id:null to be ignored")
+	}
+
+	// 2. songkey_manage_relation action=update via from_field + to_field + type selector
+	upRes := callToolJSONHelper(t, srv, 70, "songkey_manage_relation", map[string]any{
+		"action":     "update",
+		"from_field": "orders.user_id",
+		"to_field":   "users.id",
+		"type":       "FK",
+		"properties": map[string]string{"note": "selector-updated"},
+	})
+	if upRes.IsError || len(upRes.Content) == 0 || !strings.Contains(upRes.Content[0].Text, "selector-updated") {
+		t.Fatalf("expected selector-based relation update to succeed, got %+v", upRes)
+	}
+
+	// 3. songkey_graph_snapshot action=clear and mode=replace
+	exp := callToolJSONHelper(t, srv, 71, "songkey_graph_snapshot", map[string]any{"action": "export"})
+	var snap domain.GraphSnapshot
+	_ = json.Unmarshal([]byte(exp.Content[0].Text), &snap)
+	clr := callToolJSONHelper(t, srv, 72, "songkey_graph_snapshot", map[string]any{"action": "clear"})
+	if clr.IsError || !strings.Contains(clr.Content[0].Text, `"deleted_nodes"`) {
+		t.Fatalf("expected clear action to succeed, got %+v", clr)
+	}
+	rep := callToolJSONHelper(t, srv, 73, "songkey_graph_snapshot", map[string]any{
+		"action": "import",
+		"mode":   "replace",
+		"snapshot": map[string]any{
+			"nodes": []map[string]any{
+				{"id": 1, "label": "solo", "name": "id", "unique": true},
+			},
+			"relations": []any{},
+		},
+	})
+	if rep.IsError || !strings.Contains(rep.Content[0].Text, `"imported_nodes": 1`) {
+		t.Fatalf("expected replace import via MCP to succeed, got %+v", rep)
+	}
+
+	// 4. Prompt validation: empty comma-separated start_fields and invalid dialect/direction
+	emptyCSVResp, _, emptyCSVCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":74,"method":"prompts/get","params":{"name":"join_tables_sql","arguments":{"start_fields":" , ","end_fields":"orders.id"}}}`)
+	if emptyCSVCode != CodeInvalidParams || emptyCSVResp.Error == nil {
+		t.Fatalf("expected -32602 for empty comma-separated start_fields, got code=%d resp=%+v", emptyCSVCode, emptyCSVResp)
+	}
+	badDialectResp, _, badDialectCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":75,"method":"prompts/get","params":{"name":"join_tables_sql","arguments":{"start_fields":"users.id","end_fields":"orders.id","dialect":"oracle"}}}`)
+	if badDialectCode != CodeInvalidParams || badDialectResp.Error == nil {
+		t.Fatalf("expected -32602 for invalid dialect in prompt, got code=%d resp=%+v", badDialectCode, badDialectResp)
+	}
+	badDirResp, _, badDirCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":76,"method":"prompts/get","params":{"name":"analyze_column_change","arguments":{"field":"users.id","direction":"sideways"}}}`)
+	if badDirCode != CodeInvalidParams || badDirResp.Error == nil {
+		t.Fatalf("expected -32602 for invalid direction in prompt, got code=%d resp=%+v", badDirCode, badDirResp)
+	}
+}

@@ -12,12 +12,12 @@ songKey exposes native **MCP (spec `2025-03-26`)** over both **Streamable HTTP**
 | `songkey_query_path` | Read-only | `start_fields`, `end_fields`, `start_node`, `end_node`, `min`, `max`, `is_direct`, `join_type`, `dialect`, `limit` | Degree-validated shortest paths + combined & per-path SQL |
 | `songkey_generate_sql` | Read-only | Same selectors or `nodes`/`relations`, `join_type`, `dialect` | Synthesize `mysql`, `postgres`, or `ansi` JOIN SQL |
 | `songkey_impact_analysis` | Read-only | `field` (`table.column`) or `node_id`, `direction`, `max_depth`, `include_same_table` | Downstream/upstream/bidirectional dependency trace |
-| `songkey_import_ddl` | Idempotent | `ddl`, `import_foreign_keys`, `link_table_fields`, `infer_relations` | Offline parse `CREATE TABLE`, `ALTER TABLE ADD COLUMN / PK / UNIQUE / FK`, `CREATE [UNIQUE] INDEX`, `COMMENT ON COLUMN` |
-| `songkey_sync_rds` | Idempotent | `database`, `tables`, `import_foreign_keys`, `link_table_fields`, `infer_relations` | Sync MySQL/RDS metadata into graph store |
+| `songkey_import_ddl` | Idempotent | `ddl`, `import_foreign_keys`, `link_table_fields`, `infer_relations`, `clear_existing` | Offline parse `CREATE TABLE`, `ALTER TABLE ADD COLUMN / PK / UNIQUE / FK`, `CREATE [UNIQUE] INDEX`, `COMMENT ON COLUMN` (with optional `clear_existing` after parse succeeds) |
+| `songkey_sync_rds` | Idempotent | `database`, `tables`, `import_foreign_keys`, `link_table_fields`, `infer_relations`, `clear_existing` | Sync MySQL/RDS metadata into graph store (with optional `clear_existing` after metadata fetch succeeds) |
 | `songkey_inspect_rds` | Read-only | `database`, `tables` | List tables & inspect column metadata in active RDS DB |
 | `songkey_manage_node` | Mutating | `action` (`create`/`match`/`update`/`delete`), `id`, `field`, `label`, `name`, `unique`, `degree`, `properties`, `replace_properties` | Manage column vertices cleanly (enforcing `(label, name)` uniqueness; supports full property replacement on update) |
-| `songkey_manage_relation` | Mutating | `action` (`create`/`match`/`update`/`delete`), `id`, `ids`, `from_node_id`/`from_field`, `to_node_id`/`to_field`, `type`, `to_node_is_unique`, `bidirectional`, `properties`, `replace_properties` | Manage directed edges by node ID or `table.column` selector (supports full property replacement on update) |
-| `songkey_graph_snapshot` | Idempotent | `action` (`export`/`import`), `snapshot` | Export or idempotently import portable `GraphSnapshot` JSON |
+| `songkey_manage_relation` | Mutating | `action` (`create`/`match`/`update`/`delete`), `id`, `ids`, `from_node_id`/`from_field`, `to_node_id`/`to_field`, `type`, `to_node_is_unique`, `bidirectional`, `properties`, `replace_properties` | Manage directed edges by node ID or `table.column` selector (supports selector-based update & full property replacement) |
+| `songkey_graph_snapshot` | Idempotent | `action` (`export`/`import`/`clear`), `mode` (`merge`/`replace`), `snapshot` | Export, idempotently merge/atomically replace via `GraphSnapshot`, or clear the entire graph |
 
 ## MCP Resources (3)
 
@@ -33,7 +33,7 @@ songKey exposes native **MCP (spec `2025-03-26`)** over both **Streamable HTTP**
 |---|---|---|---|
 | `join_tables_sql` | `start_fields`, `end_fields` | `dialect`, `join_type` | Guided JOIN path discovery & composite-degree satisfaction |
 | `analyze_column_change` | `field` | `direction`, `max_depth` | Guided schema impact check before column changes |
-| `model_schema_from_ddl` | `ddl` | `infer_relations` | Guided DDL ingestion + graph verification |
+| `model_schema_from_ddl` | `ddl` | `infer_relations`, `clear_existing` | Guided DDL ingestion + graph verification |
 
 ---
 

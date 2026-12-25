@@ -104,6 +104,11 @@ func SyncRDSToGraphWithStore(ctx context.Context, rdsStore dao.RDSStore, graphSt
 			return nil, fmt.Errorf("fetch foreign keys: %w", err)
 		}
 	}
+	if req.ClearExisting {
+		if err := graphStore.ClearGraph(ctx); err != nil {
+			return nil, fmt.Errorf("clear graph before RDS sync: %w", err)
+		}
+	}
 
 	return syncSchemaToGraph(ctx, graphStore, rdsStore.CurrentDB(), tableInputs, fks, importFK, linkTable, req.InferRelations)
 }
@@ -391,7 +396,7 @@ func syncSchemaToGraph(
 					continue
 				}
 				prefix := strings.TrimSuffix(f.Field, "_id")
-				targetTable := resolveTargetTable(prefix, tableSet)
+				targetTable, matchedPrefix := resolveTargetTable(prefix, tableSet)
 				if targetTable == "" || targetTable == table {
 					continue
 				}
@@ -399,7 +404,7 @@ func syncSchemaToGraph(
 				if !okSrc {
 					continue
 				}
-				dst, okDst := resolveInferTarget(targetTable, prefix)
+				dst, okDst := resolveInferTarget(targetTable, matchedPrefix)
 				if !okDst {
 					continue
 				}
@@ -421,7 +426,7 @@ func syncSchemaToGraph(
 					continue
 				}
 				prefix := strings.TrimSuffix(col, "_id")
-				targetTable := resolveTargetTable(prefix, batchTableSet)
+				targetTable, matchedPrefix := resolveTargetTable(prefix, batchTableSet)
 				if targetTable == "" || targetTable == nd.Label {
 					continue
 				}
@@ -429,7 +434,7 @@ func syncSchemaToGraph(
 				if !okSrc {
 					continue
 				}
-				dst, okDst := resolveInferTarget(targetTable, prefix)
+				dst, okDst := resolveInferTarget(targetTable, matchedPrefix)
 				if !okDst {
 					continue
 				}
@@ -450,19 +455,36 @@ func syncSchemaToGraph(
 	}, nil
 }
 
-func resolveTargetTable(prefix string, tableSet map[string]bool) string {
-	candidates := []string{
-		prefix,
-		prefix + "s",
-		prefix + "es",
+func resolveTargetTable(prefix string, tableSet map[string]bool) (string, string) {
+	matchPrefix := func(p string) string {
+		candidates := []string{
+			p,
+			p + "s",
+			p + "es",
+		}
+		if strings.HasSuffix(p, "y") && len(p) > 1 {
+			candidates = append(candidates, strings.TrimSuffix(p, "y")+"ies")
+		}
+		for _, cand := range candidates {
+			if tableSet[cand] {
+				return cand
+			}
+		}
+		return ""
 	}
-	if strings.HasSuffix(prefix, "y") && len(prefix) > 1 {
-		candidates = append(candidates, strings.TrimSuffix(prefix, "y")+"ies")
+	if tbl := matchPrefix(prefix); tbl != "" {
+		return tbl, prefix
 	}
-	for _, cand := range candidates {
-		if tableSet[cand] {
-			return cand
+	sub := prefix
+	for {
+		idx := strings.IndexByte(sub, '_')
+		if idx <= 0 || idx+1 >= len(sub) {
+			break
+		}
+		sub = sub[idx+1:]
+		if tbl := matchPrefix(sub); tbl != "" {
+			return tbl, sub
 		}
 	}
-	return ""
+	return "", ""
 }

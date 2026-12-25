@@ -66,9 +66,13 @@
     return out;
   }
 
+  function nodeFieldName(n) {
+    return (n && (n.name || (n.properties && n.properties.name))) || "";
+  }
+
   function nodeDisplay(n) {
     if (!n) return "";
-    const name = n.name || (n.properties && n.properties.name) || `node_${n.id}`;
+    const name = nodeFieldName(n) || `node_${n.id}`;
     return `${n.label}.${name} (#${n.id})`;
   }
 
@@ -107,14 +111,18 @@
       state.nodes = g.Nodes || [];
       state.relations = g.Relations || [];
 
-      const validNodeIds = new Set(state.nodes.map((n) => n.id));
-      state.startIds = state.startIds.filter((id) => validNodeIds.has(id));
-      state.endIds = state.endIds.filter((id) => validNodeIds.has(id));
+      const nodeById = new Map(state.nodes.map((n) => [n.id, n]));
+      state.startIds = state.startIds.filter((id) => nodeById.has(id));
+      state.endIds = state.endIds.filter((id) => nodeById.has(id));
       if (state.lastQueryResult) {
         const resultNodes = state.lastQueryResult.Nodes || [];
-        const hasMissingResultNode = resultNodes.some((n) => !validNodeIds.has(n.id));
+        const isStaleNode = (n) => {
+          const live = nodeById.get(n.id);
+          return !live || live.label !== n.label || nodeFieldName(live) !== nodeFieldName(n);
+        };
+        const hasMissingResultNode = resultNodes.some(isStaleNode);
         const hasMissingPathNode = (state.lastQueryResult.paths || []).some((p) =>
-          (p.nodes || []).some((n) => !validNodeIds.has(n.id))
+          (p.nodes || []).some(isStaleNode)
         );
         if (hasMissingResultNode || hasMissingPathNode) {
           resetQueryOutput();
@@ -195,7 +203,11 @@
         opt.textContent = nodeDisplay(n);
         el.appendChild(opt);
       }
-      if (prev) el.value = prev;
+      if (prev && Array.from(el.options).some((o) => o.value === prev)) {
+        el.value = prev;
+      } else {
+        el.value = "";
+      }
     };
 
     fillSelect($("select-add-start"), "+ 从下拉选择添加起点字段...");
@@ -262,19 +274,23 @@
   }
 
   function addStartId(id) {
-    if (!state.startIds.includes(id)) {
-      state.startIds.push(id);
-      renderChips();
-      syncHighlights();
+    if (state.startIds.includes(id)) {
+      return false;
     }
+    state.startIds.push(id);
+    renderChips();
+    syncHighlights();
+    return true;
   }
 
   function addEndId(id) {
-    if (!state.endIds.includes(id)) {
-      state.endIds.push(id);
-      renderChips();
-      syncHighlights();
+    if (state.endIds.includes(id)) {
+      return false;
     }
+    state.endIds.push(id);
+    renderChips();
+    syncHighlights();
+    return true;
   }
 
   async function runQueryPath() {
@@ -663,6 +679,23 @@
     };
 
     $("btn-import-graph").onclick = () => $("import-file-input").click();
+    $("btn-clear-graph").onclick = async () => {
+      if (!window.confirm("确定要清空当前图谱中的全部节点和关系吗？此操作不可撤销。")) {
+        return;
+      }
+      try {
+        const res = await api("/clearGraph", "POST", {});
+        const r = (res.attach && res.attach.result) || {};
+        state.startIds = [];
+        state.endIds = [];
+        resetQueryOutput();
+        clearInspector();
+        await loadGraph(true);
+        showToast(`图谱已清空：删除节点 ${r.deleted_nodes || 0} 个，关系 ${r.deleted_relations || 0} 条`);
+      } catch (err) {
+        showToast("清空图谱失败: " + err.message, true);
+      }
+    };
     $("import-file-input").onchange = async (e) => {
       const file = e.target.files && e.target.files[0];
       e.target.value = "";
@@ -672,6 +705,12 @@
         const payload = JSON.parse(text);
         const res = await api("/importGraph", "POST", payload);
         const r = (res.attach && res.attach.result) || {};
+        if (payload && String(payload.mode || "").toLowerCase() === "replace") {
+          state.startIds = [];
+          state.endIds = [];
+          resetQueryOutput();
+          clearInspector();
+        }
         showToast(`导入成功：节点 ${r.imported_nodes || 0} 个，关系 ${r.imported_relations || 0} 条`);
         await loadGraph(true);
       } catch (err) {
@@ -813,10 +852,16 @@
 
     // Inspector quick actions & forms
     $("btn-insp-add-start").onclick = () => {
-      if (state.selectedNode) addStartId(state.selectedNode.id);
+      if (state.selectedNode) {
+        const added = addStartId(state.selectedNode.id);
+        if (!added) showToast("该字段已在起点列表中");
+      }
     };
     $("btn-insp-add-end").onclick = () => {
-      if (state.selectedNode) addEndId(state.selectedNode.id);
+      if (state.selectedNode) {
+        const added = addEndId(state.selectedNode.id);
+        if (!added) showToast("该字段已在终点列表中");
+      }
     };
     $("btn-insp-rel-from").onclick = () => {
       if (state.selectedNode) {
@@ -991,11 +1036,18 @@
           import_foreign_keys: $("sync-opt-fk").checked,
           link_table_fields: $("sync-opt-intra").checked,
           infer_relations: $("sync-opt-infer").checked,
+          clear_existing: $("sync-opt-clear").checked,
         });
         const r = (res.attach && res.attach.result) || {};
         const box = $("sync-result-box");
         box.style.display = "block";
         box.textContent = `同步成功 (${r.database})：表 ${(r.synced_tables || []).length} 张，节点 ${r.node_count} 个，关系 ${r.relation_count} 条`;
+        if ($("sync-opt-clear").checked) {
+          state.startIds = [];
+          state.endIds = [];
+          resetQueryOutput();
+          clearInspector();
+        }
         showToast("RDS 元数据已同步至图谱");
         await loadGraph(true);
       } catch (err) {
@@ -1040,11 +1092,18 @@
           import_foreign_keys: $("ddl-opt-fk").checked,
           link_table_fields: $("ddl-opt-intra").checked,
           infer_relations: $("ddl-opt-infer").checked,
+          clear_existing: $("ddl-opt-clear").checked,
         });
         const r = (res.attach && res.attach.result) || {};
         const box = $("ddl-result-box");
         box.style.display = "block";
         box.textContent = `DDL 导入成功：表 ${(r.synced_tables || []).length} 张 (${(r.synced_tables || []).join(", ")})，节点 ${r.node_count} 个，关系 ${r.relation_count} 条`;
+        if ($("ddl-opt-clear").checked) {
+          state.startIds = [];
+          state.endIds = [];
+          resetQueryOutput();
+          clearInspector();
+        }
         showToast("DDL 解析并导入成功");
         await loadGraph(true);
       } catch (err) {
@@ -1060,11 +1119,11 @@
       onClearSelection: clearInspector,
       onQuickEndpoint: (node, evt) => {
         if ((evt && evt.shiftKey) || (state.startIds.length === 0 && !state.startIds.includes(node.id))) {
-          addStartId(node.id);
-          showToast("已添加起点: " + nodeDisplay(node));
+          const added = addStartId(node.id);
+          showToast((added ? "已添加起点: " : "该字段已在起点中: ") + nodeDisplay(node));
         } else {
-          addEndId(node.id);
-          showToast("已添加终点: " + nodeDisplay(node));
+          const added = addEndId(node.id);
+          showToast((added ? "已添加终点: " : "该字段已在终点中: ") + nodeDisplay(node));
         }
       },
     });

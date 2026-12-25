@@ -58,9 +58,22 @@ func (h *Handler) ImportGraph(ctx context.Context, c *app.RequestContext) {
 		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "传参错误，解析快照失败: "+err.Error())
 		return
 	}
+	if strings.TrimSpace(snap.Mode) == "" {
+		snap.Mode = strings.TrimSpace(c.Query("mode"))
+	}
 	res, err := services.ImportGraphWithStore(ctx, h.Graph, &snap)
 	if err != nil {
 		log.Println("ImportGraph-err:", err)
+		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
+		return
+	}
+	respondOK(c, "success", utils.H{"result": res})
+}
+
+func (h *Handler) ClearGraph(ctx context.Context, c *app.RequestContext) {
+	res, err := services.ClearGraphWithStore(ctx, h.Graph)
+	if err != nil {
+		log.Println("ClearGraph-err:", err)
 		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
 		return
 	}

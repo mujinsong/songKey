@@ -494,3 +494,62 @@ func TestMCPStreamableHTTPEndpoints(t *testing.T) {
 		t.Fatalf("expected MCP CORS headers, got %q", allowHdrs)
 	}
 }
+
+func TestClearGraphAndReplaceImportHTTPEndpoints(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(&Dependencies{
+		Config: &config.Config{StorageMode: config.StorageModeMemory, ServerAddr: ":0"},
+		Graph:  mem,
+		RDS:    mem,
+	})
+
+	// 1. Replace graph via ?mode=replace query param
+	code, repBody := performJSON(t, srv, http.MethodPost, "/importGraph?mode=replace", map[string]any{
+		"nodes": []map[string]any{
+			{"id": 1, "label": "docs", "name": "id", "unique": true},
+			{"id": 2, "label": "docs", "name": "title"},
+		},
+		"relations": []map[string]any{
+			{"from_node": map[string]any{"id": 1}, "to_node": map[string]any{"id": 2}, "type": "SAME_TABLE"},
+		},
+	})
+	if code != http.StatusOK || repBody["status_code"] != float64(200) {
+		t.Fatalf("POST /importGraph?mode=replace failed: code=%d body=%+v", code, repBody)
+	}
+	_, gAfterRep := performJSON(t, srv, http.MethodGet, "/graph", nil)
+	repNodes := gAfterRep["attach"].(map[string]any)["result"].(map[string]any)["Nodes"].([]any)
+	if len(repNodes) != 2 {
+		t.Fatalf("expected 2 nodes after replace import, got %d", len(repNodes))
+	}
+
+	// 2. Clear graph via POST /clearGraph
+	code, clrBody := performJSON(t, srv, http.MethodPost, "/clearGraph", map[string]any{})
+	if code != http.StatusOK || clrBody["status_code"] != float64(200) {
+		t.Fatalf("POST /clearGraph failed: code=%d body=%+v", code, clrBody)
+	}
+	clrRes := clrBody["attach"].(map[string]any)["result"].(map[string]any)
+	if clrRes["deleted_nodes"] != float64(2) || clrRes["deleted_relations"] != float64(1) {
+		t.Fatalf("unexpected /clearGraph counts: %+v", clrRes)
+	}
+	_, gAfterClear := performJSON(t, srv, http.MethodGet, "/graph", nil)
+	clrNodes := gAfterClear["attach"].(map[string]any)["result"].(map[string]any)["Nodes"].([]any)
+	if len(clrNodes) != 0 {
+		t.Fatalf("expected 0 nodes after /clearGraph, got %d", len(clrNodes))
+	}
+
+	// 3. Create relation by (label, name) without numeric IDs
+	mem2 := memory.NewMemoryStore()
+	srv2 := NewServer(&Dependencies{
+		Config: &config.Config{StorageMode: config.StorageModeMemory, ServerAddr: ":0"},
+		Graph:  mem2,
+		RDS:    mem2,
+	})
+	code, lnkBody := performJSON(t, srv2, http.MethodPost, "/createRelation", map[string]any{
+		"from_node": map[string]any{"label": "orders", "name": "order_no"},
+		"to_node":   map[string]any{"label": "users", "name": "email"},
+		"type":      "CUSTOM_LINK",
+	})
+	if code != http.StatusOK || lnkBody["status_code"] != float64(200) {
+		t.Fatalf("POST /createRelation by (label, name) failed: code=%d body=%+v", code, lnkBody)
+	}
+}

@@ -161,14 +161,28 @@ func marshalError(id *json.RawMessage, code int, msg string, data any) []byte {
 	return out
 }
 
+func parseRequestID(raw json.RawMessage) (idPtr *json.RawMessage, omitted bool, valid bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, true, true
+	}
+	c := trimmed[0]
+	if c == '"' || c == '-' || (c >= '0' && c <= '9') {
+		cp := json.RawMessage(append([]byte(nil), trimmed...))
+		return &cp, false, true
+	}
+	return nil, false, false
+}
+
 func (s *Server) handleSingle(ctx context.Context, raw json.RawMessage) (resp any, send bool, errCode int) {
 	var req JSONRPCRequest
+	var respID *json.RawMessage
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[mcp] recovered panic: %v", r)
 			resp = rpcErrorWire{
 				JSONRPC: JSONRPCVersion,
-				ID:      req.ID,
+				ID:      respID,
 				Error:   &JSONRPCError{Code: CodeInternalError, Message: fmt.Sprintf("internal error: %v", r)},
 			}
 			send = true
@@ -193,36 +207,48 @@ func (s *Server) handleSingle(ctx context.Context, raw json.RawMessage) (resp an
 		}, true, CodeInvalidRequest
 	}
 
+	idPtr, idOmitted, idValid := parseRequestID(req.ID)
+	if idValid && !idOmitted {
+		respID = idPtr
+	}
+
 	// JSON-RPC responses sent by a peer/client (e.g. bidirectional stdio) must not trigger an error response.
-	if req.JSONRPC == JSONRPCVersion && req.ID != nil && strings.TrimSpace(req.Method) == "" && (len(bytes.TrimSpace(req.Result)) > 0 || req.Error != nil) {
+	if req.JSONRPC == JSONRPCVersion && !idOmitted && strings.TrimSpace(req.Method) == "" && (len(bytes.TrimSpace(req.Result)) > 0 || req.Error != nil) {
 		return nil, false, 0
 	}
 
 	if req.JSONRPC != JSONRPCVersion || strings.TrimSpace(req.Method) == "" {
 		return rpcErrorWire{
 			JSONRPC: JSONRPCVersion,
-			ID:      req.ID,
+			ID:      respID,
 			Error:   &JSONRPCError{Code: CodeInvalidRequest, Message: "jsonrpc='2.0' and non-empty method are required"},
 		}, true, CodeInvalidRequest
 	}
 
-	// JSON-RPC notifications (ID == nil) must never produce a response.
-	if req.ID == nil {
+	// JSON-RPC notifications (ID omitted) must never produce a response.
+	if idOmitted {
 		return nil, false, 0
+	}
+	if !idValid {
+		return rpcErrorWire{
+			JSONRPC: JSONRPCVersion,
+			ID:      nil,
+			Error:   &JSONRPCError{Code: CodeInvalidRequest, Message: "request id must be a string or number"},
+		}, true, CodeInvalidRequest
 	}
 
 	switch req.Method {
 	case "initialize":
 		res := s.handleInitialize(req.Params)
-		return rpcSuccessWire{JSONRPC: JSONRPCVersion, ID: req.ID, Result: res}, true, 0
+		return rpcSuccessWire{JSONRPC: JSONRPCVersion, ID: respID, Result: res}, true, 0
 
 	case "ping":
-		return rpcSuccessWire{JSONRPC: JSONRPCVersion, ID: req.ID, Result: map[string]any{}}, true, 0
+		return rpcSuccessWire{JSONRPC: JSONRPCVersion, ID: respID, Result: map[string]any{}}, true, 0
 
 	case "tools/list":
 		return rpcSuccessWire{
 			JSONRPC: JSONRPCVersion,
-			ID:      req.ID,
+			ID:      respID,
 			Result:  map[string]any{"tools": s.listTools()},
 		}, true, 0
 
@@ -235,7 +261,7 @@ func (s *Server) handleSingle(ctx context.Context, raw json.RawMessage) (resp an
 			if err := json.Unmarshal(req.Params, &params); err != nil {
 				return rpcErrorWire{
 					JSONRPC: JSONRPCVersion,
-					ID:      req.ID,
+					ID:      respID,
 					Error:   &JSONRPCError{Code: CodeInvalidParams, Message: "invalid tools/call params: " + err.Error()},
 				}, true, CodeInvalidParams
 			}
@@ -243,20 +269,20 @@ func (s *Server) handleSingle(ctx context.Context, raw json.RawMessage) (resp an
 		if strings.TrimSpace(params.Name) == "" {
 			return rpcErrorWire{
 				JSONRPC: JSONRPCVersion,
-				ID:      req.ID,
+				ID:      respID,
 				Error:   &JSONRPCError{Code: CodeInvalidParams, Message: "tool name is required"},
 			}, true, CodeInvalidParams
 		}
 		toolRes, rpcErr := s.callTool(ctx, params.Name, params.Arguments)
 		if rpcErr != nil {
-			return rpcErrorWire{JSONRPC: JSONRPCVersion, ID: req.ID, Error: rpcErr}, true, rpcErr.Code
+			return rpcErrorWire{JSONRPC: JSONRPCVersion, ID: respID, Error: rpcErr}, true, rpcErr.Code
 		}
-		return rpcSuccessWire{JSONRPC: JSONRPCVersion, ID: req.ID, Result: toolRes}, true, 0
+		return rpcSuccessWire{JSONRPC: JSONRPCVersion, ID: respID, Result: toolRes}, true, 0
 
 	case "resources/list":
 		return rpcSuccessWire{
 			JSONRPC: JSONRPCVersion,
-			ID:      req.ID,
+			ID:      respID,
 			Result:  map[string]any{"resources": s.listResources()},
 		}, true, 0
 
@@ -268,7 +294,7 @@ func (s *Server) handleSingle(ctx context.Context, raw json.RawMessage) (resp an
 			if err := json.Unmarshal(req.Params, &params); err != nil {
 				return rpcErrorWire{
 					JSONRPC: JSONRPCVersion,
-					ID:      req.ID,
+					ID:      respID,
 					Error:   &JSONRPCError{Code: CodeInvalidParams, Message: "invalid resources/read params: " + err.Error()},
 				}, true, CodeInvalidParams
 			}
@@ -276,24 +302,24 @@ func (s *Server) handleSingle(ctx context.Context, raw json.RawMessage) (resp an
 		if strings.TrimSpace(params.URI) == "" {
 			return rpcErrorWire{
 				JSONRPC: JSONRPCVersion,
-				ID:      req.ID,
+				ID:      respID,
 				Error:   &JSONRPCError{Code: CodeInvalidParams, Message: "resource uri is required"},
 			}, true, CodeInvalidParams
 		}
 		contents, rpcErr := s.readResource(ctx, params.URI)
 		if rpcErr != nil {
-			return rpcErrorWire{JSONRPC: JSONRPCVersion, ID: req.ID, Error: rpcErr}, true, rpcErr.Code
+			return rpcErrorWire{JSONRPC: JSONRPCVersion, ID: respID, Error: rpcErr}, true, rpcErr.Code
 		}
 		return rpcSuccessWire{
 			JSONRPC: JSONRPCVersion,
-			ID:      req.ID,
+			ID:      respID,
 			Result:  map[string]any{"contents": contents},
 		}, true, 0
 
 	case "prompts/list":
 		return rpcSuccessWire{
 			JSONRPC: JSONRPCVersion,
-			ID:      req.ID,
+			ID:      respID,
 			Result:  map[string]any{"prompts": s.listPrompts()},
 		}, true, 0
 
@@ -306,7 +332,7 @@ func (s *Server) handleSingle(ctx context.Context, raw json.RawMessage) (resp an
 			if err := json.Unmarshal(req.Params, &params); err != nil {
 				return rpcErrorWire{
 					JSONRPC: JSONRPCVersion,
-					ID:      req.ID,
+					ID:      respID,
 					Error:   &JSONRPCError{Code: CodeInvalidParams, Message: "invalid prompts/get params: " + err.Error()},
 				}, true, CodeInvalidParams
 			}
@@ -314,20 +340,20 @@ func (s *Server) handleSingle(ctx context.Context, raw json.RawMessage) (resp an
 		if strings.TrimSpace(params.Name) == "" {
 			return rpcErrorWire{
 				JSONRPC: JSONRPCVersion,
-				ID:      req.ID,
+				ID:      respID,
 				Error:   &JSONRPCError{Code: CodeInvalidParams, Message: "prompt name is required"},
 			}, true, CodeInvalidParams
 		}
 		promptRes, rpcErr := s.getPrompt(params.Name, params.Arguments)
 		if rpcErr != nil {
-			return rpcErrorWire{JSONRPC: JSONRPCVersion, ID: req.ID, Error: rpcErr}, true, rpcErr.Code
+			return rpcErrorWire{JSONRPC: JSONRPCVersion, ID: respID, Error: rpcErr}, true, rpcErr.Code
 		}
-		return rpcSuccessWire{JSONRPC: JSONRPCVersion, ID: req.ID, Result: promptRes}, true, 0
+		return rpcSuccessWire{JSONRPC: JSONRPCVersion, ID: respID, Result: promptRes}, true, 0
 
 	default:
 		return rpcErrorWire{
 			JSONRPC: JSONRPCVersion,
-			ID:      req.ID,
+			ID:      respID,
 			Error:   &JSONRPCError{Code: CodeMethodNotFound, Message: fmt.Sprintf("method not found: %s", req.Method)},
 		}, true, CodeMethodNotFound
 	}

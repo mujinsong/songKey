@@ -159,6 +159,8 @@ def cmd_import_ddl(args):
         "link_table_fields": not args.no_same_table,
         "infer_relations": bool(args.infer),
     }
+    if args.replace:
+        payload["clear_existing"] = True
     res = request_json(args.url, "POST", "/importDdl", payload)
     print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
 
@@ -178,14 +180,15 @@ def cmd_query_path(args):
         "join_type": args.join,
         "dialect": args.dialect,
     }
+    if args.limit and args.limit > 0:
+        payload["limit"] = args.limit
     res = request_json(args.url, "POST", "/queryPath", payload)
     result = (res.get("attach") or {}).get("result", {})
     if args.sql_only:
         sql_obj = result.get("sql") or {}
         sql_text = sql_obj.get("sql", "")
-        if not sql_text:
-            for warn in sql_obj.get("warnings") or []:
-                print(f"warning: {warn}", file=sys.stderr)
+        for warn in sql_obj.get("warnings") or []:
+            print(f"warning: {warn}", file=sys.stderr)
         print(sql_text)
         return
     print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -211,12 +214,19 @@ def cmd_sync_rds(args):
         "link_table_fields": not args.no_same_table,
         "infer_relations": bool(args.infer),
     }
+    if args.replace:
+        payload["clear_existing"] = True
     res = request_json(args.url, "POST", "/syncRdsToGraph", payload)
     print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
 
 
 def cmd_export(args):
     res = request_json(args.url, "GET", "/exportGraph")
+    print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
+
+
+def cmd_clear_graph(args):
+    res = request_json(args.url, "POST", "/clearGraph", {})
     print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
 
 
@@ -231,8 +241,47 @@ def cmd_import_graph(args):
         raise RuntimeError("empty snapshot JSON input; pass --file PATH or pipe JSON via stdin")
 
     payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise RuntimeError("snapshot JSON must be a JSON object")
+    if args.replace:
+        payload["mode"] = "replace"
     res = request_json(args.url, "POST", "/importGraph", payload)
     print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
+
+
+def _split_field_arg(raw, flag_name):
+    parts = [p.strip() for p in (raw or "").split(".")]
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise RuntimeError(f"{flag_name} must be formatted as table.column (got {raw!r})")
+    return parts[0], parts[1]
+
+
+def cmd_link(args):
+    ft, fc = _split_field_arg(args.from_field, "--from")
+    tt, tc = _split_field_arg(args.to_field, "--to")
+    fwd = request_json(args.url, "POST", "/createRelation", {
+        "from_node": {"label": ft, "name": fc},
+        "to_node": {"label": tt, "name": tc},
+        "type": args.type,
+    })
+    fwd_res = (fwd.get("attach") or {}).get("result", {})
+    if args.bidirectional and (ft, fc) != (tt, tc):
+        rev = request_json(args.url, "POST", "/createRelation", {
+            "from_node": {"label": tt, "name": tc},
+            "to_node": {"label": ft, "name": fc},
+            "type": args.type,
+        })
+        rev_res = (rev.get("attach") or {}).get("result", {})
+        nodes_by_id = {}
+        for n in (fwd_res.get("Nodes") or []) + (rev_res.get("Nodes") or []):
+            nodes_by_id[n.get("id")] = n
+        combined = {
+            "Nodes": list(nodes_by_id.values()),
+            "Relations": (fwd_res.get("Relations") or []) + (rev_res.get("Relations") or []),
+        }
+        print(json.dumps(combined, ensure_ascii=False, indent=2))
+        return
+    print(json.dumps(fwd_res, ensure_ascii=False, indent=2))
 
 
 def build_parser():
@@ -258,6 +307,7 @@ def build_parser():
     p_ddl.add_argument("--infer", action="store_true", help="Infer logical *_id foreign keys")
     p_ddl.add_argument("--no-fk", action="store_true", help="Skip declared FOREIGN KEY edges")
     p_ddl.add_argument("--no-same-table", action="store_true", help="Skip intra-table SAME_TABLE edges")
+    p_ddl.add_argument("--replace", action="store_true", help="Clear existing graph after parsing DDL, before importing")
     p_ddl.set_defaults(func=cmd_import_ddl)
 
     p_qp = sub.add_parser("query-path", parents=[common], help="Find degree-validated paths and synthesize SQL")
@@ -268,6 +318,7 @@ def build_parser():
     p_qp.add_argument("--min", type=int, default=1, help="Min hops")
     p_qp.add_argument("--max", type=int, default=8, help="Max hops (<= 15)")
     p_qp.add_argument("--direct", action="store_true", help="Restrict to direct 1-hop edges")
+    p_qp.add_argument("--limit", type=int, default=0, help="Max candidate paths (1..1000)")
     p_qp.add_argument("--sql-only", action="store_true", help="Print only synthesized SQL text")
     p_qp.set_defaults(func=cmd_query_path)
 
@@ -284,14 +335,26 @@ def build_parser():
     p_sync.add_argument("--infer", action="store_true", help="Infer logical *_id foreign keys")
     p_sync.add_argument("--no-fk", action="store_true", help="Skip declared FK edges")
     p_sync.add_argument("--no-same-table", action="store_true", help="Skip SAME_TABLE edges")
+    p_sync.add_argument("--replace", action="store_true", help="Clear existing graph after fetching metadata, before syncing")
     p_sync.set_defaults(func=cmd_sync_rds)
 
     p_exp = sub.add_parser("export", parents=[common], help="Export GraphSnapshot JSON")
     p_exp.set_defaults(func=cmd_export)
 
+    p_clear = sub.add_parser("clear-graph", parents=[common], help="Clear all nodes and relations from the graph")
+    p_clear.set_defaults(func=cmd_clear_graph)
+
     p_imp_g = sub.add_parser("import-graph", parents=[common], help="Import GraphSnapshot JSON")
     p_imp_g.add_argument("--file", default="", help="Path to GraphSnapshot JSON file (reads stdin if omitted or '-')")
+    p_imp_g.add_argument("--replace", action="store_true", help="Clear existing graph before importing snapshot")
     p_imp_g.set_defaults(func=cmd_import_graph)
+
+    p_link = sub.add_parser("link", parents=[common], help="Create a relation between two table.column fields")
+    p_link.add_argument("--from", dest="from_field", required=True, help="Start column formatted as table.column")
+    p_link.add_argument("--to", dest="to_field", required=True, help="Target column formatted as table.column")
+    p_link.add_argument("--type", default="FK", help="Relationship type (default: FK)")
+    p_link.add_argument("--bidirectional", action="store_true", help="Also create the reverse directed edge")
+    p_link.set_defaults(func=cmd_link)
 
     return parser
 

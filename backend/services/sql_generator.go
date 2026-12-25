@@ -112,8 +112,19 @@ func SelectMinimalCoveringPaths(startIDs []int64, paths []domain.PathDetail) []d
 				nd.Normalize()
 				selectedNodes[nd.Id] = nd
 			}
-			for _, rel := range p.Relations {
-				if rel.FromNode == nil || rel.ToNode == nil {
+			for idx, rel := range p.Relations {
+				var fromID, toID int64 = -1, -1
+				if rel.FromNode != nil {
+					fromID = rel.FromNode.Id
+				} else if idx < len(p.Nodes) {
+					fromID = p.Nodes[idx].Id
+				}
+				if rel.ToNode != nil {
+					toID = rel.ToNode.Id
+				} else if idx+1 < len(p.Nodes) {
+					toID = p.Nodes[idx+1].Id
+				}
+				if fromID < 0 || toID < 0 {
 					continue
 				}
 				k := edgeKey(rel)
@@ -121,7 +132,7 @@ func SelectMinimalCoveringPaths(startIDs []int64, paths []domain.PathDetail) []d
 					continue
 				}
 				seenEdges[k] = true
-				inCount[rel.ToNode.Id]++
+				inCount[toID]++
 			}
 		}
 
@@ -394,15 +405,92 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 
 	// Fallback if Paths was empty but Nodes/Relations were provided directly
 	if len(pathsForSQL) == 0 {
-		for _, n := range res.Nodes {
-			tbl := n.Label
-			if tbl == "" {
-				tbl = fmt.Sprintf("node_%d", n.Id)
+		outRels := make(map[int64][]domain.Relation)
+		for _, rel := range res.Relations {
+			if rel.FromNode == nil || rel.ToNode == nil {
+				continue
 			}
-			key := tbl + "#0"
-			registerInstance(key, tbl)
-			nodeInstanceKey[n.Id] = key
+			outRels[rel.FromNode.Id] = append(outRels[rel.FromNode.Id], rel)
 		}
+		tableNextOcc := make(map[string]int)
+		tableOf := func(n domain.Node) string {
+			if n.Label != "" {
+				return n.Label
+			}
+			return fmt.Sprintf("node_%d", n.Id)
+		}
+		seedNode := func(id int64, markStart bool) bool {
+			nd, ok := nodeMap[id]
+			if !ok || nodeInstanceKey[id] != "" {
+				return false
+			}
+			tbl := tableOf(nd)
+			key := tbl + "#0"
+			if tableNextOcc[tbl] == 0 {
+				tableNextOcc[tbl] = 1
+			}
+			registerInstance(key, tbl)
+			nodeInstanceKey[id] = key
+			if markStart {
+				startInstanceKey[id] = key
+			}
+			return true
+		}
+
+		q := make([]int64, 0, len(res.Nodes))
+		drainQueue := func() {
+			for len(q) > 0 {
+				currID := q[0]
+				q = q[1:]
+				currKey := nodeInstanceKey[currID]
+				currTbl := instanceTable[currKey]
+				for _, rel := range outRels[currID] {
+					toID := rel.ToNode.Id
+					if toID == currID || nodeInstanceKey[toID] != "" {
+						continue
+					}
+					tn, okT := nodeMap[toID]
+					if !okT {
+						tn = *rel.ToNode
+						tn.Normalize()
+						nodeMap[toID] = tn
+					}
+					toTbl := tableOf(tn)
+					var toKey string
+					if toTbl == currTbl {
+						if rel.Type == "SAME_TABLE" || rel.Type == "" {
+							toKey = currKey
+						} else {
+							occ := tableNextOcc[toTbl]
+							tableNextOcc[toTbl] = occ + 1
+							toKey = fmt.Sprintf("%s#%d", toTbl, occ)
+						}
+					} else {
+						toKey = toTbl + "#0"
+						if tableNextOcc[toTbl] == 0 {
+							tableNextOcc[toTbl] = 1
+						}
+					}
+					registerInstance(toKey, toTbl)
+					nodeInstanceKey[toID] = toKey
+					q = append(q, toID)
+				}
+			}
+		}
+
+		for _, sid := range startIDs {
+			if seedNode(sid, true) {
+				q = append(q, sid)
+			}
+		}
+		drainQueue()
+		for _, n := range res.Nodes {
+			if seedNode(n.Id, false) {
+				q = append(q, n.Id)
+				drainQueue()
+			}
+		}
+
 		for _, rel := range res.Relations {
 			if rel.FromNode == nil || rel.ToNode == nil {
 				continue
@@ -419,6 +507,16 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 			toKey := nodeInstanceKey[tn.Id]
 			if fromKey == "" || toKey == "" {
 				continue
+			}
+			if fn.Id == tn.Id && rel.Type != "SAME_TABLE" && rel.Type != "" {
+				tbl := instanceTable[fromKey]
+				occ := tableNextOcc[tbl]
+				tableNextOcc[tbl] = occ + 1
+				toKey = fmt.Sprintf("%s#%d", tbl, occ)
+				registerInstance(toKey, tbl)
+				if len(endSet) == 0 || endSet[tn.Id] {
+					addEndTarget(tn, toKey)
+				}
 			}
 			fromCol := fn.DisplayName()
 			toCol := tn.DisplayName()
@@ -630,6 +728,9 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 			continue
 		}
 		whereSeen[exprLHS] = true
+		if joinKind == "LEFT" && key != rootKey {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("起点字段 %s.%s 位于 LEFT JOIN 表 (%s) 的 WHERE 条件中，执行时将过滤空值（等价于 INNER JOIN 语义）", instanceTable[key], col, alias))
+		}
 		placeholder := "?"
 		if sqlDialect == "postgres" {
 			paramIdx++

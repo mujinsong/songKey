@@ -71,6 +71,7 @@ func RegisterRoutes(r *server.Hertz, deps *Dependencies) {
 	r.GET("/graph", h.GetGraph)
 	r.GET("/exportGraph", h.ExportGraph)
 	r.POST("/importGraph", h.ImportGraph)
+	r.POST("/clearGraph", h.ClearGraph)
 
 	// Node routes
 	r.POST("/createNode", h.CreateNode)

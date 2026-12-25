@@ -271,6 +271,7 @@ type SyncRDSRequest struct {
 	ImportForeignKeys *bool    `json:"import_foreign_keys,omitempty"`
 	LinkTableFields   *bool    `json:"link_table_fields,omitempty"`
 	InferRelations    bool     `json:"infer_relations"`
+	ClearExisting     bool     `json:"clear_existing,omitempty"`
 }
 
 // SyncRDSResult summarizes nodes and edges synced from RDS metadata.
@@ -294,6 +295,7 @@ type GenerateSQLRequest struct {
 	IsDirect    bool       `json:"is_direct"`
 	JoinType    string     `json:"join_type"`
 	Dialect     string     `json:"dialect,omitempty"`
+	Limit       int        `json:"limit,omitempty"`
 	Nodes       []Node     `json:"nodes"`
 	Relations   []Relation `json:"relations"`
 }
@@ -304,6 +306,7 @@ type ImportDDLRequest struct {
 	ImportForeignKeys *bool  `json:"import_foreign_keys,omitempty"`
 	LinkTableFields   *bool  `json:"link_table_fields,omitempty"`
 	InferRelations    bool   `json:"infer_relations"`
+	ClearExisting     bool   `json:"clear_existing,omitempty"`
 }
 
 // ImpactAnalysisRequest configures upstream/downstream field impact tracing.
@@ -342,8 +345,15 @@ type DeleteRelationsRequest struct {
 type GraphSnapshot struct {
 	Version    string     `json:"version"`
 	ExportedAt string     `json:"exported_at"`
+	Mode       string     `json:"mode,omitempty"`
 	Nodes      []Node     `json:"nodes"`
 	Relations  []Relation `json:"relations"`
+}
+
+// ClearGraphResult reports how many nodes and relationships were deleted when clearing the graph.
+type ClearGraphResult struct {
+	DeletedNodes     int `json:"deleted_nodes"`
+	DeletedRelations int `json:"deleted_relations"`
 }
 
 // ImportGraphResult summarizes node and relation merges produced by an import operation.

@@ -18,6 +18,7 @@ type GraphStore interface {
 	DeleteRelations(ctx context.Context, req *domain.DeleteRelationsRequest) (*domain.Result, error)
 
 	GetAllGraph(ctx context.Context) (*domain.Result, error)
+	ClearGraph(ctx context.Context) error
 	QueryRawPaths(ctx context.Context, startIDs, endIDs []int64, minHops, maxHops, limit int) ([]domain.RawPath, error)
 
 	MergeFieldNode(ctx context.Context, node *domain.Node) (*domain.Node, error)

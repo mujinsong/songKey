@@ -28,6 +28,7 @@
       <button class="btn btn-secondary" id="btn-export-graph">导出 JSON</button>
       <button class="btn btn-secondary" id="btn-import-graph">导入 JSON</button>
       <input type="file" id="import-file-input" accept=".json,application/json" style="display:none;" />
+      <button class="btn btn-danger" id="btn-clear-graph">清空图谱</button>
       <button class="btn btn-secondary" id="btn-refresh">刷新图谱</button>
     </div>
   </header>
@@ -234,6 +235,10 @@
             <input type="checkbox" id="sync-opt-infer" />
             <span>按 *_id 命名规则推断逻辑外键 (INFERRED_FK)</span>
           </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="sync-opt-clear" />
+            <span>同步前清空现有图谱</span>
+          </label>
           <button class="btn btn-primary btn-full" id="btn-sync-rds" style="margin-top: 10px;">
             一键同步选中表到图谱
           </button>
@@ -269,6 +274,10 @@
           <label class="checkbox-label">
             <input type="checkbox" id="ddl-opt-infer" />
             <span>按 *_id 规则推断逻辑外键 (INFERRED_FK)</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="ddl-opt-clear" />
+            <span>导入前清空现有图谱</span>
           </label>
           <button class="btn btn-primary btn-full" id="btn-import-ddl" style="margin-top: 8px;">
             解析 DDL 并导入图谱

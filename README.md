@@ -263,7 +263,8 @@ cd backend && go run .
 | | `GET /health` | 返回当前运行模式（`memory`/`neo4j`）、图存储与 RDS 连通状态 |
 | | `GET /graph` | 获取全量节点与关系（支持 `?label=<table>` 按表过滤） |
 | | `GET /exportGraph` | 导出图谱 JSON 快照（`GraphSnapshot`） |
-| | `POST /importGraph` | 幂等导入图谱快照（自动映射节点 ID 并保留 `degree`） |
+| | `POST /importGraph` | 幂等导入图谱快照（默认合并；传 `mode: "replace"` 或 `?mode=replace` 可校验通过后替换全图） |
+| | `POST /clearGraph` | 清空当前图谱中的全部节点与关系并返回删除计数 |
 | **节点 CRUD** | `POST /createNode` | 批量或单个创建字段节点（支持对象或数组） |
 | | `POST /matchNode` | 按 `id` / `label` / `unique` / `degree` / `properties` 检索节点 |
 | | `POST /setNode` | 按 `id` 批量更新节点标签、属性、`unique` 与 `degree` |
@@ -278,8 +279,8 @@ cd backend && go run .
 | **RDS 与 DDL** | `GET /getTableMessage` | 获取当前 MySQL 数据库的全部表名 |
 | | `POST /getFieldMessage` | 查询指定表数组（如 `["users","orders"]`）的字段结构 |
 | | `GET /ChangeRdsDb?dbName=xxx` | 线程安全切换 MySQL 数据库（兼容别名 `/changeRdsDb`） |
-| | `POST /syncRdsToGraph` | 一键同步指定表或全库字段、表内连通、外键与逻辑推断边 |
-| | `POST /importDdl` | 离线解析 `CREATE TABLE`、`ALTER TABLE ADD COLUMN / PRIMARY KEY / UNIQUE / FOREIGN KEY`、`CREATE [UNIQUE] INDEX` 与 `COMMENT ON COLUMN`（含行内 `REFERENCES`、PostgreSQL `pg_dump` dollar-quoted 语法、复合主键 `degree`）并幂等导入图谱 |
+| | `POST /syncRdsToGraph` | 一键同步指定表或全库字段、表内连通、外键与逻辑推断边（支持 `clear_existing: true` 先清空再同步） |
+| | `POST /importDdl` | 离线解析 `CREATE TABLE`、`ALTER TABLE ADD COLUMN / PRIMARY KEY / UNIQUE / FOREIGN KEY`、`CREATE [UNIQUE] INDEX` 与 `COMMENT ON COLUMN`（含行内 `REFERENCES`、PostgreSQL `pg_dump` dollar-quoted 语法、复合主键 `degree`）并幂等导入图谱（支持 `clear_existing: true` 校验成功后清空再导入） |
 
 ### `curl` 实战示例
 
@@ -371,7 +372,8 @@ curl -s -X POST http://localhost:8090/importGraph \
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 graph --summary
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 query-path --start users.id,roles.id --end user_roles.granted_at --dialect postgres
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 impact orders.user_id --direction both
-  python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 import-graph --file snapshot.json
+  python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 import-graph --file snapshot.json --replace
+  python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 clear-graph
   ```
 
 ---

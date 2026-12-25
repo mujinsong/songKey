@@ -842,6 +842,17 @@ func (s *MemoryStore) GetAllGraph(ctx context.Context) (*domain.Result, error) {
 	return &domain.Result{Nodes: nodes, Relations: rels}, nil
 }
 
+func (s *MemoryStore) ClearGraph(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nodes = make(map[int64]domain.Node)
+	s.relations = make(map[int64]domain.Relation)
+	return nil
+}
+
 func (s *MemoryStore) QueryRawPaths(ctx context.Context, startIDs, endIDs []int64, minHops, maxHops, limit int) ([]domain.RawPath, error) {
 	if len(startIDs) == 0 || len(endIDs) == 0 {
 		return nil, fmt.Errorf("start_node and end_node must not be empty")
@@ -872,8 +883,18 @@ func (s *MemoryStore) QueryRawPaths(ctx context.Context, startIDs, endIDs []int6
 	defer s.mu.RUnlock()
 
 	endSet := make(map[int64]bool, len(endIDs))
+	validEnds := make([]int64, 0, len(endIDs))
 	for _, id := range endIDs {
-		endSet[id] = true
+		if endSet[id] {
+			continue
+		}
+		if _, ok := s.nodes[id]; ok {
+			endSet[id] = true
+			validEnds = append(validEnds, id)
+		}
+	}
+	if len(validEnds) == 0 {
+		return nil, nil
 	}
 
 	// Build deterministic adjacency list
@@ -945,6 +966,16 @@ func (s *MemoryStore) QueryRawPaths(ctx context.Context, startIDs, endIDs []int6
 			if len(results) >= limit {
 				break
 			}
+		}
+		hasUnvisitedEnd := false
+		for _, eid := range validEnds {
+			if !cur.visited[eid] {
+				hasUnvisitedEnd = true
+				break
+			}
+		}
+		if !hasUnvisitedEnd {
+			continue
 		}
 		if depth >= maxHops {
 			continue

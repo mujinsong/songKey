@@ -75,7 +75,31 @@ func ExportGraphWithStore(ctx context.Context, store dao.GraphStore) (*domain.Gr
 	}, nil
 }
 
-// ImportGraphWithStore idempotently merges a GraphSnapshot into store, remapping old node IDs to target IDs.
+// ClearGraphWithStore deletes all nodes and relationships from store and returns deleted counts.
+func ClearGraphWithStore(ctx context.Context, store dao.GraphStore) (*domain.ClearGraphResult, error) {
+	if store == nil {
+		return nil, fmt.Errorf("graph store is not initialized")
+	}
+	cur, err := store.GetAllGraph(ctx)
+	if err != nil {
+		return nil, err
+	}
+	deletedNodes, deletedRels := 0, 0
+	if cur != nil {
+		deletedNodes = len(cur.Nodes)
+		deletedRels = len(cur.Relations)
+	}
+	if err := store.ClearGraph(ctx); err != nil {
+		return nil, err
+	}
+	return &domain.ClearGraphResult{
+		DeletedNodes:     deletedNodes,
+		DeletedRelations: deletedRels,
+	}, nil
+}
+
+// ImportGraphWithStore idempotently merges (or atomically replaces when Mode=="replace") a GraphSnapshot
+// into store, remapping old node IDs to target IDs after validating the entire snapshot upfront.
 func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *domain.GraphSnapshot) (*domain.ImportGraphResult, error) {
 	if store == nil {
 		return nil, fmt.Errorf("graph store is not initialized")
@@ -84,14 +108,19 @@ func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *d
 		return nil, fmt.Errorf("graph snapshot is required")
 	}
 
-	oldToNewID := make(map[int64]int64, len(snapshot.Nodes))
-	keyToNewID := make(map[string]int64, len(snapshot.Nodes))
-	importedNodes := make([]domain.Node, 0, len(snapshot.Nodes))
+	mode := strings.ToLower(strings.TrimSpace(snapshot.Mode))
+	if mode != "" && mode != "merge" && mode != "replace" {
+		return nil, fmt.Errorf("invalid import mode %q: must be merge or replace", snapshot.Mode)
+	}
 
+	normNodes := make([]domain.Node, len(snapshot.Nodes))
 	for i, nd := range snapshot.Nodes {
 		nd.Normalize()
 		if nd.Label == "" {
 			return nil, fmt.Errorf("imported node (id=%d) is missing label", nd.Id)
+		}
+		if err := myUtils.ValidateIdentifier(nd.Label); err != nil {
+			return nil, fmt.Errorf("invalid imported node label %q: %w", nd.Label, err)
 		}
 		if nd.DisplayName() == "" {
 			if nd.Id >= 0 {
@@ -101,6 +130,51 @@ func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *d
 			}
 			nd.Normalize()
 		}
+		if err := myUtils.ValidateIdentifier(nd.DisplayName()); err != nil {
+			return nil, fmt.Errorf("invalid imported node name %q: %w", nd.DisplayName(), err)
+		}
+		for k := range nd.Properties {
+			if k == "unique" || k == "degree" {
+				continue
+			}
+			if err := myUtils.ValidateIdentifier(k); err != nil {
+				return nil, fmt.Errorf("invalid imported node property key %q: %w", k, err)
+			}
+		}
+		normNodes[i] = nd
+	}
+
+	normRelTypes := make([]string, len(snapshot.Relations))
+	for i, rel := range snapshot.Relations {
+		relType := strings.TrimSpace(rel.Type)
+		if relType == "" {
+			relType = "FK"
+		}
+		if err := myUtils.ValidateIdentifier(relType); err != nil {
+			return nil, fmt.Errorf("invalid imported relation type %q: %w", relType, err)
+		}
+		for k := range rel.Properties {
+			if k == "unique" {
+				continue
+			}
+			if err := myUtils.ValidateIdentifier(k); err != nil {
+				return nil, fmt.Errorf("invalid imported relation property key %q: %w", k, err)
+			}
+		}
+		normRelTypes[i] = relType
+	}
+
+	if mode == "replace" {
+		if err := store.ClearGraph(ctx); err != nil {
+			return nil, fmt.Errorf("clear graph for replace import: %w", err)
+		}
+	}
+
+	oldToNewID := make(map[int64]int64, len(normNodes))
+	keyToNewID := make(map[string]int64, len(normNodes))
+	importedNodes := make([]domain.Node, 0, len(normNodes))
+
+	for _, nd := range normNodes {
 		merged, err := store.MergeFieldNode(ctx, &nd)
 		if err != nil {
 			return nil, fmt.Errorf("merge node %s.%s: %w", nd.Label, nd.DisplayName(), err)
@@ -134,17 +208,14 @@ func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *d
 
 	importedRels := make([]domain.Relation, 0, len(snapshot.Relations))
 	skipped := 0
-	for _, rel := range snapshot.Relations {
+	for i, rel := range snapshot.Relations {
 		fromID, okFrom := resolveEndpoint(rel.FromNode)
 		toID, okTo := resolveEndpoint(rel.ToNode)
 		if !okFrom || !okTo {
 			skipped++
 			continue
 		}
-		relType := strings.TrimSpace(rel.Type)
-		if relType == "" {
-			relType = "FK"
-		}
+		relType := normRelTypes[i]
 		mergedRel, err := store.MergeRelation(ctx, fromID, toID, relType, rel.Properties, rel.ToNodeIsUnique)
 		if err != nil {
 			return nil, fmt.Errorf("merge relation (%d)-[%s]->(%d): %w", fromID, relType, toID, err)

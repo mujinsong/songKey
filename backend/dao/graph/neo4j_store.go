@@ -297,6 +297,29 @@ func (s *Neo4jStore) DeleteNodes(ctx context.Context, nodes []*domain.Node) (*do
 		}
 	}
 
+	type deleteNodeQuery struct {
+		mq string
+		mp map[string]any
+		dq string
+		dp map[string]any
+	}
+	plans := make([]deleteNodeQuery, 0, len(nodes))
+	for _, node := range nodes {
+		matchCy := CypherStruct{}
+		matchCy.MatchNode(node).WhereAnd("n0", node, []string{"all"}).ReturnNode()
+		mq, mparams, err := matchCy.Build()
+		if err != nil {
+			return nil, err
+		}
+		delCy := CypherStruct{}
+		delCy.MatchNode(node).WhereAnd("n0", node, []string{"all"}).DetachDelete("n0")
+		dq, dparams, err := delCy.Build()
+		if err != nil {
+			return nil, err
+		}
+		plans = append(plans, deleteNodeQuery{mq: mq, mp: mparams, dq: dq, dp: dparams})
+	}
+
 	session, err := s.newSession(ctx, neo4j.AccessModeWrite)
 	if err != nil {
 		return nil, err
@@ -314,14 +337,8 @@ func (s *Neo4jStore) DeleteNodes(ctx context.Context, nodes []*domain.Node) (*do
 		}
 		seen := make(map[int64]bool)
 
-		for _, node := range nodes {
-			matchCy := CypherStruct{}
-			matchCy.MatchNode(node).WhereAnd("n0", node, []string{"all"}).ReturnNode()
-			mq, mparams, err := matchCy.Build()
-			if err != nil {
-				return nil, err
-			}
-			mRes, err := tx.Run(ctx, mq, mparams)
+		for _, plan := range plans {
+			mRes, err := tx.Run(ctx, plan.mq, plan.mp)
 			if err != nil {
 				return nil, err
 			}
@@ -336,13 +353,7 @@ func (s *Neo4jStore) DeleteNodes(ctx context.Context, nodes []*domain.Node) (*do
 				}
 			}
 
-			delCy := CypherStruct{}
-			delCy.MatchNode(node).WhereAnd("n0", node, []string{"all"}).DetachDelete("n0")
-			dq, dparams, err := delCy.Build()
-			if err != nil {
-				return nil, err
-			}
-			dRes, err := tx.Run(ctx, dq, dparams)
+			dRes, err := tx.Run(ctx, plan.dq, plan.dp)
 			if err != nil {
 				return nil, err
 			}
@@ -471,6 +482,37 @@ func (s *Neo4jStore) DeleteRelations(ctx context.Context, req *domain.DeleteRela
 		}
 	}
 
+	type deleteRelQuery struct {
+		mq string
+		mp map[string]any
+		dq string
+		dp map[string]any
+	}
+	relPlans := make([]deleteRelQuery, 0, len(req.Relations))
+	for _, rel := range req.Relations {
+		matchCy := CypherStruct{}
+		matchCy.MatchRelation(rel).
+			WhereAnd("n0", rel.FromNode, []string{"all"}).
+			WhereAnd("n1", rel.ToNode, []string{"all"}).
+			WhereAnd("r0", rel, []string{"all"}).
+			ReturnAll()
+		mq, mparams, err := matchCy.Build()
+		if err != nil {
+			return nil, err
+		}
+		delCy := CypherStruct{}
+		delCy.MatchRelation(rel).
+			WhereAnd("n0", rel.FromNode, []string{"all"}).
+			WhereAnd("n1", rel.ToNode, []string{"all"}).
+			WhereAnd("r0", rel, []string{"all"}).
+			Delete("r0")
+		dq, dparams, err := delCy.Build()
+		if err != nil {
+			return nil, err
+		}
+		relPlans = append(relPlans, deleteRelQuery{mq: mq, mp: mparams, dq: dq, dp: dparams})
+	}
+
 	session, err := s.newSession(ctx, neo4j.AccessModeWrite)
 	if err != nil {
 		return nil, err
@@ -510,18 +552,8 @@ func (s *Neo4jStore) DeleteRelations(ctx context.Context, req *domain.DeleteRela
 			}
 		}
 
-		for _, rel := range req.Relations {
-			matchCy := CypherStruct{}
-			matchCy.MatchRelation(rel).
-				WhereAnd("n0", rel.FromNode, []string{"all"}).
-				WhereAnd("n1", rel.ToNode, []string{"all"}).
-				WhereAnd("r0", rel, []string{"all"}).
-				ReturnAll()
-			mq, mparams, err := matchCy.Build()
-			if err != nil {
-				return nil, err
-			}
-			mRes, err := tx.Run(ctx, mq, mparams)
+		for _, plan := range relPlans {
+			mRes, err := tx.Run(ctx, plan.mq, plan.mp)
 			if err != nil {
 				return nil, err
 			}
@@ -536,17 +568,7 @@ func (s *Neo4jStore) DeleteRelations(ctx context.Context, req *domain.DeleteRela
 				}
 			}
 
-			delCy := CypherStruct{}
-			delCy.MatchRelation(rel).
-				WhereAnd("n0", rel.FromNode, []string{"all"}).
-				WhereAnd("n1", rel.ToNode, []string{"all"}).
-				WhereAnd("r0", rel, []string{"all"}).
-				Delete("r0")
-			dq, dparams, err := delCy.Build()
-			if err != nil {
-				return nil, err
-			}
-			dRes, err := tx.Run(ctx, dq, dparams)
+			dRes, err := tx.Run(ctx, plan.dq, plan.dp)
 			if err != nil {
 				return nil, err
 			}
@@ -604,6 +626,29 @@ func (s *Neo4jStore) GetAllGraph(ctx context.Context) (*domain.Result, error) {
 	return out.(*domain.Result), nil
 }
 
+func (s *Neo4jStore) ClearGraph(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	session, err := s.newSession(ctx, neo4j.AccessModeWrite)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := session.Close(ctx); closeErr != nil {
+			log.Println("session-close-error:", closeErr)
+		}
+	}()
+	_, err = session.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
+		res, err := tx.Run(ctx, "MATCH (n) DETACH DELETE n", nil)
+		if err != nil {
+			return nil, err
+		}
+		return res.Consume(ctx)
+	})
+	return err
+}
+
 func (s *Neo4jStore) QueryRawPaths(ctx context.Context, startIDs, endIDs []int64, minHops, maxHops, limit int) ([]domain.RawPath, error) {
 	if len(startIDs) == 0 || len(endIDs) == 0 {
 		return nil, fmt.Errorf("start_node and end_node must not be empty")
@@ -624,6 +669,9 @@ func (s *Neo4jStore) QueryRawPaths(ctx context.Context, startIDs, endIDs []int64
 		limit = 200
 	} else if limit > 1000 {
 		limit = 1000
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	hopRange := fmt.Sprintf("%d..%d", minHops, maxHops)

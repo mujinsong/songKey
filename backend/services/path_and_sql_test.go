@@ -826,3 +826,250 @@ func TestDuplicateNodePreventionIdempotentCreateRelationAndReplaceProperties(t *
 		t.Fatalf("expected SetRelation ReplaceProperties to remove note and keep fresh, got %+v", afterRelRep.Relations[0].Properties)
 	}
 }
+
+func TestIsDirectEnforcesOneHopEvenWithExplicitMinMax(t *testing.T) {
+	store := memory.NewMemoryStore()
+	ctx := context.Background()
+
+	// Multi-hop users.id -> categories.name must return 0 paths when IsDirect is true even if Min/Max are explicit
+	multiRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"categories.name"},
+		Min:         1,
+		Max:         8,
+		IsDirect:    true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error for IsDirect multi-hop query: %v", err)
+	}
+	if len(multiRes.Paths) != 0 {
+		t.Fatalf("expected 0 paths for IsDirect=true multi-hop query, got %d", len(multiRes.Paths))
+	}
+
+	// 1-hop orders.user_id -> users.id succeeds when IsDirect is true
+	oneHop, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"orders.user_id"},
+		EndFields:   []string{"users.id"},
+		Min:         1,
+		Max:         8,
+		IsDirect:    true,
+	})
+	if err != nil || len(oneHop.Paths) != 1 || len(oneHop.Paths[0].Relations) != 1 {
+		t.Fatalf("expected 1 direct path for orders.user_id -> users.id, got %+v (err=%v)", oneHop, err)
+	}
+
+	// Min > 1 with IsDirect=true returns validation error
+	if _, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"orders.user_id"},
+		EndFields:   []string{"users.id"},
+		Min:         2,
+		Max:         4,
+		IsDirect:    true,
+	}); err == nil {
+		t.Fatalf("expected error when min > 1 with is_direct=true")
+	}
+}
+
+func TestQueryRawPathsPrunesAlreadyVisitedTargets(t *testing.T) {
+	store := memory.NewMemoryStore()
+	ctx := context.Background()
+	usersID := findDemoNodeID(t, store, "users", "id")
+
+	// start == end: visited target already visited at depth 0, so no >=1 hop simple path exists
+	paths, err := store.QueryRawPaths(ctx, []int64{usersID}, []int64{usersID}, 1, 15, 200)
+	if err != nil {
+		t.Fatalf("QueryRawPaths start==end failed: %v", err)
+	}
+	if len(paths) != 0 {
+		t.Fatalf("expected 0 non-zero-hop simple paths when start==end, got %d", len(paths))
+	}
+
+	// Non-existent end ID returns empty immediately
+	missingPaths, err := store.QueryRawPaths(ctx, []int64{usersID}, []int64{999999}, 1, 10, 200)
+	if err != nil || len(missingPaths) != 0 {
+		t.Fatalf("expected 0 paths for missing end ID, got %d (err=%v)", len(missingPaths), err)
+	}
+}
+
+func TestClearGraphAndAtomicReplaceImport(t *testing.T) {
+	store := memory.NewMemoryStore()
+	ctx := context.Background()
+
+	before, err := store.GetAllGraph(ctx)
+	if err != nil || len(before.Nodes) == 0 || len(before.Relations) == 0 {
+		t.Fatalf("expected pre-seeded demo graph, got err=%v nodes=%d rels=%d", err, len(before.Nodes), len(before.Relations))
+	}
+	var maxPreID int64
+	for _, nd := range before.Nodes {
+		if nd.Id > maxPreID {
+			maxPreID = nd.Id
+		}
+	}
+	for _, rel := range before.Relations {
+		if rel.Id > maxPreID {
+			maxPreID = rel.Id
+		}
+	}
+
+	// Malformed replace snapshot must fail atomically WITHOUT clearing existing data
+	if _, err := ImportGraphWithStore(ctx, store, &domain.GraphSnapshot{
+		Mode: "replace",
+		Nodes: []domain.Node{
+			{Id: 1, Label: "good_tbl", Name: "id"},
+			{Id: 2, Label: "bad;tbl", Name: "id"},
+		},
+	}); err == nil {
+		t.Fatalf("expected invalid identifier error on malformed replace snapshot")
+	}
+	afterFail, _ := store.GetAllGraph(ctx)
+	if len(afterFail.Nodes) != len(before.Nodes) || len(afterFail.Relations) != len(before.Relations) {
+		t.Fatalf("malformed replace snapshot must not clear existing graph: before=%d/%d after=%d/%d",
+			len(before.Nodes), len(before.Relations), len(afterFail.Nodes), len(afterFail.Relations))
+	}
+
+	// Valid replace snapshot replaces graph cleanly
+	impRes, err := ImportGraphWithStore(ctx, store, &domain.GraphSnapshot{
+		Mode: "replace",
+		Nodes: []domain.Node{
+			{Id: 10, Label: "alpha", Name: "id", IsUnique: true},
+			{Id: 11, Label: "beta", Name: "alpha_id"},
+		},
+		Relations: []domain.Relation{
+			{FromNode: &domain.Node{Id: 11}, ToNode: &domain.Node{Id: 10}, Type: "FK", ToNodeIsUnique: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("replace import failed: %v", err)
+	}
+	if impRes.ImportedNodes != 2 || impRes.ImportedRelations != 1 {
+		t.Fatalf("unexpected replace import result: %+v", impRes)
+	}
+	afterRep, _ := store.GetAllGraph(ctx)
+	if len(afterRep.Nodes) != 2 || len(afterRep.Relations) != 1 {
+		t.Fatalf("expected 2 nodes and 1 relation after replace import, got %d/%d", len(afterRep.Nodes), len(afterRep.Relations))
+	}
+	for _, nd := range afterRep.Nodes {
+		if nd.Id <= maxPreID {
+			t.Fatalf("expected monotonic node ID > %d after ClearGraph, got %d", maxPreID, nd.Id)
+		}
+	}
+
+	// ClearGraphWithStore deletes everything and reports exact counts
+	clrRes, err := ClearGraphWithStore(ctx, store)
+	if err != nil {
+		t.Fatalf("ClearGraphWithStore failed: %v", err)
+	}
+	if clrRes.DeletedNodes != 2 || clrRes.DeletedRelations != 1 {
+		t.Fatalf("unexpected clear counts: %+v", clrRes)
+	}
+	afterClear, _ := store.GetAllGraph(ctx)
+	if len(afterClear.Nodes) != 0 || len(afterClear.Relations) != 0 {
+		t.Fatalf("expected empty graph after clear, got %d/%d", len(afterClear.Nodes), len(afterClear.Relations))
+	}
+
+	// Invalid mode rejected
+	if _, err := ImportGraphWithStore(ctx, store, &domain.GraphSnapshot{Mode: "overwrite"}); err == nil {
+		t.Fatalf("expected error on invalid import mode")
+	}
+}
+
+func TestMultiStartLeftJoinEmitsNullFilterWarning(t *testing.T) {
+	store := memory.NewMemoryStore()
+	ctx := context.Background()
+
+	leftRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id", "roles.id"},
+		EndFields:   []string{"user_roles.granted_at"},
+		Max:         6,
+		JoinType:    "LEFT",
+	})
+	if err != nil {
+		t.Fatalf("LEFT query failed: %v", err)
+	}
+	if leftRes.SQL == nil || len(leftRes.SQL.Warnings) == 0 {
+		t.Fatalf("expected LEFT JOIN multi-start WHERE warning, got %+v", leftRes.SQL)
+	}
+	foundWarn := false
+	for _, w := range leftRes.SQL.Warnings {
+		if strings.Contains(w, "LEFT JOIN") && strings.Contains(w, "roles.id") {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected warning mentioning roles.id in LEFT JOIN, got %v", leftRes.SQL.Warnings)
+	}
+
+	innerRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id", "roles.id"},
+		EndFields:   []string{"user_roles.granted_at"},
+		Max:         6,
+		JoinType:    "INNER",
+	})
+	if err != nil {
+		t.Fatalf("INNER query failed: %v", err)
+	}
+	if innerRes.SQL != nil && len(innerRes.SQL.Warnings) != 0 {
+		t.Fatalf("expected no LEFT JOIN warning for INNER JOIN, got %v", innerRes.SQL.Warnings)
+	}
+}
+
+func TestDirectSubgraphSelfJoinAndLabelNameCreateRelationAndNegativeIDGuard(t *testing.T) {
+	// 1. Direct-subgraph SQL generation for self-join FK -> SAME_TABLE emits distinct t0 / t1 aliases
+	directSelf, err := GenerateSQLWithStore(context.Background(), nil, &domain.GenerateSQLRequest{
+		StartNode: []int64{1},
+		EndNode:   []int64{3},
+		JoinType:  "LEFT",
+		Nodes: []domain.Node{
+			{Id: 1, Label: "employees", Name: "manager_id"},
+			{Id: 2, Label: "employees", Name: "id"},
+			{Id: 3, Label: "employees", Name: "name"},
+		},
+		Relations: []domain.Relation{
+			{Id: 10, FromNode: &domain.Node{Id: 1}, ToNode: &domain.Node{Id: 2}, Type: "FK"},
+			{Id: 11, FromNode: &domain.Node{Id: 2}, ToNode: &domain.Node{Id: 3}, Type: "SAME_TABLE"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("direct self-join GenerateSQLWithStore failed: %v", err)
+	}
+	if !strings.Contains(directSelf.SQL, "LEFT JOIN `employees` AS `t1`") ||
+		!strings.Contains(directSelf.SQL, "SELECT `t1`.`name`") ||
+		!strings.Contains(directSelf.SQL, "ON `t0`.`manager_id` = `t1`.`id`") {
+		t.Fatalf("unexpected direct self-join SQL:\n%s", directSelf.SQL)
+	}
+
+	// 2. CreateRelationWithStore resolves (Label, Name) endpoints when Id < 0 and rejects missing fields
+	store := memory.NewMemoryStore()
+	ctx := context.Background()
+	relRes, err := CreateRelationWithStore(ctx, store, &domain.Relation{
+		FromNode: &domain.Node{Id: -1, Label: "orders", Name: "order_no"},
+		ToNode:   &domain.Node{Id: -1, Label: "users", Name: "email"},
+		Type:     "CUSTOM_LINK",
+	})
+	if err != nil || len(relRes.Relations) != 1 {
+		t.Fatalf("expected (label, name) CreateRelationWithStore to succeed, got %+v (err=%v)", relRes, err)
+	}
+	if _, err := CreateRelationWithStore(ctx, store, &domain.Relation{
+		FromNode: &domain.Node{Id: -1, Label: "orders", Name: "missing_col"},
+		ToNode:   &domain.Node{Id: -1, Label: "users", Name: "email"},
+		Type:     "CUSTOM_LINK",
+	}); err == nil {
+		t.Fatalf("expected error for missing (label, name) endpoint")
+	}
+
+	// 3. Negative IDs rejected explicitly in QueryPathWithStore and GenerateSQLWithStore
+	if _, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartNode: []int64{-5},
+		EndNode:   []int64{1},
+	}); err == nil || !strings.Contains(err.Error(), "node id must be >= 0") {
+		t.Fatalf("expected negative start_node error in QueryPathWithStore, got %v", err)
+	}
+	if _, err := GenerateSQLWithStore(ctx, nil, &domain.GenerateSQLRequest{
+		StartNode: []int64{-5},
+		EndNode:   []int64{1},
+		Nodes:     []domain.Node{{Id: 1, Label: "users", Name: "id"}},
+	}); err == nil || !strings.Contains(err.Error(), "node id must be >= 0") {
+		t.Fatalf("expected negative start_node error in GenerateSQLWithStore, got %v", err)
+	}
+}

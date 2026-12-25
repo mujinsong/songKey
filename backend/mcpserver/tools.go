@@ -64,6 +64,7 @@ func (s *Server) listTools() []Tool {
 					"is_direct":    map[string]any{"type": "boolean"},
 					"join_type":    map[string]any{"type": "string", "enum": []string{"LEFT", "INNER"}},
 					"dialect":      map[string]any{"type": "string", "enum": []string{"mysql", "postgres", "ansi"}},
+					"limit":        map[string]any{"type": "integer", "description": "Max candidate paths before degree filtering (default 200, max 1000)."},
 					"nodes":        map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
 					"relations":    map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
 				},
@@ -96,6 +97,7 @@ func (s *Server) listTools() []Tool {
 					"import_foreign_keys": map[string]any{"type": "boolean", "description": "Import declared foreign keys (default true)."},
 					"link_table_fields":   map[string]any{"type": "boolean", "description": "Create intra-table SAME_TABLE links (default true)."},
 					"infer_relations":     map[string]any{"type": "boolean", "description": "Heuristically infer INFERRED_FK edges from *_id naming conventions (default false)."},
+					"clear_existing":      map[string]any{"type": "boolean", "description": "Clear existing graph nodes and relations after DDL parses cleanly, before importing (default false)."},
 				},
 			},
 			Annotations: &ToolAnnotations{Title: "Import SQL DDL", DestructiveHint: boolPtr(false), IdempotentHint: boolPtr(true)},
@@ -111,6 +113,7 @@ func (s *Server) listTools() []Tool {
 					"import_foreign_keys": map[string]any{"type": "boolean"},
 					"link_table_fields":   map[string]any{"type": "boolean"},
 					"infer_relations":     map[string]any{"type": "boolean"},
+					"clear_existing":      map[string]any{"type": "boolean", "description": "Clear existing graph nodes and relations after fetching metadata, before syncing (default false)."},
 				},
 			},
 			Annotations: &ToolAnnotations{Title: "Sync RDS Metadata", DestructiveHint: boolPtr(false), IdempotentHint: boolPtr(true)},
@@ -172,16 +175,17 @@ func (s *Server) listTools() []Tool {
 		},
 		{
 			Name:        "songkey_graph_snapshot",
-			Description: "Export the full graph as a portable GraphSnapshot JSON document or idempotently import a GraphSnapshot.",
+			Description: "Export the full graph as a portable GraphSnapshot JSON document, idempotently import (merge/replace) a GraphSnapshot, or clear the entire graph.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"action"},
 				"properties": map[string]any{
-					"action":   map[string]any{"type": "string", "enum": []string{"export", "import"}},
+					"action":   map[string]any{"type": "string", "enum": []string{"export", "import", "clear"}},
+					"mode":     map[string]any{"type": "string", "enum": []string{"merge", "replace"}, "description": "Import mode when action=import (default merge; replace clears existing graph first)."},
 					"snapshot": map[string]any{"type": "object", "description": "GraphSnapshot payload required when action=import."},
 				},
 			},
-			Annotations: &ToolAnnotations{Title: "Export / Import Graph Snapshot", IdempotentHint: boolPtr(true)},
+			Annotations: &ToolAnnotations{Title: "Export / Import / Clear Graph", IdempotentHint: boolPtr(true)},
 		},
 	}
 }
@@ -261,6 +265,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			ImportForeignKeys *bool    `json:"import_foreign_keys"`
 			LinkTableFields   *bool    `json:"link_table_fields"`
 			InferRelations    bool     `json:"infer_relations"`
+			ClearExisting     bool     `json:"clear_existing"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "invalid arguments: " + err.Error()}
@@ -278,6 +283,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			ImportForeignKeys: args.ImportForeignKeys,
 			LinkTableFields:   args.LinkTableFields,
 			InferRelations:    args.InferRelations,
+			ClearExisting:     args.ClearExisting,
 		})
 		if err != nil {
 			return toolError(err.Error()), nil
@@ -326,6 +332,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "songkey_graph_snapshot":
 		var args struct {
 			Action   string                `json:"action"`
+			Mode     string                `json:"mode"`
 			Snapshot *domain.GraphSnapshot `json:"snapshot"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -339,13 +346,25 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			}
 			return toolJSON(snap)
 		case "import":
+			if args.Snapshot == nil {
+				return toolError("snapshot is required when action=import"), nil
+			}
+			if strings.TrimSpace(args.Mode) != "" && strings.TrimSpace(args.Snapshot.Mode) == "" {
+				args.Snapshot.Mode = strings.TrimSpace(args.Mode)
+			}
 			res, err := services.ImportGraphWithStore(ctx, s.Graph, args.Snapshot)
 			if err != nil {
 				return toolError(err.Error()), nil
 			}
 			return toolJSON(res)
+		case "clear":
+			res, err := services.ClearGraphWithStore(ctx, s.Graph)
+			if err != nil {
+				return toolError(err.Error()), nil
+			}
+			return toolJSON(res)
 		default:
-			return toolError("action must be export or import"), nil
+			return toolError("action must be export, import, or clear"), nil
 		}
 
 	default:
@@ -469,7 +488,7 @@ func (s *Server) handleManageNode(ctx context.Context, rawArgs json.RawMessage) 
 			targetName = strings.TrimSpace(args.Properties["name"])
 		}
 		if targetName == "" {
-			targetName = existing.Name
+			targetName = existing.DisplayName()
 		}
 		props := copyStringMap(args.Properties)
 		if targetName != "" {
@@ -616,22 +635,42 @@ func (s *Server) handleManageRelation(ctx context.Context, rawArgs json.RawMessa
 		return toolJSON(res)
 
 	case "update":
-		if args.ID == nil || *args.ID < 0 {
-			return toolError("update requires relation id >= 0"), nil
+		var existingRel domain.Relation
+		if args.ID != nil {
+			curRes, err := services.MatchRelationWithStore(ctx, s.Graph, &domain.Relation{Id: *args.ID})
+			if err != nil {
+				return toolError(err.Error()), nil
+			}
+			if curRes == nil || len(curRes.Relations) == 0 {
+				return toolError(fmt.Sprintf("relation id %d not found", *args.ID)), nil
+			}
+			existingRel = curRes.Relations[0]
+		} else {
+			filter, err := buildRelationFilter(nil, args.FromNodeID, args.ToNodeID, args.FromField, args.ToField, args.Type, nil, nil)
+			if err != nil {
+				return toolError(err.Error()), nil
+			}
+			if !filter.HasSelector() {
+				return toolError("update requires relation id >= 0 or from_field/to_field/type selector"), nil
+			}
+			curRes, err := services.MatchRelationWithStore(ctx, s.Graph, filter)
+			if err != nil {
+				return toolError(err.Error()), nil
+			}
+			if curRes == nil || len(curRes.Relations) == 0 {
+				return toolError("matching relation not found"), nil
+			}
+			if len(curRes.Relations) > 1 {
+				return toolError(fmt.Sprintf("selector matched multiple (%d) relations; pass numeric id", len(curRes.Relations))), nil
+			}
+			existingRel = curRes.Relations[0]
 		}
-		curRes, err := services.MatchRelationWithStore(ctx, s.Graph, &domain.Relation{Id: *args.ID})
-		if err != nil {
-			return toolError(err.Error()), nil
-		}
-		if curRes == nil || len(curRes.Relations) == 0 {
-			return toolError(fmt.Sprintf("relation id %d not found", *args.ID)), nil
-		}
-		toUnique := curRes.Relations[0].ToNodeIsUnique
+		toUnique := existingRel.ToNodeIsUnique
 		if args.ToNodeIsUnique != nil {
 			toUnique = *args.ToNodeIsUnique
 		}
 		res, err := services.SetRelationWithStore(ctx, s.Graph, &domain.Relation{
-			Id:                *args.ID,
+			Id:                existingRel.Id,
 			ToNodeIsUnique:    toUnique,
 			Properties:        copyStringMap(args.Properties),
 			ReplaceProperties: args.ReplaceProperties,

@@ -19,7 +19,10 @@ func resolveFieldSelectors(ctx context.Context, store dao.GraphStore, ids []int6
 	seen := make(map[int64]bool, len(ids)+len(fields))
 	out := make([]int64, 0, len(ids)+len(fields))
 	for _, id := range ids {
-		if id >= 0 && !seen[id] {
+		if id < 0 {
+			return nil, fmt.Errorf("node id must be >= 0 (got %d)", id)
+		}
+		if !seen[id] {
 			seen[id] = true
 			out = append(out, id)
 		}
@@ -131,7 +134,10 @@ func QueryPathWithStore(ctx context.Context, store dao.GraphStore, query *domain
 
 	minHops := query.Min
 	maxHops := query.Max
-	if query.IsDirect && minHops == 0 && maxHops == 0 {
+	if query.IsDirect {
+		if query.Min > 1 {
+			return nil, fmt.Errorf("min (%d) cannot exceed 1 when is_direct is true", query.Min)
+		}
 		minHops = 1
 		maxHops = 1
 	} else {
@@ -383,7 +389,10 @@ func resolveFieldsFromNodesOrStore(ctx context.Context, store dao.GraphStore, no
 	seen := make(map[int64]bool, len(ids)+len(fields))
 	out := make([]int64, 0, len(ids)+len(fields))
 	for _, id := range ids {
-		if id >= 0 && !seen[id] {
+		if id < 0 {
+			return nil, fmt.Errorf("node id must be >= 0 (got %d)", id)
+		}
+		if !seen[id] {
 			seen[id] = true
 			out = append(out, id)
 		}
@@ -458,6 +467,7 @@ func GenerateSQLWithStore(ctx context.Context, store dao.GraphStore, req *domain
 			IsDirect:    req.IsDirect,
 			JoinType:    req.JoinType,
 			Dialect:     req.Dialect,
+			Limit:       req.Limit,
 		})
 		if err != nil {
 			return nil, err

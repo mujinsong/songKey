@@ -142,12 +142,13 @@ func (s *Server) listPrompts() []Prompt {
 			Arguments: []PromptArgument{
 				{Name: "ddl", Description: "Raw SQL DDL string to parse and import.", Required: true},
 				{Name: "infer_relations", Description: "Set 'true' to infer logical *_id foreign keys."},
+				{Name: "clear_existing", Description: "Set 'true' to clear existing graph nodes and relations before importing."},
 			},
 		},
 	}
 }
 
-func formatCSVAsJSONList(csv string) string {
+func parseCSVNonEmpty(csv string) ([]string, string) {
 	parts := strings.Split(csv, ",")
 	items := make([]string, 0, len(parts))
 	for _, p := range parts {
@@ -157,9 +158,9 @@ func formatCSVAsJSONList(csv string) string {
 	}
 	b, err := json.Marshal(items)
 	if err != nil {
-		return "[]"
+		return items, "[]"
 	}
-	return string(b)
+	return items, string(b)
 }
 
 func (s *Server) getPrompt(name string, args map[string]string) (*GetPromptResult, *JSONRPCError) {
@@ -167,19 +168,31 @@ func (s *Server) getPrompt(name string, args map[string]string) (*GetPromptResul
 	case "join_tables_sql":
 		starts := strings.TrimSpace(args["start_fields"])
 		ends := strings.TrimSpace(args["end_fields"])
-		if starts == "" || ends == "" {
+		startItems, startsJSON := parseCSVNonEmpty(starts)
+		endItems, endsJSON := parseCSVNonEmpty(ends)
+		if len(startItems) == 0 || len(endItems) == 0 {
 			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "start_fields and end_fields are required"}
 		}
 		dialect := strings.TrimSpace(args["dialect"])
 		if dialect == "" {
 			dialect = "mysql"
+		} else {
+			switch strings.ToLower(dialect) {
+			case "mysql", "postgres", "postgresql", "pg", "ansi", "standard":
+			default:
+				return nil, &JSONRPCError{Code: CodeInvalidParams, Message: fmt.Sprintf("invalid dialect %q: must be mysql, postgres, or ansi", dialect)}
+			}
 		}
 		joinType := strings.TrimSpace(args["join_type"])
 		if joinType == "" {
 			joinType = "LEFT"
+		} else {
+			switch strings.ToUpper(joinType) {
+			case "LEFT", "LEFT JOIN", "INNER", "INNER JOIN":
+			default:
+				return nil, &JSONRPCError{Code: CodeInvalidParams, Message: fmt.Sprintf("invalid join_type %q: must be LEFT or INNER", joinType)}
+			}
 		}
-		startsJSON := formatCSVAsJSONList(starts)
-		endsJSON := formatCSVAsJSONList(ends)
 		msg := fmt.Sprintf(
 			"Find a validated JOIN path in songKey from %s to %s (dialect=%s, join_type=%s):\n"+
 				"1. Call songkey_get_graph with summary_only=true if unsure about exact table.column names.\n"+
@@ -203,6 +216,13 @@ func (s *Server) getPrompt(name string, args map[string]string) (*GetPromptResul
 		direction := strings.TrimSpace(args["direction"])
 		if direction == "" {
 			direction = "both"
+		} else {
+			switch strings.ToLower(direction) {
+			case "downstream", "upstream", "both":
+				direction = strings.ToLower(direction)
+			default:
+				return nil, &JSONRPCError{Code: CodeInvalidParams, Message: fmt.Sprintf("invalid direction %q: must be downstream, upstream, or both", direction)}
+			}
 		}
 		maxDepth := strings.TrimSpace(args["max_depth"])
 		if maxDepth == "" {
@@ -233,11 +253,12 @@ func (s *Server) getPrompt(name string, args map[string]string) (*GetPromptResul
 			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "ddl is required"}
 		}
 		infer := strings.EqualFold(strings.TrimSpace(args["infer_relations"]), "true")
+		clearExisting := strings.EqualFold(strings.TrimSpace(args["clear_existing"]), "true")
 		msg := fmt.Sprintf(
-			"Import this SQL DDL into songKey (infer_relations=%v) and summarize the resulting graph:\n"+
-				"1. Call songkey_import_ddl with the DDL below and infer_relations=%v.\n"+
+			"Import this SQL DDL into songKey (infer_relations=%v, clear_existing=%v) and summarize the resulting graph:\n"+
+				"1. Call songkey_import_ddl with the DDL below, infer_relations=%v, and clear_existing=%v.\n"+
 				"2. Call songkey_get_graph with summary_only=true to verify tables, composite-PK degree >= 2 fields, and cross-table relations.\n\n```sql\n%s\n```",
-			infer, infer, ddl,
+			infer, clearExisting, infer, clearExisting, ddl,
 		)
 		return &GetPromptResult{
 			Description: "Model SQL DDL into songKey graph",
