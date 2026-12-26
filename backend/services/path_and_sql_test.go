@@ -1179,3 +1179,70 @@ func TestIncrementalSnapshotMergeLinksExistingNodesAndDeduplicates(t *testing.T)
 		t.Fatalf("expected reachable path invoices.user_id -> users.id after incremental merge, got %+v (err=%v)", qRes, err)
 	}
 }
+
+func TestPartialUnreachableEndpointWarningsZeroHopSQLStepsAndSetNodeByLabelName(t *testing.T) {
+	store := memory.NewMemoryStore()
+	ctx := context.Background()
+
+	// 1. Partial unreachable endpoint emits warning naming omitted user_roles.granted_at
+	partialRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"orders.order_no", "user_roles.granted_at"},
+		Max:         6,
+	})
+	if err != nil {
+		t.Fatalf("partial QueryPathWithStore failed: %v", err)
+	}
+	if partialRes.SQL == nil || !strings.Contains(partialRes.SQL.SQL, "order_no") {
+		t.Fatalf("expected valid SQL for reachable orders.order_no, got %+v", partialRes.SQL)
+	}
+	foundOmitted := false
+	for _, w := range partialRes.SQL.Warnings {
+		if strings.Contains(w, "user_roles.granted_at") {
+			foundOmitted = true
+			break
+		}
+	}
+	if !foundOmitted {
+		t.Fatalf("expected warning mentioning omitted user_roles.granted_at, got %v", partialRes.SQL.Warnings)
+	}
+
+	// 2. Zero-hop query populates SQL.Steps
+	zeroRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"users.id"},
+		Max:         4,
+	})
+	if err != nil {
+		t.Fatalf("zero-hop query failed: %v", err)
+	}
+	if zeroRes.SQL == nil || len(zeroRes.SQL.Steps) == 0 || !strings.Contains(zeroRes.SQL.Steps[0], "起点即终点") {
+		t.Fatalf("expected non-empty zero-hop SQL.Steps, got %+v", zeroRes.SQL)
+	}
+
+	// 3. SetNodeWithStore resolves (Label, Name) when Id < 0 and rejects missing fields
+	updated, err := SetNodeWithStore(ctx, store, &domain.Node{
+		Id:     -1,
+		Label:  "orders",
+		Name:   "total_amount",
+		Degree: 3,
+	})
+	if err != nil || len(updated.Nodes) != 1 || updated.Nodes[0].Degree != 3 {
+		t.Fatalf("expected SetNodeWithStore by (label, name) to set degree=3, got %+v (err=%v)", updated, err)
+	}
+	if _, err := SetNodeWithStore(ctx, store, &domain.Node{
+		Id:    -1,
+		Label: "orders",
+		Name:  "nonexistent_col",
+	}); err == nil {
+		t.Fatalf("expected error for missing (label, name) in SetNodeWithStore")
+	}
+
+	// 4. Negative degree rejected on CreateNode and SetNode
+	if _, err := store.CreateNode(ctx, &domain.Node{Label: "orders", Name: "neg_deg", Degree: -2}); err == nil {
+		t.Fatalf("expected error on negative degree in CreateNode")
+	}
+	if _, err := store.SetNode(ctx, &domain.Node{Id: updated.Nodes[0].Id, Label: "orders", Name: "total_amount", Degree: -2}); err == nil {
+		t.Fatalf("expected error on negative degree in SetNode")
+	}
+}

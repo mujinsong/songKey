@@ -281,6 +281,9 @@ func (s *MemoryStore) CreateNode(ctx context.Context, node *domain.Node) (*domai
 	if node == nil || myUtils.IsEmpty(node.Label) {
 		return nil, fmt.Errorf("node label is required")
 	}
+	if node.Degree < 0 {
+		return nil, fmt.Errorf("node degree must be >= 1 (got %d)", node.Degree)
+	}
 	if err := myUtils.ValidateIdentifier(node.Label); err != nil {
 		return nil, err
 	}
@@ -370,6 +373,9 @@ func validateRelationFilter(r *domain.Relation) error {
 func (s *MemoryStore) SetNode(ctx context.Context, node *domain.Node) (*domain.Result, error) {
 	if node == nil || node.Id < 0 {
 		return nil, fmt.Errorf("valid node id >= 0 is required")
+	}
+	if node.Degree < 0 {
+		return nil, fmt.Errorf("node degree must be >= 1 (got %d)", node.Degree)
 	}
 	incoming := cloneNode(*node)
 	if incoming.Label != "" {

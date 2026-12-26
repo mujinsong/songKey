@@ -129,11 +129,6 @@ func (h *Handler) SetNodes(ctx context.Context, c *app.RequestContext) {
 	result := make([]*domain.Result, 0, len(nodes))
 	var errs []string
 	for _, node := range nodes {
-		if node.Id < 0 {
-			log.Println("SetNode: node.Id < 0")
-			errs = append(errs, "node id >= 0 is required")
-			continue
-		}
 		res, err := services.SetNodeWithStore(ctx, h.Graph, node)
 		if err != nil {
 			log.Println("SetNode-err:", err)

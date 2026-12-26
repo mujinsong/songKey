@@ -391,6 +391,10 @@ func (cypher *CypherStruct) CreateNode(node *domain.Node) *CypherStruct {
 		cypher.setErr(fmt.Errorf("node label is required"))
 		return cypher
 	}
+	if node.Degree < 0 {
+		cypher.setErr(fmt.Errorf("node degree must be >= 1 (got %d)", node.Degree))
+		return cypher
+	}
 	node.Normalize()
 	if colName := node.DisplayName(); colName != "" {
 		if err := ValidateIdentifier(colName); err != nil {

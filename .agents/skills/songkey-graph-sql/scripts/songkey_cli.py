@@ -194,6 +194,33 @@ def cmd_query_path(args):
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def cmd_generate_sql(args):
+    starts = split_csv_args(args.start)
+    ends = split_csv_args(args.end)
+    if not starts or not ends:
+        raise RuntimeError("--start and --end are required (e.g. --start users.id --end orders.order_no)")
+
+    payload = {
+        "start_fields": starts,
+        "end_fields": ends,
+        "min": args.min,
+        "max": args.max,
+        "is_direct": bool(args.direct),
+        "join_type": args.join,
+        "dialect": args.dialect,
+    }
+    if args.limit and args.limit > 0:
+        payload["limit"] = args.limit
+    res = request_json(args.url, "POST", "/generateSql", payload)
+    sql_obj = (res.get("attach") or {}).get("result", {})
+    if args.sql_only:
+        for warn in sql_obj.get("warnings") or []:
+            print(f"warning: {warn}", file=sys.stderr)
+        print(sql_obj.get("sql", ""))
+        return
+    print(json.dumps(sql_obj, ensure_ascii=False, indent=2))
+
+
 def cmd_impact(args):
     payload = {
         "field": args.field,
@@ -345,6 +372,50 @@ def cmd_add_node(args):
     print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
 
 
+def cmd_update_node(args):
+    if args.degree != 0 and args.degree < 1:
+        raise RuntimeError(f"--degree must be >= 1 (got {args.degree})")
+    if args.id >= 0:
+        selector = {"id": args.id}
+    elif args.field:
+        tbl, col = _split_field_arg(args.field, "--field")
+        selector = {"label": tbl, "name": col, "properties": {"name": col}}
+    else:
+        raise RuntimeError("specify --field table.column or --id >= 0")
+
+    match_res = request_json(args.url, "POST", "/matchNode", selector)
+    matched = ((match_res.get("attach") or {}).get("result") or {}).get("Nodes") or []
+    if not matched:
+        raise RuntimeError("node not found")
+    if len(matched) > 1:
+        raise RuntimeError(f"selector matched multiple ({len(matched)}) nodes; pass --id")
+
+    existing = matched[0]
+    props = dict(existing.get("properties") or {})
+    target_label = args.label.strip() if args.label else (existing.get("label") or "")
+    target_name = args.name.strip() if args.name else (existing.get("name") or props.get("name") or "")
+    if target_name:
+        props["name"] = target_name
+    if args.col_type is not None:
+        props["type"] = args.col_type
+    if args.comment is not None:
+        props["comment"] = args.comment
+    target_unique = bool(existing.get("unique")) if args.unique is None else bool(args.unique)
+    target_degree = args.degree if args.degree >= 1 else max(1, int(existing.get("degree") or props.get("degree") or 1))
+    props["degree"] = str(target_degree)
+
+    payload = {
+        "id": existing.get("id"),
+        "label": target_label,
+        "name": target_name,
+        "unique": target_unique,
+        "degree": target_degree,
+        "properties": props,
+    }
+    res = request_json(args.url, "POST", "/setNode", [payload])
+    print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
+
+
 def cmd_delete_node(args):
     if args.id >= 0:
         selector = {"id": args.id}
@@ -395,6 +466,18 @@ def build_parser():
     p_qp.add_argument("--sql-only", action="store_true", help="Print only synthesized SQL text")
     p_qp.set_defaults(func=cmd_query_path)
 
+    p_gsql = sub.add_parser("generate-sql", parents=[common], help="Synthesize JOIN SQL via POST /generateSql")
+    p_gsql.add_argument("--start", action="append", required=True, help="Start column(s) as table.column (repeatable or comma-separated)")
+    p_gsql.add_argument("--end", action="append", required=True, help="Target column(s) as table.column (repeatable or comma-separated)")
+    p_gsql.add_argument("--join", choices=["LEFT", "INNER"], default="LEFT", help="JOIN type")
+    p_gsql.add_argument("--dialect", choices=["mysql", "postgres", "ansi"], default="mysql", help="SQL dialect")
+    p_gsql.add_argument("--min", type=int, default=1, help="Min hops")
+    p_gsql.add_argument("--max", type=int, default=8, help="Max hops (<= 15)")
+    p_gsql.add_argument("--direct", action="store_true", help="Restrict to direct 1-hop edges")
+    p_gsql.add_argument("--limit", type=int, default=0, help="Max candidate paths (1..1000)")
+    p_gsql.add_argument("--sql-only", action="store_true", help="Print only synthesized SQL text")
+    p_gsql.set_defaults(func=cmd_generate_sql)
+
     p_imp = sub.add_parser("impact", parents=[common], help="Analyze upstream/downstream column change impact")
     p_imp.add_argument("field", help="Origin column formatted as table.column")
     p_imp.add_argument("--direction", choices=["downstream", "upstream", "both"], default="downstream")
@@ -444,6 +527,19 @@ def build_parser():
     p_add_n.add_argument("--type", dest="col_type", default="", help="Optional column data type")
     p_add_n.add_argument("--comment", default="", help="Optional column comment")
     p_add_n.set_defaults(func=cmd_add_node)
+
+    p_upd_n = sub.add_parser("update-node", parents=[common], help="Update an existing field node by table.column or numeric ID")
+    p_upd_n.add_argument("--field", default="", help="Column selector formatted as table.column")
+    p_upd_n.add_argument("--id", type=int, default=-1, help="Numeric node ID selector")
+    p_upd_n.add_argument("--label", default="", help="Optional new table label")
+    p_upd_n.add_argument("--name", default="", help="Optional new column name")
+    p_upd_n.add_argument("--degree", type=int, default=0, help="Optional new required incoming degree (>= 1)")
+    uniq_grp = p_upd_n.add_mutually_exclusive_group()
+    uniq_grp.add_argument("--unique", dest="unique", action="store_true", default=None, help="Set unique=true")
+    uniq_grp.add_argument("--not-unique", dest="unique", action="store_false", help="Set unique=false")
+    p_upd_n.add_argument("--type", dest="col_type", default=None, help="Optional column data type")
+    p_upd_n.add_argument("--comment", default=None, help="Optional column comment")
+    p_upd_n.set_defaults(func=cmd_update_node)
 
     p_del_n = sub.add_parser("delete-node", parents=[common], help="Delete a field node by table.column or numeric ID")
     p_del_n.add_argument("--field", default="", help="Column formatted as table.column")

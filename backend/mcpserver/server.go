@@ -286,6 +286,13 @@ func (s *Server) handleSingle(ctx context.Context, raw json.RawMessage) (resp an
 			Result:  map[string]any{"resources": s.listResources()},
 		}, true, 0
 
+	case "resources/templates/list":
+		return rpcSuccessWire{
+			JSONRPC: JSONRPCVersion,
+			ID:      respID,
+			Result:  map[string]any{"resourceTemplates": s.listResourceTemplates()},
+		}, true, 0
+
 	case "resources/read":
 		var params struct {
 			URI string `json:"uri"`

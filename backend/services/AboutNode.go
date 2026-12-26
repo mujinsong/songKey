@@ -6,6 +6,8 @@ import (
 	"songKey/dao"
 	"songKey/domain"
 	"songKey/global"
+	"songKey/myUtils"
+	"strings"
 )
 
 // CreateNode creates a graph node using global.Graph.
@@ -27,9 +29,46 @@ func SetNode(node *domain.Node) (*domain.Result, error) {
 }
 
 // SetNodeWithStore updates a graph node via the supplied GraphStore.
+// When node.Id < 0, it resolves a unique node by (Label, Name) selector.
 func SetNodeWithStore(ctx context.Context, store dao.GraphStore, node *domain.Node) (*domain.Result, error) {
 	if store == nil {
 		return nil, fmt.Errorf("graph store is not initialized")
+	}
+	if node == nil {
+		return nil, fmt.Errorf("node payload is required")
+	}
+	if node.Id < 0 {
+		cp := *node
+		cp.Normalize()
+		lbl := strings.TrimSpace(cp.Label)
+		col := strings.TrimSpace(cp.DisplayName())
+		if lbl == "" || col == "" {
+			return nil, fmt.Errorf("node id >= 0 or (label, name) selector is required")
+		}
+		if err := myUtils.ValidateIdentifier(lbl); err != nil {
+			return nil, err
+		}
+		if err := myUtils.ValidateIdentifier(col); err != nil {
+			return nil, err
+		}
+		mRes, err := store.MatchNode(ctx, &domain.Node{
+			Id:         -1,
+			Label:      lbl,
+			Name:       col,
+			Properties: map[string]string{"name": col},
+		})
+		if err != nil {
+			return nil, err
+		}
+		if mRes == nil || len(mRes.Nodes) == 0 {
+			return nil, fmt.Errorf("field node %s.%s not found", lbl, col)
+		}
+		if len(mRes.Nodes) > 1 {
+			return nil, fmt.Errorf("field node %s.%s matched multiple (%d) nodes; pass numeric id", lbl, col, len(mRes.Nodes))
+		}
+		resolved := *node
+		resolved.Id = mRes.Nodes[0].Id
+		return store.SetNode(ctx, &resolved)
 	}
 	return store.SetNode(ctx, node)
 }

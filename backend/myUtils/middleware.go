@@ -48,6 +48,7 @@ func RequestLoggerMiddleware(ctx context.Context, c *app.RequestContext) {
 		reqID = generateRequestID()
 	}
 	c.Header("X-Request-ID", reqID)
+	c.Header("X-Content-Type-Options", "nosniff")
 	c.Set("request_id", reqID)
 
 	start := time.Now()

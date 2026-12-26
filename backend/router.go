@@ -31,7 +31,10 @@ func NewServer(deps *Dependencies) *server.Hertz {
 	if deps != nil && deps.Config != nil && deps.Config.ServerAddr != "" {
 		addr = deps.Config.ServerAddr
 	}
-	r := server.Default(server.WithHostPorts(addr))
+	r := server.Default(
+		server.WithHostPorts(addr),
+		server.WithMaxRequestBodySize(16*1024*1024),
+	)
 	r.Use(myUtils.RequestLoggerMiddleware)
 	r.Use(myUtils.CORSMiddleware)
 	r.Use(myUtils.GlobalErrorHandler)

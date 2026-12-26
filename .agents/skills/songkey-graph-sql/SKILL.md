@@ -22,12 +22,12 @@ Use songKey as an application-layer schema graph engine instead of guessing JOIN
 
 ### 1. Discover & Ingest Schema
 - **Inspect existing graph first**: Call `songkey_get_graph` with `{"summary_only": true}` (or read resource `songkey://graph/summary`; CLI: `python3 scripts/songkey_cli.py graph --summary`) to see loaded tables, columns, `unique` keys, `degree >= 2` requirements, and cross-table links.
-- **Offline SQL DDL**: Call `songkey_import_ddl` (`import-ddl --file schema.sql [--infer] [--replace]`) to parse `CREATE TABLE`, inline `REFERENCES`, `ALTER TABLE ... ADD FOREIGN KEY`, and composite-PK degrees idempotently (pass `clear_existing: true` / `--replace` to clear existing graph after DDL parses cleanly).
+- **Offline SQL DDL**: Call `songkey_import_ddl` (`import-ddl --file schema.sql [--infer] [--replace]`) to parse `CREATE TABLE`, `DROP TABLE [IF EXISTS]`, inline `REFERENCES`, `ALTER TABLE ... ADD / MODIFY / CHANGE / RENAME / DROP [COLUMN / FOREIGN KEY / CONSTRAINT]`, `RENAME TABLE`, `CREATE [UNIQUE] INDEX`, `COMMENT ON COLUMN`, and composite-PK degrees idempotently (pass `clear_existing: true` / `--replace` to clear existing graph after DDL parses cleanly).
 - **Live MySQL / RDS**: Call `songkey_inspect_rds` first, then `songkey_sync_rds` (`sync-rds [--tables ...] [--infer] [--replace]`).
 
 ### 2. Compute JOIN Paths & Executable SQL
 1. Choose exact `table.column` names for `start_fields` and `end_fields`.
-2. Call `songkey_query_path` (or `songkey_generate_sql`) with `dialect` (`"mysql"`, `"postgres"`, `"ansi"`), `join_type` (`"LEFT"` or `"INNER"`), and hop bounds (`max`: `6`–`10`).
+2. Call `songkey_query_path` (or `songkey_generate_sql`; CLI: `query-path` or `generate-sql [--sql-only]`) with `dialect` (`"mysql"`, `"postgres"`, `"ansi"`), `join_type` (`"LEFT"` or `"INNER"`), and hop bounds (`max`: `6`–`10`).
 3. **Handling composite in-degree (`degree > 1`) failures**:
    - If `paths` is empty and the target or intermediate column requires `degree >= 2` (for example a composite primary key table such as `user_roles`), inspect incoming cross-table edges via `songkey_get_graph` (`summary_only: true`).
    - Supply **all** required upstream columns together in `start_fields` (e.g., `["users.id", "roles.id"]`) and re-run `songkey_query_path`.
@@ -37,12 +37,12 @@ Use songKey as an application-layer schema graph engine instead of guessing JOIN
 - Review `impacted_tables` and `by_depth` hops to identify downstream foreign keys, dependent queries, and upstream sources.
 
 ### 4. Custom Logical Links & Snapshots
-- Use `songkey_manage_node` and `songkey_manage_relation` (with `from_field` / `to_field` and `bidirectional: true`), or `scripts/songkey_cli.py` (`add-node`, `delete-node`, `link --from <table>.<col> --to <table>.<col> [--bidirectional]`, `unlink`), to model undocumented application-level joins without adding database foreign keys.
+- Use `songkey_manage_node` and `songkey_manage_relation` (with `from_field` / `to_field` and `bidirectional: true`), or `scripts/songkey_cli.py` (`add-node`, `update-node`, `delete-node`, `link --from <table>.<col> --to <table>.<col> [--bidirectional]`, `unlink`), to model undocumented application-level joins without adding database foreign keys.
 - Use `songkey_graph_snapshot` (`action: "export"` / `"import"` / `"clear"`, with optional `mode: "replace"` on import), `scripts/songkey_cli.py export`, `scripts/songkey_cli.py import-graph --file snapshot.json [--replace]`, or `scripts/songkey_cli.py clear-graph` to back up, replace, clear, or transfer graph state across environments.
 
 ---
 
 ## Reference & Verification
 
-- Detailed parameter schemas for all 10 MCP tools, 3 resources, 3 prompts, and client config examples: [references/api-and-mcp.md](./references/api-and-mcp.md)
+- Detailed parameter schemas for all 10 MCP tools, 3 resources + 1 template (`songkey://graph/table/{label}`), 3 prompts, and client config examples: [references/api-and-mcp.md](./references/api-and-mcp.md)
 - Always verify server readiness first (`songkey://health` or `python3 scripts/songkey_cli.py health`) and confirm every generated SQL table/column appears in the returned `paths` or `sql.tables`.

@@ -82,9 +82,39 @@ func MatchRelationWithStore(ctx context.Context, store dao.GraphStore, relation 
 }
 
 // SetRelationWithStore updates a relationship's properties via the supplied GraphStore.
+// When relation.Id < 0, it resolves a unique relationship by (from_node, to_node, type) selector.
 func SetRelationWithStore(ctx context.Context, store dao.GraphStore, relation *domain.Relation) (*domain.Result, error) {
 	if store == nil {
 		return nil, fmt.Errorf("graph store is not initialized")
+	}
+	if relation == nil {
+		return nil, fmt.Errorf("relation payload is required")
+	}
+	if relation.Id < 0 {
+		hasSelector := (relation.FromNode != nil && relation.FromNode.HasSelector()) ||
+			(relation.ToNode != nil && relation.ToNode.HasSelector()) ||
+			strings.TrimSpace(relation.Type) != ""
+		if !hasSelector {
+			return nil, fmt.Errorf("relation id >= 0 or (from_node, to_node, type) selector is required")
+		}
+		mRes, err := store.MatchRelation(ctx, &domain.Relation{
+			Id:       -1,
+			Type:     strings.TrimSpace(relation.Type),
+			FromNode: relation.FromNode,
+			ToNode:   relation.ToNode,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if mRes == nil || len(mRes.Relations) == 0 {
+			return nil, fmt.Errorf("matching relation not found")
+		}
+		if len(mRes.Relations) > 1 {
+			return nil, fmt.Errorf("relation selector matched multiple (%d) relations; pass numeric id", len(mRes.Relations))
+		}
+		resolved := *relation
+		resolved.Id = mRes.Relations[0].Id
+		return store.SetRelation(ctx, &resolved)
 	}
 	return store.SetRelation(ctx, relation)
 }

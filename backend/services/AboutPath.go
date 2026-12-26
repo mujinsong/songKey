@@ -226,6 +226,59 @@ func QueryPathWithStore(ctx context.Context, store dao.GraphStore, query *domain
 
 	filtered := FilterPathsByDegree(startIDs, rawPaths)
 	filtered.SQL = GenerateSQLWithDialect(startIDs, endIDs, filtered, query.JoinType, query.Dialect)
+	if len(filtered.Paths) > 0 && filtered.SQL != nil {
+		usedStarts := make(map[int64]bool, len(startIDs))
+		reachedEnds := make(map[int64]bool, len(endIDs))
+		for _, p := range filtered.Paths {
+			if len(p.Nodes) == 0 {
+				continue
+			}
+			usedStarts[p.Nodes[0].Id] = true
+			reachedEnds[p.Nodes[len(p.Nodes)-1].Id] = true
+		}
+		nodeLabelByID := make(map[int64]string, len(filtered.Nodes))
+		for _, nd := range filtered.Nodes {
+			nd.Normalize()
+			nodeLabelByID[nd.Id] = formatNodeLabel(nd)
+		}
+		describeID := func(id int64) string {
+			if lbl, ok := nodeLabelByID[id]; ok {
+				return lbl
+			}
+			if mRes, mErr := store.MatchNode(ctx, &domain.Node{Id: id}); mErr == nil && mRes != nil && len(mRes.Nodes) > 0 {
+				nd := mRes.Nodes[0]
+				nd.Normalize()
+				lbl := formatNodeLabel(nd)
+				nodeLabelByID[id] = lbl
+				return lbl
+			}
+			return fmt.Sprintf("node#%d", id)
+		}
+
+		missingEndSeen := make(map[int64]bool)
+		var missingEnds []string
+		for _, eid := range endIDs {
+			if !reachedEnds[eid] && !missingEndSeen[eid] {
+				missingEndSeen[eid] = true
+				missingEnds = append(missingEnds, describeID(eid))
+			}
+		}
+		if len(missingEnds) > 0 {
+			filtered.SQL.Warnings = append(filtered.SQL.Warnings, fmt.Sprintf("部分终点字段未找到满足入度条件的可达路径，已从 SELECT 中省略: %s", strings.Join(missingEnds, ", ")))
+		}
+
+		unusedStartSeen := make(map[int64]bool)
+		var unusedStarts []string
+		for _, sid := range startIDs {
+			if !usedStarts[sid] && !unusedStartSeen[sid] {
+				unusedStartSeen[sid] = true
+				unusedStarts = append(unusedStarts, describeID(sid))
+			}
+		}
+		if len(unusedStarts) > 0 {
+			filtered.SQL.Warnings = append(filtered.SQL.Warnings, fmt.Sprintf("部分起点字段未参与任何有效可达路径，已从 WHERE 中省略: %s", strings.Join(unusedStarts, ", ")))
+		}
+	}
 
 	// Populate dedicated SQL for each individual valid path (pulling in sibling paths
 	// when a path traverses degree > 1 composite-key nodes).

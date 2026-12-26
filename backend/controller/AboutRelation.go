@@ -8,6 +8,7 @@ import (
 	"songKey/domain"
 	"songKey/myUtils"
 	"songKey/services"
+	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/common/utils"
@@ -64,18 +65,19 @@ func (h *Handler) SetRelation(ctx context.Context, c *app.RequestContext) {
 		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
 		return
 	}
-	if rel.Id < 0 {
-		respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, "relation id >= 0 is required")
-		return
-	}
 	res, err := services.SetRelationWithStore(ctx, h.Graph, rel)
 	if err != nil {
 		log.Println("SetRelation-Fail:", err)
-		if errors.Is(err, myUtils.ErrInvalidIdentifier) {
-			respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
+		msg := err.Error()
+		if errors.Is(err, myUtils.ErrInvalidIdentifier) ||
+			strings.Contains(msg, "selector") ||
+			strings.Contains(msg, "not found") ||
+			strings.Contains(msg, "matched multiple") ||
+			strings.Contains(msg, "id >= 0") {
+			respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, msg)
 			return
 		}
-		respondErr(c, consts.StatusInternalServerError, constants.ERROR, err.Error())
+		respondErr(c, consts.StatusInternalServerError, constants.ERROR, msg)
 		return
 	}
 	respondOK(c, "success", utils.H{"result": res})

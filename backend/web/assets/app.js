@@ -315,7 +315,7 @@
         end_node: state.endIds,
         min,
         max,
-        is_direct: false,
+        is_direct: $("check-is-direct").checked,
         join_type: joinType,
         dialect,
       });
@@ -601,6 +601,23 @@
         e.target.value = "";
       }
     };
+    $("btn-swap-endpoints").onclick = () => {
+      const prevStarts = state.startIds;
+      state.startIds = state.endIds;
+      state.endIds = prevStarts;
+      renderChips();
+      syncHighlights();
+      if (state.lastQueryResult && state.startIds.length > 0 && state.endIds.length > 0) {
+        runQueryPath();
+      } else {
+        resetQueryOutput();
+      }
+    };
+    $("check-is-direct").onchange = () => {
+      if (state.lastQueryResult && state.startIds.length > 0 && state.endIds.length > 0) {
+        runQueryPath();
+      }
+    };
     $("btn-clear-starts").onclick = () => {
       state.startIds = [];
       resetQueryOutput();
@@ -678,7 +695,11 @@
       }
     };
 
-    $("btn-import-graph").onclick = () => $("import-file-input").click();
+    let importReplaceNext = false;
+    $("btn-import-graph").onclick = (e) => {
+      importReplaceNext = !!(e && e.shiftKey);
+      $("import-file-input").click();
+    };
     $("btn-clear-graph").onclick = async () => {
       if (!window.confirm("确定要清空当前图谱中的全部节点和关系吗？此操作不可撤销。")) {
         return;
@@ -698,6 +719,8 @@
     };
     $("import-file-input").onchange = async (e) => {
       const file = e.target.files && e.target.files[0];
+      const forceReplace = importReplaceNext;
+      importReplaceNext = false;
       e.target.value = "";
       if (!file) return;
       try {
@@ -705,6 +728,9 @@
         const payload = JSON.parse(text);
         if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
           throw new Error("快照文件必须是 JSON 对象");
+        }
+        if (forceReplace && !payload.mode) {
+          payload.mode = "replace";
         }
         const res = await api("/importGraph", "POST", payload);
         const r = (res.attach && res.attach.result) || {};
@@ -790,6 +816,11 @@
         return;
       }
       const name = $("create-node-name").value.trim();
+      const deg = parseInt($("create-node-degree").value || "1", 10);
+      if (isNaN(deg) || deg < 1) {
+        showToast("所需入度 (Degree) 必须为 >= 1 的整数", true);
+        return;
+      }
       props.name = name;
       try {
         await api("/createNode", "POST", [
@@ -797,7 +828,7 @@
             label: $("create-node-label").value.trim(),
             name,
             unique: $("create-node-unique").checked,
-            degree: parseInt($("create-node-degree").value || "1", 10),
+            degree: deg,
             properties: props,
           },
         ]);
@@ -939,6 +970,10 @@
       }
       const name = $("edit-node-name").value.trim();
       const deg = parseInt($("edit-node-degree").value || "1", 10);
+      if (isNaN(deg) || deg < 1) {
+        showToast("所需入度 (Degree) 必须为 >= 1 的整数", true);
+        return;
+      }
       props.name = name;
       props.degree = String(deg);
       try {

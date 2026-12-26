@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"songKey/myUtils"
 	"songKey/services"
 	"strconv"
 	"strings"
@@ -14,7 +15,20 @@ const (
 	ResourceGraphSummary  = "songkey://graph/summary"
 	ResourceGraphSnapshot = "songkey://graph/snapshot"
 	ResourceHealth        = "songkey://health"
+	ResourceTablePrefix   = "songkey://graph/table/"
+	ResourceTableTemplate = "songkey://graph/table/{label}"
 )
+
+func (s *Server) listResourceTemplates() []ResourceTemplate {
+	return []ResourceTemplate{
+		{
+			URITemplate: ResourceTableTemplate,
+			Name:        "Table Subgraph Schema",
+			Description: "Columns (unique, degree, type, comment) and foreign-key relations for a single table label.",
+			MimeType:    "application/json",
+		},
+	}
+}
 
 func (s *Server) listResources() []Resource {
 	return []Resource{
@@ -111,6 +125,24 @@ func (s *Server) readResource(ctx context.Context, uri string) ([]ResourceConten
 		return []ResourceContents{{URI: uri, MimeType: "application/json", Text: string(b)}}, nil
 
 	default:
+		if strings.HasPrefix(uri, ResourceTablePrefix) {
+			label := strings.TrimSpace(strings.TrimPrefix(uri, ResourceTablePrefix))
+			if label == "" || myUtils.ValidateIdentifier(label) != nil {
+				return nil, &JSONRPCError{Code: CodeInvalidParams, Message: fmt.Sprintf("invalid table label in resource URI %q", uri)}
+			}
+			res, err := services.GetGraphFilteredWithStore(ctx, s.Graph, label)
+			if err != nil {
+				return nil, &JSONRPCError{Code: CodeInternalError, Message: err.Error()}
+			}
+			if res == nil || len(res.Nodes) == 0 {
+				return nil, &JSONRPCError{Code: CodeResourceNotFound, Message: "table resource not found: " + label}
+			}
+			b, err := json.MarshalIndent(buildGraphSummary(res), "", "  ")
+			if err != nil {
+				return nil, &JSONRPCError{Code: CodeInternalError, Message: err.Error()}
+			}
+			return []ResourceContents{{URI: uri, MimeType: "application/json", Text: string(b)}}, nil
+		}
 		return nil, &JSONRPCError{Code: CodeResourceNotFound, Message: "resource not found: " + uri}
 	}
 }

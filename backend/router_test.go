@@ -552,4 +552,37 @@ func TestClearGraphAndReplaceImportHTTPEndpoints(t *testing.T) {
 	if code != http.StatusOK || lnkBody["status_code"] != float64(200) {
 		t.Fatalf("POST /createRelation by (label, name) failed: code=%d body=%+v", code, lnkBody)
 	}
+	codeSetRel, setRelBody := performJSON(t, srv2, http.MethodPost, "/setRelation", map[string]any{
+		"from_node":  map[string]any{"label": "orders", "name": "order_no"},
+		"to_node":    map[string]any{"label": "users", "name": "email"},
+		"type":       "CUSTOM_LINK",
+		"properties": map[string]string{"note": "v2"},
+	})
+	if codeSetRel != http.StatusOK || setRelBody["status_code"] != float64(200) {
+		t.Fatalf("POST /setRelation by selector failed: code=%d body=%+v", codeSetRel, setRelBody)
+	}
+	codeBadSetRel, _ := performJSON(t, srv2, http.MethodPost, "/setRelation", map[string]any{
+		"properties": map[string]string{"note": "x"},
+	})
+	if codeBadSetRel != http.StatusBadRequest {
+		t.Fatalf("expected 400 on POST /setRelation without id or selector, got %d", codeBadSetRel)
+	}
+
+	// 4. Update node by (label, name) without numeric ID, reject negative degree, and verify nosniff header
+	code, updBody := performJSON(t, srv2, http.MethodPost, "/setNode", []map[string]any{
+		{"label": "orders", "name": "total_amount", "degree": 2},
+	})
+	if code != http.StatusOK || updBody["status_code"] != float64(200) {
+		t.Fatalf("POST /setNode by (label, name) failed: code=%d body=%+v", code, updBody)
+	}
+	codeBadDeg, _ := performJSON(t, srv2, http.MethodPost, "/createNode", []map[string]any{
+		{"label": "orders", "name": "bad_deg", "degree": -1},
+	})
+	if codeBadDeg != http.StatusBadRequest {
+		t.Fatalf("expected 400 on negative degree in POST /createNode, got %d", codeBadDeg)
+	}
+	wNosniff := ut.PerformRequest(srv2.Engine, http.MethodGet, "/health", nil)
+	if wNosniff.Result().Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options: nosniff, got %q", wNosniff.Result().Header.Get("X-Content-Type-Options"))
+	}
 }

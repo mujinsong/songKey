@@ -885,3 +885,235 @@ ALTER TABLE team_notes ALTER COLUMN score SET DATA TYPE INTEGER USING score::int
 		t.Fatalf("expected legacy_txt replaced by body, got %+v", oldLegacy.Nodes)
 	}
 }
+
+func TestDDLRenameColumnPreservesFKsRenameTableDropColumnAndAutoincrement(t *testing.T) {
+	// 1. Single-batch SQLite AUTOINCREMENT + RENAME COLUMN + DROP COLUMN + RENAME TO
+	ddl := `
+CREATE TABLE parents (
+  id INTEGER AUTOINCREMENT PRIMARY KEY,
+  code TEXT,
+  obsolete TEXT
+);
+CREATE TABLE children (
+  id INTEGER PRIMARY KEY,
+  parent_id INTEGER REFERENCES parents(id)
+);
+ALTER TABLE parents RENAME COLUMN code TO ext_code;
+ALTER TABLE parents DROP COLUMN obsolete;
+ALTER TABLE parents RENAME TO org_parents;
+`
+	tables, fks, err := ParseMySQLDDL(ddl)
+	if err != nil {
+		t.Fatalf("ParseMySQLDDL failed: %v", err)
+	}
+	if len(tables) != 2 || tables[0].Table != "org_parents" {
+		t.Fatalf("expected renamed table org_parents, got %+v", tables)
+	}
+	pFields := make(map[string]domain.FieldInfo)
+	for _, f := range tables[0].Fields {
+		pFields[f.Field] = f
+	}
+	if pFields["id"].Extra != "auto_increment" || pFields["id"].Key != "PRI" {
+		t.Fatalf("expected SQLite AUTOINCREMENT mapped to auto_increment PRI, got %+v", pFields["id"])
+	}
+	if _, hasOld := pFields["code"]; hasOld {
+		t.Fatalf("expected code renamed to ext_code")
+	}
+	if got := pFields["ext_code"].Type; got != "text" {
+		t.Fatalf("expected ext_code to preserve type=text, got %q", got)
+	}
+	if _, hasDrop := pFields["obsolete"]; hasDrop {
+		t.Fatalf("expected obsolete column dropped")
+	}
+	if len(fks) != 1 || fks[0].ReferencedTableName != "org_parents" || fks[0].ReferencedColumnName != "id" {
+		t.Fatalf("expected FK rewritten to org_parents.id, got %+v", fks)
+	}
+
+	// 2. Two-stage incremental in-place column rename, drop column, and table rename preserving IDs & FKs
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `
+CREATE TABLE accounts (id BIGINT PRIMARY KEY, email VARCHAR(128) UNIQUE, legacy_col TEXT);
+CREATE TABLE invoices (id BIGINT PRIMARY KEY, account_id BIGINT REFERENCES accounts(id));
+`,
+	}); err != nil {
+		t.Fatalf("stage 1 import failed: %v", err)
+	}
+	origAcctID := findDemoNodeID(t, store, "accounts", "id")
+	origEmailID := findDemoNodeID(t, store, "accounts", "email")
+
+	stage2 := `
+ALTER TABLE accounts RENAME COLUMN email TO contact_email;
+ALTER TABLE accounts DROP COLUMN IF EXISTS legacy_col;
+ALTER TABLE accounts RENAME TO customer_accounts;
+`
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: stage2}); err != nil {
+		t.Fatalf("stage 2 migration failed: %v", err)
+	}
+
+	newAcctID := findDemoNodeID(t, store, "customer_accounts", "id")
+	newEmailID := findDemoNodeID(t, store, "customer_accounts", "contact_email")
+	if newAcctID != origAcctID || newEmailID != origEmailID {
+		t.Fatalf("expected in-place renames to preserve node IDs: id %d->%d email %d->%d", origAcctID, newAcctID, origEmailID, newEmailID)
+	}
+	emailRes, _ := store.MatchNode(ctx, &domain.Node{Id: newEmailID})
+	if len(emailRes.Nodes) != 1 || !emailRes.Nodes[0].IsUnique {
+		t.Fatalf("expected contact_email to keep unique=true, got %+v", emailRes.Nodes)
+	}
+	oldDrop, _ := store.MatchNode(ctx, &domain.Node{Id: -1, Label: "customer_accounts", Name: "legacy_col", Properties: map[string]string{"name": "legacy_col"}})
+	if len(oldDrop.Nodes) != 0 {
+		t.Fatalf("expected legacy_col deleted, got %+v", oldDrop.Nodes)
+	}
+
+	qRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"invoices.id"},
+		EndFields:   []string{"customer_accounts.contact_email"},
+		Max:         6,
+	})
+	if err != nil || len(qRes.Paths) == 0 {
+		t.Fatalf("expected FK path invoices.id -> customer_accounts.contact_email preserved after rename (err=%v, paths=%d)", err, len(qRes.Paths))
+	}
+
+	// 3. Standalone MySQL RENAME TABLE
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `RENAME TABLE customer_accounts TO accounts_v2;`,
+	}); err != nil {
+		t.Fatalf("standalone RENAME TABLE failed: %v", err)
+	}
+	v2ID := findDemoNodeID(t, store, "accounts_v2", "id")
+	if v2ID != origAcctID {
+		t.Fatalf("expected RENAME TABLE to preserve node ID %d, got %d", origAcctID, v2ID)
+	}
+}
+
+func TestDDLDropTableDropForeignKeyMixedAlterAndDeferredRenameIndex(t *testing.T) {
+	// 1. Single-batch: DROP TABLE removes staging, deferred COMMENT/INDEX follow RENAME COLUMN + RENAME TO,
+	//    and DROP FOREIGN KEY removes fk_x.
+	singleDDL := `
+COMMENT ON COLUMN public.items.old_code IS 'item sku';
+CREATE UNIQUE INDEX idx_items_code ON public.items (old_code);
+CREATE TABLE staging (id BIGINT PRIMARY KEY);
+DROP TABLE IF EXISTS staging CASCADE;
+CREATE TABLE items (
+  id BIGINT PRIMARY KEY,
+  old_code VARCHAR(32)
+);
+CREATE TABLE item_tags (
+  id BIGINT PRIMARY KEY,
+  item_id BIGINT,
+  CONSTRAINT fk_x FOREIGN KEY (item_id) REFERENCES items(id)
+);
+ALTER TABLE item_tags DROP FOREIGN KEY fk_x;
+ALTER TABLE items RENAME COLUMN old_code TO sku;
+ALTER TABLE items RENAME TO catalog_items;
+`
+	tables, fks, err := ParseMySQLDDL(singleDDL)
+	if err != nil {
+		t.Fatalf("ParseMySQLDDL failed: %v", err)
+	}
+	if len(fks) != 0 {
+		t.Fatalf("expected fk_x dropped in single batch, got %+v", fks)
+	}
+	var catalogTbl *schemaTableInput
+	for i := range tables {
+		if tables[i].Table == "staging" {
+			t.Fatalf("expected staging table dropped, got %+v", tables)
+		}
+		if tables[i].Table == "catalog_items" {
+			catalogTbl = &tables[i]
+		}
+	}
+	if catalogTbl == nil {
+		t.Fatalf("expected catalog_items table, got %+v", tables)
+	}
+	foundSKU := false
+	for _, f := range catalogTbl.Fields {
+		if f.Field == "sku" {
+			foundSKU = true
+			if f.Key != "UNI" || f.Comment != "item sku" {
+				t.Fatalf("expected deferred index UNI and comment propagated to catalog_items.sku, got %+v", f)
+			}
+		}
+	}
+	if !foundSKU {
+		t.Fatalf("expected sku field on catalog_items, got %+v", catalogTbl.Fields)
+	}
+
+	// 2. Two-stage incremental: mixed ADD/MODIFY/RENAME ALTER, DROP CONSTRAINT, and DROP TABLE IF EXISTS
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `
+CREATE TABLE users (
+  id BIGINT PRIMARY KEY,
+  name VARCHAR(32) COMMENT '姓名',
+  old_tag VARCHAR(32)
+);
+CREATE TABLE orders (
+  id BIGINT PRIMARY KEY,
+  user_id BIGINT,
+  CONSTRAINT fk_ord_user FOREIGN KEY (user_id) REFERENCES users(id)
+);
+CREATE TABLE temp_logs (id BIGINT PRIMARY KEY);
+`,
+	}); err != nil {
+		t.Fatalf("stage 1 import failed: %v", err)
+	}
+	origOldTagID := findDemoNodeID(t, store, "users", "old_tag")
+
+	stage2 := `
+ALTER TABLE users
+  ADD COLUMN dept_id BIGINT,
+  MODIFY COLUMN name VARCHAR(128),
+  RENAME COLUMN old_tag TO tag;
+ALTER TABLE orders DROP CONSTRAINT fk_ord_user;
+DROP TABLE IF EXISTS temp_logs;
+`
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: stage2}); err != nil {
+		t.Fatalf("stage 2 import failed: %v", err)
+	}
+	tagID := findDemoNodeID(t, store, "users", "tag")
+	if tagID != origOldTagID {
+		t.Fatalf("expected users.tag to keep old_tag node ID %d, got %d", origOldTagID, tagID)
+	}
+	nameID := findDemoNodeID(t, store, "users", "name")
+	nameRes, _ := store.MatchNode(ctx, &domain.Node{Id: nameID})
+	if len(nameRes.Nodes) != 1 || nameRes.Nodes[0].Properties["type"] != "varchar(128)" || nameRes.Nodes[0].Properties["comment"] != "姓名" {
+		t.Fatalf("expected users.name updated to varchar(128) preserving comment '姓名', got %+v", nameRes.Nodes)
+	}
+	deptID := findDemoNodeID(t, store, "users", "dept_id")
+	userID := findDemoNodeID(t, store, "users", "id")
+	stRel, _ := store.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "SAME_TABLE", FromNode: &domain.Node{Id: userID}, ToNode: &domain.Node{Id: deptID}})
+	if len(stRel.Relations) != 1 {
+		t.Fatalf("expected SAME_TABLE edge from users.id to newly added users.dept_id, got %d", len(stRel.Relations))
+	}
+	fkLeft, _ := store.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "FK"})
+	if len(fkLeft.Relations) != 0 {
+		t.Fatalf("expected fk_ord_user bidirectional edges removed, got %+v", fkLeft.Relations)
+	}
+	tempLeft, _ := store.MatchNode(ctx, &domain.Node{Id: -1, Label: "temp_logs"})
+	if len(tempLeft.Nodes) != 0 {
+		t.Fatalf("expected temp_logs nodes deleted, got %+v", tempLeft.Nodes)
+	}
+
+	// 3. Stage 3: mysqldump-style DROP TABLE IF EXISTS orders; CREATE TABLE orders (...) with ClearExisting: false
+	stage3 := `
+DROP TABLE IF EXISTS orders;
+CREATE TABLE orders (id BIGINT PRIMARY KEY, total DECIMAL(10,2));
+`
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: stage3}); err != nil {
+		t.Fatalf("stage 3 import failed: %v", err)
+	}
+	staleOrderUserID, _ := store.MatchNode(ctx, &domain.Node{Id: -1, Label: "orders", Name: "user_id", Properties: map[string]string{"name": "user_id"}})
+	if len(staleOrderUserID.Nodes) != 0 {
+		t.Fatalf("expected stale orders.user_id removed after DROP+CREATE orders, got %+v", staleOrderUserID.Nodes)
+	}
+	_ = findDemoNodeID(t, store, "orders", "id")
+	_ = findDemoNodeID(t, store, "orders", "total")
+
+	// 4. Standalone idempotent DROP TABLE IF EXISTS on missing table succeeds cleanly
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: `DROP TABLE IF EXISTS does_not_exist;`}); err != nil {
+		t.Fatalf("expected standalone DROP TABLE IF EXISTS to succeed, got %v", err)
+	}
+}

@@ -100,6 +100,14 @@ type Resource struct {
 	MimeType    string `json:"mimeType,omitempty"`
 }
 
+// ResourceTemplate describes a parameterized read-only MCP resource URI template.
+type ResourceTemplate struct {
+	URITemplate string `json:"uriTemplate"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	MimeType    string `json:"mimeType,omitempty"`
+}
+
 // ResourceContents holds the body of a read MCP resource.
 type ResourceContents struct {
 	URI      string `json:"uri"`

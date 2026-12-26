@@ -735,3 +735,45 @@ func TestMCPNullAndObjectRequestIDRejectedAndManageRelationSelectorUpdate(t *tes
 		t.Fatalf("expected -32602 for invalid direction in prompt, got code=%d resp=%+v", badDirCode, badDirResp)
 	}
 }
+
+func TestMCPResourceTemplatesTableReadAndNonObjectToolArgs(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	// 1. resources/templates/list exposes songkey://graph/table/{label}
+	tplResp, _, _ := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":80,"method":"resources/templates/list"}`)
+	if tplResp.Error != nil || !strings.Contains(string(tplResp.Result), ResourceTableTemplate) {
+		t.Fatalf("expected resource template %s, got %s (err=%+v)", ResourceTableTemplate, string(tplResp.Result), tplResp.Error)
+	}
+
+	// 2. resources/read for valid table, missing table, and invalid label
+	tblResp, _, _ := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":81,"method":"resources/read","params":{"uri":"songkey://graph/table/orders"}}`)
+	var readRes struct {
+		Contents []ResourceContents `json:"contents"`
+	}
+	if tblResp.Error != nil || json.Unmarshal(tblResp.Result, &readRes) != nil ||
+		len(readRes.Contents) != 1 || !strings.Contains(readRes.Contents[0].Text, `"order_no"`) {
+		t.Fatalf("expected orders table summary JSON, got %s (err=%+v)", string(tblResp.Result), tblResp.Error)
+	}
+	missResp, _, missCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":82,"method":"resources/read","params":{"uri":"songkey://graph/table/missing_tbl"}}`)
+	if missCode != CodeResourceNotFound || missResp.Error == nil {
+		t.Fatalf("expected -32002 for missing table resource, got code=%d resp=%+v", missCode, missResp)
+	}
+	badResp, _, badCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":83,"method":"resources/read","params":{"uri":"songkey://graph/table/bad;ident"}}`)
+	if badCode != CodeInvalidParams || badResp.Error == nil {
+		t.Fatalf("expected -32602 for invalid table label URI, got code=%d resp=%+v", badCode, badResp)
+	}
+
+	// 3. tools/call rejects non-object arguments array
+	arrResp, _, arrCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":84,"method":"tools/call","params":{"name":"songkey_get_graph","arguments":[1,2]}}`)
+	if arrCode != CodeInvalidParams || arrResp.Error == nil {
+		t.Fatalf("expected -32602 for non-object tool arguments, got code=%d resp=%+v", arrCode, arrResp)
+	}
+
+	// 4. songkey_manage_node rejects degree < 1 for match action
+	degResp, _, _ := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":85,"method":"tools/call","params":{"name":"songkey_manage_node","arguments":{"action":"match","degree":0}}}`)
+	var degTool CallToolResult
+	if degResp.Error != nil || json.Unmarshal(degResp.Result, &degTool) != nil || !degTool.IsError {
+		t.Fatalf("expected IsError=true for match with degree=0, got resp=%+v result=%s", degResp, string(degResp.Result))
+	}
+}

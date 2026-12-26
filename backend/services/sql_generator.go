@@ -361,6 +361,13 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 			}
 		}
 
+		if len(p.Relations) == 0 && len(p.Nodes) == 1 {
+			col := p.Nodes[0].DisplayName()
+			if col == "" {
+				col = "id"
+			}
+			addStep(fmt.Sprintf("%s.%s (起点即终点)", instanceTable[pathInstKeys[0]], col))
+		}
 		for i, rel := range p.Relations {
 			if i+1 >= len(p.Nodes) {
 				continue

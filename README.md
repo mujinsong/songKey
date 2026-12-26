@@ -267,11 +267,11 @@ cd backend && go run .
 | | `POST /clearGraph` | 清空当前图谱中的全部节点与关系并返回删除计数 |
 | **节点 CRUD** | `POST /createNode` | 批量或单个创建字段节点（支持对象或数组） |
 | | `POST /matchNode` | 按 `id` / `label` / `unique` / `degree` / `properties` 检索节点 |
-| | `POST /setNode` | 按 `id` 批量更新节点标签、属性、`unique` 与 `degree` |
+| | `POST /setNode` | 按 `id` 或 `(label, name)` 批量更新节点标签、属性、`unique` 与 `degree` |
 | | `POST /deleteNodes` | 按条件/ID 级联删除节点及关联边（空条件返回 `400`） |
 | **关系 CRUD** | `POST /createRelation` | 在两个已有节点 ID 间创建有向关系 |
 | | `POST /matchRelation` | 按关系类型、起止节点条件或属性检索关系 |
-| | `POST /setRelation` | 按关系 `id` 更新属性与 `to_node_is_unique` |
+| | `POST /setRelation` | 按关系 `id` 或 `(from_node, to_node, type)` 选择器更新属性与 `to_node_is_unique` |
 | | `POST /deleteRelations` | 按 `ids` 数组或 `relations` 条件删除边（空条件返回 `400`） |
 | **路径与 SQL** | `POST /queryPath` | 按数字 ID 或 `"表.字段"` 查询入度可达路径，支持 `mysql`/`postgres`/`ansi` SQL 方言 |
 | | `POST /generateSql` | 基于起终点或直接传入子图生成多方言 `LEFT`/`INNER JOIN` SQL |
@@ -280,7 +280,7 @@ cd backend && go run .
 | | `POST /getFieldMessage` | 查询指定表数组（如 `["users","orders"]`）的字段结构 |
 | | `GET /ChangeRdsDb?dbName=xxx` | 线程安全切换 MySQL 数据库（兼容别名 `/changeRdsDb`） |
 | | `POST /syncRdsToGraph` | 一键同步指定表或全库字段、表内连通、外键与逻辑推断边（支持 `clear_existing: true` 先清空再同步） |
-| | `POST /importDdl` | 离线解析 `CREATE TABLE`、`ALTER TABLE ADD COLUMN / PRIMARY KEY / UNIQUE / FOREIGN KEY`、`CREATE [UNIQUE] INDEX` 与 `COMMENT ON COLUMN`（含行内 `REFERENCES`、PostgreSQL `pg_dump` dollar-quoted 语法、复合主键 `degree`）并幂等导入图谱（支持 `clear_existing: true` 校验成功后清空再导入） |
+| | `POST /importDdl` | 离线解析 `CREATE TABLE`、`DROP TABLE [IF EXISTS]`、`ALTER TABLE ADD / MODIFY / CHANGE / RENAME / DROP [COLUMN / FOREIGN KEY / CONSTRAINT]`、`RENAME TABLE`、`CREATE [UNIQUE] INDEX`、`COMMENT ON COLUMN` 与 SQLite `AUTOINCREMENT`（含行内 `REFERENCES`、PostgreSQL `pg_dump` dollar-quoted 语法、复合主键 `degree`）并幂等导入图谱（支持 `clear_existing: true` 校验成功后清空再导入） |
 
 ### `curl` 实战示例
 
@@ -361,7 +361,7 @@ curl -s -X POST http://localhost:8090/importGraph \
 
 **暴露的 MCP 能力清单**：
 - **10 个 MCP Tools**：`songkey_get_graph`（支持 `summary_only=true` 低 Token 摘要）、`songkey_query_path`、`songkey_generate_sql`、`songkey_impact_analysis`、`songkey_import_ddl`、`songkey_sync_rds`、`songkey_inspect_rds`、`songkey_manage_node`、`songkey_manage_relation`、`songkey_graph_snapshot`。
-- **3 个 MCP Resources**：`songkey://graph/summary`、`songkey://graph/snapshot`、`songkey://health`。
+- **3 个 MCP Resources + 1 个 Resource Template**：`songkey://graph/summary`、`songkey://graph/snapshot`、`songkey://health` 及 `songkey://graph/table/{label}`。
 - **3 个 MCP Prompts**：`join_tables_sql`、`analyze_column_change`、`model_schema_from_ddl`。
 
 ### 2. Agent Skill（渐进式工作流 + Python 零依赖 CLI）
@@ -371,8 +371,10 @@ curl -s -X POST http://localhost:8090/importGraph \
   ```bash
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 graph --summary
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 query-path --start users.id,roles.id --end user_roles.granted_at --dialect postgres
+  python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 generate-sql --start users.id --end categories.name --dialect mysql --sql-only
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 impact orders.user_id --direction both
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 import-graph --file snapshot.json --replace
+  python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 update-node --field orders.total_amount --degree 2 --comment "订单总额"
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 clear-graph
   ```
 

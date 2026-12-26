@@ -49,26 +49,8 @@ func (s *Neo4jStore) Ping(ctx context.Context) error {
 }
 
 func (s *Neo4jStore) CreateNode(ctx context.Context, node *domain.Node) (*domain.Result, error) {
-	if node != nil {
-		node.Normalize()
-		if colName := node.DisplayName(); colName != "" && node.Label != "" {
-			if err := ValidateIdentifier(node.Label); err != nil {
-				return nil, err
-			}
-			if err := ValidateIdentifier(colName); err != nil {
-				return nil, err
-			}
-			dup, err := RunReadWithParams(ctx, s.driver, s.database,
-				"MATCH (n:"+node.Label+" {name: $name}) RETURN n LIMIT 1",
-				map[string]any{"name": colName},
-			)
-			if err != nil {
-				return nil, err
-			}
-			if dup != nil && len(dup.Nodes) > 0 {
-				return nil, fmt.Errorf("%w: %s.%s already exists (id=%d)", domain.ErrDuplicateNode, node.Label, colName, dup.Nodes[0].Id)
-			}
-		}
+	if node != nil && node.Degree < 0 {
+		return nil, fmt.Errorf("node degree must be >= 1 (got %d)", node.Degree)
 	}
 	cy := CypherStruct{}
 	cy.CreateNode(node).ReturnNode()
@@ -76,7 +58,48 @@ func (s *Neo4jStore) CreateNode(ctx context.Context, node *domain.Node) (*domain
 	if err != nil {
 		return nil, err
 	}
-	return RunWriteWithParams(ctx, s.driver, s.database, q, params)
+	colName := ""
+	if node != nil {
+		colName = node.DisplayName()
+	}
+
+	session, err := s.newSession(ctx, neo4j.AccessModeWrite)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := session.Close(ctx); closeErr != nil {
+			log.Println("session-close-error:", closeErr)
+		}
+	}()
+
+	out, err := session.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
+		if node != nil && colName != "" && node.Label != "" {
+			dupRes, err := tx.Run(ctx,
+				"MATCH (n:"+node.Label+" {name: $name}) RETURN id(n) AS dupId LIMIT 1",
+				map[string]any{"name": colName},
+			)
+			if err != nil {
+				return nil, err
+			}
+			if dupRes.Next(ctx) {
+				dupID, _ := dupRes.Record().Get("dupId")
+				return nil, fmt.Errorf("%w: %s.%s already exists (id=%v)", domain.ErrDuplicateNode, node.Label, colName, dupID)
+			}
+			if err := dupRes.Err(); err != nil {
+				return nil, err
+			}
+		}
+		res, err := tx.Run(ctx, q, params)
+		if err != nil {
+			return nil, err
+		}
+		return CollectResult(ctx, res, true)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out.(*domain.Result), nil
 }
 
 // SetNode updates a node matched purely by id(n0) = $id, safely replacing its label if node.Label is provided,
@@ -84,6 +107,9 @@ func (s *Neo4jStore) CreateNode(ctx context.Context, node *domain.Node) (*domain
 func (s *Neo4jStore) SetNode(ctx context.Context, node *domain.Node) (*domain.Result, error) {
 	if node == nil || node.Id < 0 {
 		return nil, fmt.Errorf("valid node id >= 0 is required")
+	}
+	if node.Degree < 0 {
+		return nil, fmt.Errorf("node degree must be >= 1 (got %d)", node.Degree)
 	}
 	node.Normalize()
 	if node.Label != "" {
@@ -675,7 +701,10 @@ func (s *Neo4jStore) QueryRawPaths(ctx context.Context, startIDs, endIDs []int64
 	}
 
 	hopRange := fmt.Sprintf("%d..%d", minHops, maxHops)
-	cypher := fmt.Sprintf(s.queryTemplate, hopRange)
+	cypher := s.queryTemplate
+	if strings.Contains(s.queryTemplate, "%s") {
+		cypher = fmt.Sprintf(s.queryTemplate, hopRange)
+	}
 	params := map[string]any{
 		"startIds": startIDs,
 		"endIds":   endIDs,

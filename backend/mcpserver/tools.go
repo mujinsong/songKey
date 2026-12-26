@@ -194,6 +194,10 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	trimmedArgs := bytes.TrimSpace(rawArgs)
 	if len(trimmedArgs) == 0 || bytes.Equal(trimmedArgs, []byte("null")) {
 		rawArgs = json.RawMessage("{}")
+		trimmedArgs = rawArgs
+	}
+	if trimmedArgs[0] != '{' {
+		return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "tool arguments must be a JSON object"}
 	}
 
 	switch name {
@@ -411,12 +415,12 @@ func (s *Server) handleManageNode(ctx context.Context, rawArgs json.RawMessage) 
 	if args.ID != nil && *args.ID < 0 {
 		return toolError(fmt.Sprintf("id must be >= 0 (got %d)", *args.ID)), nil
 	}
+	if args.Degree != nil && *args.Degree < 1 {
+		return toolError(fmt.Sprintf("degree must be >= 1 (got %d)", *args.Degree)), nil
+	}
 
 	switch strings.ToLower(strings.TrimSpace(args.Action)) {
 	case "create":
-		if args.Degree != nil && *args.Degree < 1 {
-			return toolError(fmt.Sprintf("degree must be >= 1 (got %d)", *args.Degree)), nil
-		}
 		props := copyStringMap(args.Properties)
 		if colName != "" {
 			props["name"] = colName
@@ -446,9 +450,6 @@ func (s *Server) handleManageNode(ctx context.Context, rawArgs json.RawMessage) 
 		return toolJSON(res)
 
 	case "update":
-		if args.Degree != nil && *args.Degree < 1 {
-			return toolError(fmt.Sprintf("degree must be >= 1 (got %d)", *args.Degree)), nil
-		}
 		var existing domain.Node
 		if args.ID != nil && *args.ID >= 0 {
 			mRes, err := services.MatchNodeWithStore(ctx, s.Graph, &domain.Node{Id: *args.ID})

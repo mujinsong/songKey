@@ -28,11 +28,12 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 		linkTable = *req.LinkTableFields
 	}
 
-	tables, fks, orphanAlters, orphanIndexes, orphanComments, err := parseMySQLDDLDetailed(req.DDL)
+	tables, fks, orphanAlters, orphanIndexes, orphanComments, orphanDropTables, orphanDropFKs, sawDropTable, err := parseMySQLDDLDetailed(req.DDL)
 	if err != nil {
 		return nil, err
 	}
-	if !req.ClearExisting && (len(orphanAlters) > 0 || len(orphanIndexes) > 0 || len(orphanComments) > 0) {
+	mutatedGraph := sawDropTable
+	if !req.ClearExisting && (len(orphanDropTables) > 0 || len(orphanDropFKs) > 0 || len(orphanAlters) > 0 || len(orphanIndexes) > 0 || len(orphanComments) > 0) {
 		if eg, gErr := graphStore.GetAllGraph(ctx); gErr == nil && eg != nil {
 			nodesByTable := make(map[string][]domain.Node)
 			for _, nd := range eg.Nodes {
@@ -44,6 +45,14 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 				nodesByTable[nd.Label] = append(nodesByTable[nd.Label], nd)
 			}
 			hydratedIdx := make(map[string]int)
+			for _, dt := range orphanDropTables {
+				if _, err := graphStore.DeleteNodes(ctx, []*domain.Node{{Id: -1, Label: dt}}); err != nil {
+					return nil, fmt.Errorf("drop table nodes %s: %w", dt, err)
+				}
+				delete(nodesByTable, dt)
+				delete(hydratedIdx, dt)
+				mutatedGraph = true
+			}
 			ensureHydrated := func(tbl string) (int, bool) {
 				if idx, ok := hydratedIdx[tbl]; ok {
 					return idx, true
@@ -68,22 +77,180 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 				return idx, true
 			}
 			for _, alterRes := range orphanAlters {
-				if idx, ok := ensureHydrated(alterRes.table); ok {
-					for _, mf := range alterRes.modifiedFields {
-						tables[idx].Fields = mergeModifiedField(tables[idx].Fields, mf)
+				idx, ok := ensureHydrated(alterRes.table)
+				if !ok && len(alterRes.addedFields) > 0 {
+					idx = len(tables)
+					tables = append(tables, schemaTableInput{
+						Table:  alterRes.table,
+						Fields: append([]domain.FieldInfo(nil), alterRes.addedFields...),
+					})
+					hydratedIdx[alterRes.table] = idx
+					ok = true
+				} else if ok && len(alterRes.addedFields) > 0 {
+					for _, af := range alterRes.addedFields {
+						tables[idx].Fields = mergeModifiedField(tables[idx].Fields, af)
 					}
-					for _, rf := range alterRes.renamedFields {
-						tables[idx].Fields = applyRenamedField(tables[idx].Fields, rf)
-						if rf.oldName != "" && rf.oldName != rf.field.Field {
-							_, _ = graphStore.DeleteNodes(ctx, []*domain.Node{{
-								Id:         -1,
-								Label:      alterRes.table,
-								Name:       rf.oldName,
-								Properties: map[string]string{"name": rf.oldName},
-							}})
+				}
+				if len(alterRes.droppedFKConstraints) > 0 {
+					curTbl := alterRes.table
+					if ok {
+						curTbl = tables[idx].Table
+					}
+					for _, cName := range alterRes.droppedFKConstraints {
+						fks = filterFKsOnDropConstraint(fks, curTbl, cName)
+						orphanDropFKs = append(orphanDropFKs, droppedFKSpec{table: curTbl, constraint: cName})
+					}
+				}
+				if !ok {
+					continue
+				}
+				for _, mf := range alterRes.modifiedFields {
+					tables[idx].Fields = mergeModifiedField(tables[idx].Fields, mf)
+				}
+				for _, rf := range alterRes.renamedFields {
+					curTbl := tables[idx].Table
+					if rf.oldName != "" && rf.oldName != rf.field.Field {
+						oldNodeIdx := -1
+						newExists := false
+						for ni, nd := range nodesByTable[curTbl] {
+							col := nd.DisplayName()
+							if col == rf.oldName {
+								oldNodeIdx = ni
+							}
+							if col == rf.field.Field {
+								newExists = true
+							}
+						}
+						if oldNodeIdx >= 0 && !newExists {
+							oldNode := nodesByTable[curTbl][oldNodeIdx]
+							props := make(map[string]string, len(oldNode.Properties)+1)
+							for k, v := range oldNode.Properties {
+								props[k] = v
+							}
+							props["name"] = rf.field.Field
+							if _, err := graphStore.SetNode(ctx, &domain.Node{
+								Id:         oldNode.Id,
+								Label:      curTbl,
+								Name:       rf.field.Field,
+								IsUnique:   oldNode.IsUnique,
+								Degree:     oldNode.EffectiveDegree(),
+								Properties: props,
+							}); err != nil {
+								return nil, fmt.Errorf("rename node %s.%s -> %s: %w", curTbl, rf.oldName, rf.field.Field, err)
+							}
+							oldNode.Name = rf.field.Field
+							oldNode.Properties = props
+							nodesByTable[curTbl][oldNodeIdx] = oldNode
+							mutatedGraph = true
+						} else if oldNodeIdx >= 0 && newExists {
+							if _, err := graphStore.DeleteNodes(ctx, []*domain.Node{{Id: nodesByTable[curTbl][oldNodeIdx].Id}}); err != nil {
+								return nil, fmt.Errorf("remove obsolete renamed node %s.%s: %w", curTbl, rf.oldName, err)
+							}
+							nodesByTable[curTbl] = append(nodesByTable[curTbl][:oldNodeIdx], nodesByTable[curTbl][oldNodeIdx+1:]...)
+							mutatedGraph = true
+						}
+						rewriteFKColumnsOnRename(fks, curTbl, rf.oldName, rf.field.Field)
+					}
+					tables[idx].Fields = applyRenamedField(tables[idx].Fields, rf)
+				}
+				for _, dc := range alterRes.droppedCols {
+					curTbl := tables[idx].Table
+					tables[idx].Fields = applyDroppedFields(tables[idx].Fields, []string{dc})
+					fks = filterFKsOnDropColumn(fks, curTbl, dc)
+					if _, err := graphStore.DeleteNodes(ctx, []*domain.Node{{
+						Id:         -1,
+						Label:      curTbl,
+						Name:       dc,
+						Properties: map[string]string{"name": dc},
+					}}); err != nil {
+						return nil, fmt.Errorf("drop column node %s.%s: %w", curTbl, dc, err)
+					}
+					kept := make([]domain.Node, 0, len(nodesByTable[curTbl]))
+					for _, nd := range nodesByTable[curTbl] {
+						if nd.DisplayName() != dc {
+							kept = append(kept, nd)
 						}
 					}
-					applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
+					nodesByTable[curTbl] = kept
+					mutatedGraph = true
+				}
+				applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
+				if alterRes.newTableName != "" && alterRes.newTableName != tables[idx].Table {
+					oldT := tables[idx].Table
+					newT := alterRes.newTableName
+					for ni, nd := range nodesByTable[oldT] {
+						props := make(map[string]string, len(nd.Properties)+1)
+						for k, v := range nd.Properties {
+							props[k] = v
+						}
+						if col := nd.DisplayName(); col != "" {
+							props["name"] = col
+						}
+						if _, err := graphStore.SetNode(ctx, &domain.Node{
+							Id:         nd.Id,
+							Label:      newT,
+							Name:       nd.DisplayName(),
+							IsUnique:   nd.IsUnique,
+							Degree:     nd.EffectiveDegree(),
+							Properties: props,
+						}); err != nil {
+							return nil, fmt.Errorf("rename table node %s.%s -> %s: %w", oldT, nd.DisplayName(), newT, err)
+						}
+						nd.Label = newT
+						nd.Properties = props
+						nodesByTable[oldT][ni] = nd
+						mutatedGraph = true
+					}
+					tables[idx].Table = newT
+					nodesByTable[newT] = append(nodesByTable[newT], nodesByTable[oldT]...)
+					delete(nodesByTable, oldT)
+					delete(hydratedIdx, oldT)
+					hydratedIdx[newT] = idx
+					rewriteFKTableOnRename(fks, oldT, newT)
+					for i := range orphanDropFKs {
+						if orphanDropFKs[i].table == oldT {
+							orphanDropFKs[i].table = newT
+						}
+					}
+				}
+			}
+			if len(orphanDropFKs) > 0 {
+				var dropRelIDs []int64
+				seenRelID := make(map[int64]bool)
+				tableNodeIDs := make(map[string]map[int64]bool)
+				for tbl, nds := range nodesByTable {
+					m := make(map[int64]bool, len(nds))
+					for _, nd := range nds {
+						m[nd.Id] = true
+					}
+					tableNodeIDs[tbl] = m
+				}
+				for _, r := range eg.Relations {
+					if r.Type != "FK" {
+						continue
+					}
+					cname := r.Properties["constraint"]
+					if cname == "" {
+						continue
+					}
+					for _, spec := range orphanDropFKs {
+						if cname != spec.constraint {
+							continue
+						}
+						idSet := tableNodeIDs[spec.table]
+						fromMatch := r.FromNode != nil && (r.FromNode.Label == spec.table || idSet[r.FromNode.Id])
+						toMatch := r.ToNode != nil && (r.ToNode.Label == spec.table || idSet[r.ToNode.Id])
+						if (fromMatch || toMatch) && !seenRelID[r.Id] {
+							seenRelID[r.Id] = true
+							dropRelIDs = append(dropRelIDs, r.Id)
+						}
+					}
+				}
+				if len(dropRelIDs) > 0 {
+					if _, err := graphStore.DeleteRelations(ctx, &domain.DeleteRelationsRequest{Ids: dropRelIDs}); err != nil {
+						return nil, fmt.Errorf("drop FK constraint relations: %w", err)
+					}
+					mutatedGraph = true
 				}
 			}
 			for _, idxRes := range orphanIndexes {
@@ -102,8 +269,25 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 				}
 			}
 		}
+	} else if req.ClearExisting && len(orphanAlters) > 0 {
+		tables, fks = materializeOrphanAddedTables(tables, fks, orphanAlters)
 	}
+	nonEmptyTables := make([]schemaTableInput, 0, len(tables))
+	for _, ti := range tables {
+		if len(ti.Fields) > 0 {
+			nonEmptyTables = append(nonEmptyTables, ti)
+		}
+	}
+	tables = nonEmptyTables
 	if len(tables) == 0 && len(fks) == 0 {
+		if mutatedGraph {
+			return &domain.SyncRDSResult{
+				Database:     "ddl",
+				SyncedTables: []string{},
+				Nodes:        []domain.Node{},
+				Relations:    []domain.Relation{},
+			}, nil
+		}
 		return nil, fmt.Errorf("no valid CREATE TABLE or ALTER TABLE statements matched any table in DDL")
 	}
 	if req.ClearExisting {
@@ -115,37 +299,245 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 	return syncSchemaToGraph(ctx, graphStore, "ddl", tables, fks, importFK, linkTable, req.InferRelations)
 }
 
+func materializeOrphanAddedTables(tables []schemaTableInput, fks []domain.ForeignKeyInfo, orphanAlters []alterTableResult) ([]schemaTableInput, []domain.ForeignKeyInfo) {
+	idxByTable := make(map[string]int, len(tables))
+	for i, ti := range tables {
+		idxByTable[ti.Table] = i
+	}
+	for _, alterRes := range orphanAlters {
+		idx, exists := idxByTable[alterRes.table]
+		if !exists && len(alterRes.addedFields) > 0 {
+			idx = len(tables)
+			idxByTable[alterRes.table] = idx
+			tables = append(tables, schemaTableInput{
+				Table:  alterRes.table,
+				Fields: append([]domain.FieldInfo(nil), alterRes.addedFields...),
+			})
+			exists = true
+		} else if exists && len(alterRes.addedFields) > 0 {
+			for _, af := range alterRes.addedFields {
+				tables[idx].Fields = mergeModifiedField(tables[idx].Fields, af)
+			}
+		}
+		if len(alterRes.droppedFKConstraints) > 0 {
+			curTbl := alterRes.table
+			if exists {
+				curTbl = tables[idx].Table
+			}
+			for _, cName := range alterRes.droppedFKConstraints {
+				fks = filterFKsOnDropConstraint(fks, curTbl, cName)
+			}
+		}
+		if !exists {
+			continue
+		}
+		for _, mf := range alterRes.modifiedFields {
+			tables[idx].Fields = mergeModifiedField(tables[idx].Fields, mf)
+		}
+		for _, rf := range alterRes.renamedFields {
+			tables[idx].Fields = applyRenamedField(tables[idx].Fields, rf)
+			if rf.oldName != "" && rf.oldName != rf.field.Field {
+				rewriteFKColumnsOnRename(fks, tables[idx].Table, rf.oldName, rf.field.Field)
+			}
+		}
+		if len(alterRes.droppedCols) > 0 {
+			tables[idx].Fields = applyDroppedFields(tables[idx].Fields, alterRes.droppedCols)
+			for _, dc := range alterRes.droppedCols {
+				fks = filterFKsOnDropColumn(fks, tables[idx].Table, dc)
+			}
+		}
+		applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
+		if alterRes.newTableName != "" && alterRes.newTableName != tables[idx].Table {
+			oldT := tables[idx].Table
+			newT := alterRes.newTableName
+			tables[idx].Table = newT
+			delete(idxByTable, oldT)
+			idxByTable[newT] = idx
+			rewriteFKTableOnRename(fks, oldT, newT)
+		}
+	}
+	nonEmpty := make([]schemaTableInput, 0, len(tables))
+	for _, ti := range tables {
+		if len(ti.Fields) > 0 {
+			nonEmpty = append(nonEmpty, ti)
+		}
+	}
+	return nonEmpty, fks
+}
+
 // ParseMySQLDDL parses CREATE TABLE statements (MySQL dialect) into table metadata and foreign keys.
 func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, error) {
-	tables, fks, _, _, _, err := parseMySQLDDLDetailed(ddl)
+	tables, fks, orphanAlters, _, _, _, _, sawDropTable, err := parseMySQLDDLDetailed(ddl)
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(tables) == 0 && len(fks) == 0 {
+	if len(orphanAlters) > 0 {
+		tables, fks = materializeOrphanAddedTables(tables, fks, orphanAlters)
+	} else {
+		nonEmpty := make([]schemaTableInput, 0, len(tables))
+		for _, ti := range tables {
+			if len(ti.Fields) > 0 {
+				nonEmpty = append(nonEmpty, ti)
+			}
+		}
+		tables = nonEmpty
+	}
+	if len(tables) == 0 && len(fks) == 0 && !sawDropTable {
 		return nil, nil, fmt.Errorf("no valid CREATE TABLE or ALTER TABLE FOREIGN KEY statements found in DDL")
 	}
 	return tables, fks, nil
 }
 
-func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, []alterTableResult, []createIndexResult, []columnCommentResult, error) {
+func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, []alterTableResult, []createIndexResult, []columnCommentResult, []string, []droppedFKSpec, bool, error) {
 	cleaned := stripSQLComments(ddl)
 	stmts := splitSQLStatements(cleaned)
 
 	var tables []schemaTableInput
 	var fks []domain.ForeignKeyInfo
-	var alters []alterTableResult
-	var indexes []createIndexResult
-	var comments []columnCommentResult
+	var deferredAlters []alterTableResult
+	var deferredIndexes []createIndexResult
+	var deferredComments []columnCommentResult
 	var orphanAlters []alterTableResult
 	var orphanIndexes []createIndexResult
 	var orphanComments []columnCommentResult
+	var orphanDropTables []string
+	dropTableSeen := make(map[string]bool)
+	var orphanDropFKs []droppedFKSpec
+	sawDropTable := false
 	tableSeen := make(map[string]bool)
 	tableIdxByName := make(map[string]int)
+	tableRenameMap := make(map[string]string)
+	colRenameMap := make(map[string]string)
+
+	resolveTable := func(t string) string {
+		cur := t
+		for hop := 0; hop < 16; hop++ {
+			next, ok := tableRenameMap[cur]
+			if !ok || next == "" || next == cur {
+				break
+			}
+			cur = next
+		}
+		return cur
+	}
+	resolveCol := func(t, c string) string {
+		cur := c
+		for hop := 0; hop < 16; hop++ {
+			next, ok := colRenameMap[t+"\x00"+cur]
+			if !ok || next == "" || next == cur {
+				break
+			}
+			cur = next
+		}
+		return cur
+	}
+
+	applyAlter := func(alterRes alterTableResult, allowCreate bool) bool {
+		targetTbl := alterRes.table
+		idx, exists := tableIdxByName[targetTbl]
+		if !exists {
+			if mapped := resolveTable(targetTbl); mapped != targetTbl {
+				if mIdx, ok := tableIdxByName[mapped]; ok {
+					targetTbl = mapped
+					idx = mIdx
+					exists = true
+				}
+			}
+		}
+		if !exists && allowCreate && len(alterRes.addedFields) > 0 {
+			tableSeen[targetTbl] = true
+			idx = len(tables)
+			tableIdxByName[targetTbl] = idx
+			tables = append(tables, schemaTableInput{
+				Table:  targetTbl,
+				Fields: append([]domain.FieldInfo(nil), alterRes.addedFields...),
+			})
+			exists = true
+		} else if exists && len(alterRes.addedFields) > 0 {
+			for _, af := range alterRes.addedFields {
+				tables[idx].Fields = mergeModifiedField(tables[idx].Fields, af)
+			}
+		}
+		if !exists {
+			return false
+		}
+		for _, mf := range alterRes.modifiedFields {
+			tables[idx].Fields = mergeModifiedField(tables[idx].Fields, mf)
+		}
+		for _, rf := range alterRes.renamedFields {
+			tables[idx].Fields = applyRenamedField(tables[idx].Fields, rf)
+			if rf.oldName != "" && rf.oldName != rf.field.Field {
+				rewriteFKColumnsOnRename(fks, tables[idx].Table, rf.oldName, rf.field.Field)
+				colRenameMap[tables[idx].Table+"\x00"+rf.oldName] = rf.field.Field
+			}
+		}
+		if len(alterRes.droppedCols) > 0 {
+			tables[idx].Fields = applyDroppedFields(tables[idx].Fields, alterRes.droppedCols)
+			for _, dc := range alterRes.droppedCols {
+				fks = filterFKsOnDropColumn(fks, tables[idx].Table, dc)
+			}
+		}
+		if len(alterRes.droppedFKConstraints) > 0 {
+			for _, cName := range alterRes.droppedFKConstraints {
+				fks = filterFKsOnDropConstraint(fks, tables[idx].Table, cName)
+				orphanDropFKs = append(orphanDropFKs, droppedFKSpec{table: tables[idx].Table, constraint: cName})
+			}
+		}
+		applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
+		if alterRes.newTableName != "" && alterRes.newTableName != tables[idx].Table {
+			oldT := tables[idx].Table
+			newT := alterRes.newTableName
+			tables[idx].Table = newT
+			delete(tableIdxByName, oldT)
+			tableIdxByName[newT] = idx
+			tableSeen[newT] = true
+			tableRenameMap[oldT] = newT
+			prefix := oldT + "\x00"
+			var toCopy [][2]string
+			for k, v := range colRenameMap {
+				if strings.HasPrefix(k, prefix) {
+					toCopy = append(toCopy, [2]string{newT + "\x00" + strings.TrimPrefix(k, prefix), v})
+				}
+			}
+			for _, kv := range toCopy {
+				colRenameMap[kv[0]] = kv[1]
+			}
+			rewriteFKTableOnRename(fks, oldT, newT)
+			for i := range orphanDropFKs {
+				if orphanDropFKs[i].table == oldT {
+					orphanDropFKs[i].table = newT
+				}
+			}
+		}
+		return true
+	}
 
 	for _, stmt := range stmts {
+		if droppedTbls, okDrop := parseDropTableStatement(stmt); okDrop {
+			sawDropTable = true
+			for _, dt := range droppedTbls {
+				target := dt
+				if _, ok := tableIdxByName[target]; !ok {
+					if mapped := resolveTable(dt); mapped != dt {
+						target = mapped
+					}
+				}
+				if idx, exists := tableIdxByName[target]; exists {
+					tables[idx].Fields = nil
+					delete(tableIdxByName, target)
+					delete(tableSeen, target)
+					fks = filterFKsOnDropTable(fks, target)
+				} else if !dropTableSeen[dt] {
+					dropTableSeen[dt] = true
+					orphanDropTables = append(orphanDropTables, dt)
+				}
+			}
+			continue
+		}
+
 		ti, tableFKs, ok, err := parseCreateTableStatement(stmt)
 		if err != nil {
-			return nil, nil, nil, nil, nil, err
+			return nil, nil, nil, nil, nil, nil, nil, false, err
 		}
 		if ok {
 			if tableSeen[ti.Table] {
@@ -160,65 +552,94 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 
 		if alterRes, okAlter := parseAlterTableConstraints(stmt); okAlter {
 			fks = append(fks, alterRes.fks...)
-			alters = append(alters, alterRes)
+			if !applyAlter(alterRes, false) &&
+				(len(alterRes.pkCols) > 0 || len(alterRes.uniqueCols) > 0 || len(alterRes.mulCols) > 0 ||
+					len(alterRes.addedFields) > 0 || len(alterRes.modifiedFields) > 0 ||
+					len(alterRes.renamedFields) > 0 || len(alterRes.droppedCols) > 0 ||
+					len(alterRes.droppedFKConstraints) > 0 || alterRes.newTableName != "") {
+				deferredAlters = append(deferredAlters, alterRes)
+			}
+			continue
+		}
+
+		if renames, okRen := parseRenameTableStatement(stmt); okRen {
+			for _, alterRes := range renames {
+				if !applyAlter(alterRes, false) {
+					deferredAlters = append(deferredAlters, alterRes)
+				}
+			}
 			continue
 		}
 
 		if idxRes, okIdx := parseCreateIndexStatement(stmt); okIdx {
-			indexes = append(indexes, idxRes)
+			if idx, exists := tableIdxByName[idxRes.table]; exists {
+				applyTableFieldKeys(tables[idx].Fields, nil, idxRes.uniqueCols, idxRes.mulCols)
+			} else {
+				deferredIndexes = append(deferredIndexes, idxRes)
+			}
 			continue
 		}
 
 		if tbl, col, comment, okCmt := parseCommentOnColumnStatement(stmt); okCmt {
-			comments = append(comments, columnCommentResult{table: tbl, col: col, comment: comment})
+			if idx, exists := tableIdxByName[tbl]; exists {
+				for fi := range tables[idx].Fields {
+					if tables[idx].Fields[fi].Field == col {
+						tables[idx].Fields[fi].Comment = comment
+						break
+					}
+				}
+			} else {
+				deferredComments = append(deferredComments, columnCommentResult{table: tbl, col: col, comment: comment})
+			}
 		}
 	}
 
-	for _, alterRes := range alters {
-		idx, exists := tableIdxByName[alterRes.table]
-		if !exists && len(alterRes.addedFields) > 0 {
-			tableSeen[alterRes.table] = true
-			idx = len(tables)
-			tableIdxByName[alterRes.table] = idx
-			tables = append(tables, schemaTableInput{
-				Table:  alterRes.table,
-				Fields: append([]domain.FieldInfo(nil), alterRes.addedFields...),
-			})
-			exists = true
-		} else if exists && len(alterRes.addedFields) > 0 {
-			for _, af := range alterRes.addedFields {
-				tables[idx].Fields = mergeModifiedField(tables[idx].Fields, af)
+	// Retry deferred ALTER / INDEX / COMMENT statements without allowCreate so ImportDDLWithStore
+	// can hydrate existing tables from graphStore before creating new ones.
+	for _, alterRes := range deferredAlters {
+		if !applyAlter(alterRes, false) {
+			if len(alterRes.pkCols) > 0 || len(alterRes.uniqueCols) > 0 || len(alterRes.mulCols) > 0 ||
+				len(alterRes.addedFields) > 0 || len(alterRes.modifiedFields) > 0 ||
+				len(alterRes.renamedFields) > 0 || len(alterRes.droppedCols) > 0 ||
+				len(alterRes.droppedFKConstraints) > 0 || alterRes.newTableName != "" {
+				orphanAlters = append(orphanAlters, alterRes)
 			}
-		}
-		if exists {
-			for _, mf := range alterRes.modifiedFields {
-				tables[idx].Fields = mergeModifiedField(tables[idx].Fields, mf)
-			}
-			for _, rf := range alterRes.renamedFields {
-				tables[idx].Fields = applyRenamedField(tables[idx].Fields, rf)
-			}
-			applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
-		} else if len(alterRes.pkCols) > 0 || len(alterRes.uniqueCols) > 0 || len(alterRes.mulCols) > 0 || len(alterRes.modifiedFields) > 0 || len(alterRes.renamedFields) > 0 {
-			orphanAlters = append(orphanAlters, alterRes)
 		}
 	}
-	for _, idxRes := range indexes {
-		if idx, exists := tableIdxByName[idxRes.table]; exists {
-			applyTableFieldKeys(tables[idx].Fields, nil, idxRes.uniqueCols, idxRes.mulCols)
+	for _, idxRes := range deferredIndexes {
+		resolvedTbl := resolveTable(idxRes.table)
+		resolvedUni := make([]string, len(idxRes.uniqueCols))
+		for i, col := range idxRes.uniqueCols {
+			resolvedUni[i] = resolveCol(resolvedTbl, col)
+		}
+		resolvedMul := make([]string, len(idxRes.mulCols))
+		for i, col := range idxRes.mulCols {
+			resolvedMul[i] = resolveCol(resolvedTbl, col)
+		}
+		resolvedIdx := createIndexResult{
+			table:      resolvedTbl,
+			uniqueCols: resolvedUni,
+			mulCols:    resolvedMul,
+		}
+		if idx, exists := tableIdxByName[resolvedTbl]; exists {
+			applyTableFieldKeys(tables[idx].Fields, nil, resolvedUni, resolvedMul)
 		} else {
-			orphanIndexes = append(orphanIndexes, idxRes)
+			orphanIndexes = append(orphanIndexes, resolvedIdx)
 		}
 	}
-	for _, cmt := range comments {
-		if idx, exists := tableIdxByName[cmt.table]; exists {
+	for _, cmt := range deferredComments {
+		resolvedTbl := resolveTable(cmt.table)
+		resolvedCol := resolveCol(resolvedTbl, cmt.col)
+		resolvedCmt := columnCommentResult{table: resolvedTbl, col: resolvedCol, comment: cmt.comment}
+		if idx, exists := tableIdxByName[resolvedTbl]; exists {
 			for fi := range tables[idx].Fields {
-				if tables[idx].Fields[fi].Field == cmt.col {
+				if tables[idx].Fields[fi].Field == resolvedCol {
 					tables[idx].Fields[fi].Comment = cmt.comment
 					break
 				}
 			}
 		} else {
-			orphanComments = append(orphanComments, cmt)
+			orphanComments = append(orphanComments, resolvedCmt)
 		}
 	}
 
@@ -257,7 +678,7 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 		}
 	}
 
-	return tables, fks, orphanAlters, orphanIndexes, orphanComments, nil
+	return tables, fks, orphanAlters, orphanIndexes, orphanComments, orphanDropTables, orphanDropFKs, sawDropTable, nil
 }
 
 func matchDollarQuoteTag(s string, pos int) string {
@@ -780,15 +1201,173 @@ type renamedFieldSpec struct {
 	field   domain.FieldInfo
 }
 
+type droppedFKSpec struct {
+	table      string
+	constraint string
+}
+
 type alterTableResult struct {
-	table          string
-	fks            []domain.ForeignKeyInfo
-	pkCols         []string
-	uniqueCols     []string
-	mulCols        []string
-	addedFields    []domain.FieldInfo
-	modifiedFields []domain.FieldInfo
-	renamedFields  []renamedFieldSpec
+	table                string
+	newTableName         string
+	fks                  []domain.ForeignKeyInfo
+	pkCols               []string
+	uniqueCols           []string
+	mulCols              []string
+	addedFields          []domain.FieldInfo
+	modifiedFields       []domain.FieldInfo
+	renamedFields        []renamedFieldSpec
+	droppedCols          []string
+	droppedFKConstraints []string
+}
+
+func isQuotedIdentToken(tok string) bool {
+	return strings.HasPrefix(tok, `"`) || strings.HasPrefix(tok, "`")
+}
+
+func applyDroppedFields(fields []domain.FieldInfo, dropped []string) []domain.FieldInfo {
+	if len(dropped) == 0 {
+		return fields
+	}
+	dropSet := make(map[string]bool, len(dropped))
+	for _, c := range dropped {
+		dropSet[c] = true
+	}
+	out := make([]domain.FieldInfo, 0, len(fields))
+	for _, f := range fields {
+		if !dropSet[f.Field] {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func rewriteFKColumnsOnRename(fks []domain.ForeignKeyInfo, table, oldCol, newCol string) {
+	for i := range fks {
+		if fks[i].TableName == table && fks[i].ColumnName == oldCol {
+			fks[i].ColumnName = newCol
+		}
+		if fks[i].ReferencedTableName == table && fks[i].ReferencedColumnName == oldCol {
+			fks[i].ReferencedColumnName = newCol
+		}
+	}
+}
+
+func filterFKsOnDropColumn(fks []domain.ForeignKeyInfo, table, droppedCol string) []domain.ForeignKeyInfo {
+	out := make([]domain.ForeignKeyInfo, 0, len(fks))
+	for _, fk := range fks {
+		if (fk.TableName == table && fk.ColumnName == droppedCol) ||
+			(fk.ReferencedTableName == table && fk.ReferencedColumnName == droppedCol) {
+			continue
+		}
+		out = append(out, fk)
+	}
+	return out
+}
+
+func filterFKsOnDropConstraint(fks []domain.ForeignKeyInfo, table, constraint string) []domain.ForeignKeyInfo {
+	out := make([]domain.ForeignKeyInfo, 0, len(fks))
+	for _, fk := range fks {
+		if fk.TableName == table && fk.ConstraintName == constraint {
+			continue
+		}
+		out = append(out, fk)
+	}
+	return out
+}
+
+func filterFKsOnDropTable(fks []domain.ForeignKeyInfo, table string) []domain.ForeignKeyInfo {
+	out := make([]domain.ForeignKeyInfo, 0, len(fks))
+	for _, fk := range fks {
+		if fk.TableName == table || fk.ReferencedTableName == table {
+			continue
+		}
+		out = append(out, fk)
+	}
+	return out
+}
+
+func parseDropTableStatement(stmt string) ([]string, bool) {
+	trimmed := strings.TrimSpace(stmt)
+	if trimmed == "" {
+		return nil, false
+	}
+	t1, p1 := readWordOrQuoted(trimmed, 0)
+	if isQuotedIdentToken(t1) || !strings.EqualFold(t1, "DROP") {
+		return nil, false
+	}
+	pos := p1
+	tok, np := readWordOrQuoted(trimmed, pos)
+	if !isQuotedIdentToken(tok) && (strings.EqualFold(tok, "TEMPORARY") || strings.EqualFold(tok, "TEMP")) {
+		pos = np
+		tok, np = readWordOrQuoted(trimmed, pos)
+	}
+	if isQuotedIdentToken(tok) || !strings.EqualFold(tok, "TABLE") {
+		return nil, false
+	}
+	pos = np
+	tA, pA := readWordOrQuoted(trimmed, pos)
+	tB, pB := readWordOrQuoted(trimmed, pA)
+	if !isQuotedIdentToken(tA) && strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "EXISTS") {
+		pos = pB
+	}
+	rest := strings.TrimSpace(trimmed[pos:])
+	if rest == "" {
+		return nil, false
+	}
+	parts := splitTopLevelComma(rest)
+	var dropped []string
+	for _, part := range parts {
+		rawTbl, _ := readTableIdent(strings.TrimSpace(part), 0)
+		tbl := cleanTableIdent(rawTbl)
+		if tbl != "" && myUtils.ValidateIdentifier(tbl) == nil {
+			dropped = append(dropped, tbl)
+		}
+	}
+	return dropped, len(dropped) > 0
+}
+
+func rewriteFKTableOnRename(fks []domain.ForeignKeyInfo, oldTable, newTable string) {
+	for i := range fks {
+		if fks[i].TableName == oldTable {
+			fks[i].TableName = newTable
+		}
+		if fks[i].ReferencedTableName == oldTable {
+			fks[i].ReferencedTableName = newTable
+		}
+	}
+}
+
+func parseRenameTableStatement(stmt string) ([]alterTableResult, bool) {
+	trimmed := strings.TrimSpace(stmt)
+	if trimmed == "" {
+		return nil, false
+	}
+	t1, p1 := readWordOrQuoted(trimmed, 0)
+	t2, p2 := readWordOrQuoted(trimmed, p1)
+	if !strings.EqualFold(t1, "RENAME") || !strings.EqualFold(t2, "TABLE") {
+		return nil, false
+	}
+	rest := strings.TrimSpace(trimmed[p2:])
+	if rest == "" {
+		return nil, false
+	}
+	parts := splitTopLevelComma(rest)
+	var out []alterTableResult
+	for _, part := range parts {
+		pw := strings.TrimSpace(part)
+		rawOld, afterOld := readTableIdent(pw, 0)
+		oldTbl := cleanTableIdent(rawOld)
+		toTok, afterTo := readWordOrQuoted(pw, afterOld)
+		if !strings.EqualFold(toTok, "TO") {
+			continue
+		}
+		rawNew, _ := readTableIdent(pw, afterTo)
+		newTbl := cleanTableIdent(rawNew)
+		if myUtils.ValidateIdentifier(oldTbl) == nil && myUtils.ValidateIdentifier(newTbl) == nil {
+			out = append(out, alterTableResult{table: oldTbl, newTableName: newTbl})
+		}
+	}
+	return out, len(out) > 0
 }
 
 func mergeModifiedField(fields []domain.FieldInfo, mf domain.FieldInfo) []domain.FieldInfo {
@@ -828,6 +1407,18 @@ func applyRenamedField(fields []domain.FieldInfo, rf renamedFieldSpec) []domain.
 			continue
 		}
 		updated := rf.field
+		if updated.Type == "" {
+			updated.Type = fields[i].Type
+		}
+		if updated.Null == "" {
+			updated.Null = fields[i].Null
+		}
+		if updated.Default == "" {
+			updated.Default = fields[i].Default
+		}
+		if updated.Extra == "" {
+			updated.Extra = fields[i].Extra
+		}
 		if updated.Key == "" {
 			updated.Key = fields[i].Key
 		}
@@ -1071,6 +1662,91 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 			}
 			continue
 		}
+		if strings.EqualFold(w1, "RENAME") {
+			rem := strings.TrimSpace(work[np1:])
+			tok1, p1 := readWordOrQuoted(rem, 0)
+			if !isQuotedIdentToken(tok1) && strings.EqualFold(tok1, "TO") {
+				rawNewTbl, _ := readTableIdent(rem, p1)
+				newTbl := cleanTableIdent(rawNewTbl)
+				if newTbl != "" && myUtils.ValidateIdentifier(newTbl) == nil {
+					out.newTableName = newTbl
+				}
+			} else {
+				oldTok, afterOld := tok1, p1
+				if !isQuotedIdentToken(tok1) && strings.EqualFold(tok1, "COLUMN") {
+					oldTok, afterOld = readWordOrQuoted(rem, p1)
+				}
+				toTok, afterTo := readWordOrQuoted(rem, afterOld)
+				if strings.EqualFold(toTok, "TO") {
+					newTok, _ := readWordOrQuoted(rem, afterTo)
+					oldName := unquoteIdent(oldTok)
+					newName := unquoteIdent(newTok)
+					if oldName != "" && newName != "" &&
+						myUtils.ValidateIdentifier(oldName) == nil && myUtils.ValidateIdentifier(newName) == nil {
+						out.renamedFields = append(out.renamedFields, renamedFieldSpec{
+							oldName: oldName,
+							field:   domain.FieldInfo{Field: newName},
+						})
+					}
+				}
+			}
+			continue
+		}
+		if strings.EqualFold(w1, "DROP") {
+			rem := strings.TrimSpace(work[np1:])
+			kw1, kwEnd1 := readWordOrQuoted(rem, 0)
+			upper1 := strings.ToUpper(kw1)
+			if !isQuotedIdentToken(kw1) && upper1 == "FOREIGN" {
+				kw2, kwEnd2 := readWordOrQuoted(rem, kwEnd1)
+				if !isQuotedIdentToken(kw2) && strings.EqualFold(kw2, "KEY") {
+					cWork := strings.TrimSpace(rem[kwEnd2:])
+					tA, pA := readWordOrQuoted(cWork, 0)
+					tB, pB := readWordOrQuoted(cWork, pA)
+					if !isQuotedIdentToken(tA) && strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "EXISTS") {
+						cWork = strings.TrimSpace(cWork[pB:])
+					}
+					cTok, _ := readWordOrQuoted(cWork, 0)
+					cName := unquoteIdent(cTok)
+					if cName != "" && myUtils.ValidateIdentifier(cName) == nil {
+						out.droppedFKConstraints = append(out.droppedFKConstraints, cName)
+					}
+				}
+				continue
+			}
+			if !isQuotedIdentToken(kw1) && upper1 == "CONSTRAINT" {
+				cWork := strings.TrimSpace(rem[kwEnd1:])
+				tA, pA := readWordOrQuoted(cWork, 0)
+				tB, pB := readWordOrQuoted(cWork, pA)
+				if !isQuotedIdentToken(tA) && strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "EXISTS") {
+					cWork = strings.TrimSpace(cWork[pB:])
+				}
+				cTok, _ := readWordOrQuoted(cWork, 0)
+				cName := unquoteIdent(cTok)
+				if cName != "" && myUtils.ValidateIdentifier(cName) == nil {
+					out.droppedFKConstraints = append(out.droppedFKConstraints, cName)
+				}
+				continue
+			}
+			if !isQuotedIdentToken(kw1) &&
+				(upper1 == "PRIMARY" || upper1 == "INDEX" || upper1 == "KEY" || upper1 == "CHECK" || upper1 == "PARTITION") {
+				continue
+			}
+			colWork := rem
+			if !isQuotedIdentToken(kw1) && upper1 == "COLUMN" {
+				colWork = strings.TrimSpace(rem[kwEnd1:])
+			}
+			tA, pA := readWordOrQuoted(colWork, 0)
+			tB, pB := readWordOrQuoted(colWork, pA)
+			if !isQuotedIdentToken(tA) && strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "EXISTS") {
+				colWork = strings.TrimSpace(colWork[pB:])
+			}
+			colTok, _ := readWordOrQuoted(colWork, 0)
+			colName := unquoteIdent(colTok)
+			if colName != "" && myUtils.ValidateIdentifier(colName) == nil {
+				out.droppedCols = append(out.droppedCols, colName)
+			}
+			continue
+		}
 		if !strings.EqualFold(w1, "ADD") {
 			continue
 		}
@@ -1154,7 +1830,8 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 	}
 
 	if len(out.fks) == 0 && len(out.pkCols) == 0 && len(out.uniqueCols) == 0 && len(out.mulCols) == 0 &&
-		len(out.addedFields) == 0 && len(out.modifiedFields) == 0 && len(out.renamedFields) == 0 {
+		len(out.addedFields) == 0 && len(out.modifiedFields) == 0 && len(out.renamedFields) == 0 &&
+		len(out.droppedCols) == 0 && len(out.droppedFKConstraints) == 0 && out.newTableName == "" {
 		return alterTableResult{}, false
 	}
 	return out, true
@@ -1272,7 +1949,7 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 	}
 
 	typeStopWords := map[string]bool{
-		"NOT": true, "NULL": true, "DEFAULT": true, "AUTO_INCREMENT": true,
+		"NOT": true, "NULL": true, "DEFAULT": true, "AUTO_INCREMENT": true, "AUTOINCREMENT": true,
 		"PRIMARY": true, "UNIQUE": true, "COMMENT": true, "COLLATE": true,
 		"CHARSET": true, "GENERATED": true, "AS": true,
 		"ON": true, "REFERENCES": true, "CHECK": true, "CONSTRAINT": true,
@@ -1330,7 +2007,7 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 				i += 2
 				continue
 			}
-		case "AUTO_INCREMENT":
+		case "AUTO_INCREMENT", "AUTOINCREMENT":
 			fi.Extra = "auto_increment"
 		case "AFTER":
 			if i+1 < len(tokens) {

@@ -26,7 +26,7 @@
     <div class="topbar-actions">
       <input type="search" id="search-input" class="search-input" placeholder="搜索表名、字段或注释..." />
       <button class="btn btn-secondary" id="btn-export-graph">导出 JSON</button>
-      <button class="btn btn-secondary" id="btn-import-graph">导入 JSON</button>
+      <button class="btn btn-secondary" id="btn-import-graph" title="导入 JSON 快照（默认合并；按住 Shift 点击可执行原子替换导入）">导入 JSON</button>
       <input type="file" id="import-file-input" accept=".json,application/json" style="display:none;" />
       <button class="btn btn-danger" id="btn-clear-graph">清空图谱</button>
       <button class="btn btn-secondary" id="btn-refresh">刷新图谱</button>
@@ -60,7 +60,10 @@
           <div class="field-group">
             <div class="field-label-row">
               <label>起点字段 (Start Nodes)</label>
-              <button class="btn-link" id="btn-clear-starts">清空</button>
+              <div>
+                <button class="btn-link" id="btn-swap-endpoints" title="互换起点与终点字段">⇄ 互换起终点</button>
+                <button class="btn-link" id="btn-clear-starts">清空</button>
+              </div>
             </div>
             <div class="chip-box" id="start-chips"></div>
             <select id="select-add-start" class="input">
@@ -106,6 +109,11 @@
               </select>
             </div>
           </div>
+
+          <label class="checkbox-label">
+            <input type="checkbox" id="check-is-direct" />
+            <span>仅查询 1 跳直连关系 (is_direct)</span>
+          </label>
 
           <button class="btn btn-primary btn-full" id="btn-query-path">查询可达路径 &amp; 生成 SQL</button>
         </div>
