@@ -703,6 +703,9 @@
       try {
         const text = await file.text();
         const payload = JSON.parse(text);
+        if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+          throw new Error("快照文件必须是 JSON 对象");
+        }
         const res = await api("/importGraph", "POST", payload);
         const r = (res.attach && res.attach.result) || {};
         if (payload && String(payload.mode || "").toLowerCase() === "replace") {
@@ -825,13 +828,20 @@
       const relType = $("create-rel-type").value.trim() || "FK";
       const toUnique = $("create-rel-unique").checked;
       const bidirectional = $("create-rel-bidirectional").checked;
+      let props = {};
+      try {
+        props = parsePropertiesJSON($("create-rel-props").value);
+      } catch (err) {
+        showToast("扩展属性格式不正确: " + err.message, true);
+        return;
+      }
       try {
         await api("/createRelation", "POST", {
           from_node: { id: fromId },
           to_node: { id: toId },
           type: relType,
           to_node_is_unique: toUnique,
-          properties: {},
+          properties: props,
         });
         if (bidirectional && fromId !== toId) {
           const fromNode = state.nodes.find((n) => n.id === fromId);
@@ -840,9 +850,10 @@
             to_node: { id: fromId },
             type: relType,
             to_node_is_unique: !!(fromNode && fromNode.unique),
-            properties: {},
+            properties: props,
           });
         }
+        $("create-rel-props").value = "";
         showToast(bidirectional ? "双向关系创建成功" : "关系创建成功");
         await loadGraph(false);
       } catch (err) {

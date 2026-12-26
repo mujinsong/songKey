@@ -162,9 +162,36 @@ func QueryPathWithStore(ctx context.Context, store dao.GraphStore, query *domain
 		limit = 1000
 	}
 
-	rawPaths, err := store.QueryRawPaths(ctx, startIDs, endIDs, minHops, maxHops, limit)
-	if err != nil {
-		return nil, err
+	var rawPaths []domain.RawPath
+	if len(startIDs) <= 1 {
+		var err error
+		rawPaths, err = store.QueryRawPaths(ctx, startIDs, endIDs, minHops, maxHops, limit)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		remaining := limit
+		rawPaths = make([]domain.RawPath, 0, limit)
+		for i, sid := range startIDs {
+			remStarts := len(startIDs) - i
+			quota := 1
+			if remaining > 0 {
+				quota = (remaining + remStarts - 1) / remStarts
+				if quota < 1 {
+					quota = 1
+				}
+			}
+			part, err := store.QueryRawPaths(ctx, []int64{sid}, endIDs, minHops, maxHops, quota)
+			if err != nil {
+				return nil, err
+			}
+			rawPaths = append(rawPaths, part...)
+			if remaining > len(part) {
+				remaining -= len(part)
+			} else {
+				remaining = 0
+			}
+		}
 	}
 
 	// Support zero-hop queries where the exact same column appears in both start and end selectors.

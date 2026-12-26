@@ -69,6 +69,20 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 			}
 			for _, alterRes := range orphanAlters {
 				if idx, ok := ensureHydrated(alterRes.table); ok {
+					for _, mf := range alterRes.modifiedFields {
+						tables[idx].Fields = mergeModifiedField(tables[idx].Fields, mf)
+					}
+					for _, rf := range alterRes.renamedFields {
+						tables[idx].Fields = applyRenamedField(tables[idx].Fields, rf)
+						if rf.oldName != "" && rf.oldName != rf.field.Field {
+							_, _ = graphStore.DeleteNodes(ctx, []*domain.Node{{
+								Id:         -1,
+								Label:      alterRes.table,
+								Name:       rf.oldName,
+								Properties: map[string]string{"name": rf.oldName},
+							}})
+						}
+					}
 					applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
 				}
 			}
@@ -173,22 +187,18 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 			exists = true
 		} else if exists && len(alterRes.addedFields) > 0 {
 			for _, af := range alterRes.addedFields {
-				replaced := false
-				for fi := range tables[idx].Fields {
-					if tables[idx].Fields[fi].Field == af.Field {
-						tables[idx].Fields[fi] = af
-						replaced = true
-						break
-					}
-				}
-				if !replaced {
-					tables[idx].Fields = append(tables[idx].Fields, af)
-				}
+				tables[idx].Fields = mergeModifiedField(tables[idx].Fields, af)
 			}
 		}
 		if exists {
+			for _, mf := range alterRes.modifiedFields {
+				tables[idx].Fields = mergeModifiedField(tables[idx].Fields, mf)
+			}
+			for _, rf := range alterRes.renamedFields {
+				tables[idx].Fields = applyRenamedField(tables[idx].Fields, rf)
+			}
 			applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
-		} else if len(alterRes.pkCols) > 0 || len(alterRes.uniqueCols) > 0 || len(alterRes.mulCols) > 0 {
+		} else if len(alterRes.pkCols) > 0 || len(alterRes.uniqueCols) > 0 || len(alterRes.mulCols) > 0 || len(alterRes.modifiedFields) > 0 || len(alterRes.renamedFields) > 0 {
 			orphanAlters = append(orphanAlters, alterRes)
 		}
 	}
@@ -765,13 +775,69 @@ func parseForeignKeyClause(tableName, constraintName, work string) ([]domain.For
 	return fks, validLocal
 }
 
+type renamedFieldSpec struct {
+	oldName string
+	field   domain.FieldInfo
+}
+
 type alterTableResult struct {
-	table       string
-	fks         []domain.ForeignKeyInfo
-	pkCols      []string
-	uniqueCols  []string
-	mulCols     []string
-	addedFields []domain.FieldInfo
+	table          string
+	fks            []domain.ForeignKeyInfo
+	pkCols         []string
+	uniqueCols     []string
+	mulCols        []string
+	addedFields    []domain.FieldInfo
+	modifiedFields []domain.FieldInfo
+	renamedFields  []renamedFieldSpec
+}
+
+func mergeModifiedField(fields []domain.FieldInfo, mf domain.FieldInfo) []domain.FieldInfo {
+	for i := range fields {
+		if fields[i].Field != mf.Field {
+			continue
+		}
+		if mf.Type != "" {
+			fields[i].Type = mf.Type
+		}
+		if mf.Null != "" {
+			fields[i].Null = mf.Null
+		}
+		if mf.Default != "" {
+			fields[i].Default = mf.Default
+		}
+		if mf.Extra != "" {
+			fields[i].Extra = mf.Extra
+		}
+		if mf.Comment != "" {
+			fields[i].Comment = mf.Comment
+		}
+		if mf.Key != "" {
+			fields[i].Key = mf.Key
+		}
+		return fields
+	}
+	return append(fields, mf)
+}
+
+func applyRenamedField(fields []domain.FieldInfo, rf renamedFieldSpec) []domain.FieldInfo {
+	if rf.oldName == "" || rf.oldName == rf.field.Field {
+		return mergeModifiedField(fields, rf.field)
+	}
+	for i := range fields {
+		if fields[i].Field != rf.oldName {
+			continue
+		}
+		updated := rf.field
+		if updated.Key == "" {
+			updated.Key = fields[i].Key
+		}
+		if updated.Comment == "" {
+			updated.Comment = fields[i].Comment
+		}
+		fields[i] = updated
+		return fields
+	}
+	return mergeModifiedField(fields, rf.field)
 }
 
 func parseAlterAddedColumn(tableName, clause string) (fi domain.FieldInfo, isPK, isUni bool, fk *domain.ForeignKeyInfo, ok bool) {
@@ -922,6 +988,89 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 	for _, act := range actions {
 		work := strings.TrimSpace(act)
 		w1, np1 := readWordOrQuoted(work, 0)
+		if strings.EqualFold(w1, "MODIFY") {
+			colWork := strings.TrimSpace(work[np1:])
+			cw, cp := readWordOrQuoted(colWork, 0)
+			if !strings.HasPrefix(cw, `"`) && !strings.HasPrefix(cw, "`") && strings.EqualFold(cw, "COLUMN") {
+				colWork = strings.TrimSpace(colWork[cp:])
+			}
+			fi, isPK, isUni, fk, okCol := parseAlterAddedColumn(tableName, colWork)
+			if okCol {
+				if isPK {
+					fi.Key = "PRI"
+					fi.Null = "NO"
+					out.pkCols = append(out.pkCols, fi.Field)
+				} else if isUni {
+					fi.Key = "UNI"
+					out.uniqueCols = append(out.uniqueCols, fi.Field)
+				}
+				if fk != nil {
+					out.fks = append(out.fks, *fk)
+					out.mulCols = append(out.mulCols, fi.Field)
+				}
+				out.modifiedFields = append(out.modifiedFields, fi)
+			}
+			continue
+		}
+		if strings.EqualFold(w1, "CHANGE") {
+			colWork := strings.TrimSpace(work[np1:])
+			cw, cp := readWordOrQuoted(colWork, 0)
+			if !strings.HasPrefix(cw, `"`) && !strings.HasPrefix(cw, "`") && strings.EqualFold(cw, "COLUMN") {
+				colWork = strings.TrimSpace(colWork[cp:])
+			}
+			oldTok, afterOld := readWordOrQuoted(colWork, 0)
+			oldName := unquoteIdent(oldTok)
+			if oldName != "" && myUtils.ValidateIdentifier(oldName) == nil {
+				fi, isPK, isUni, fk, okCol := parseAlterAddedColumn(tableName, strings.TrimSpace(colWork[afterOld:]))
+				if okCol {
+					if isPK {
+						fi.Key = "PRI"
+						fi.Null = "NO"
+						out.pkCols = append(out.pkCols, fi.Field)
+					} else if isUni {
+						fi.Key = "UNI"
+						out.uniqueCols = append(out.uniqueCols, fi.Field)
+					}
+					if fk != nil {
+						out.fks = append(out.fks, *fk)
+						out.mulCols = append(out.mulCols, fi.Field)
+					}
+					out.renamedFields = append(out.renamedFields, renamedFieldSpec{oldName: oldName, field: fi})
+				}
+			}
+			continue
+		}
+		if strings.EqualFold(w1, "ALTER") {
+			colWork := strings.TrimSpace(work[np1:])
+			cw, cp := readWordOrQuoted(colWork, 0)
+			if !strings.HasPrefix(cw, `"`) && !strings.HasPrefix(cw, "`") && strings.EqualFold(cw, "COLUMN") {
+				colWork = strings.TrimSpace(colWork[cp:])
+			}
+			colTok, afterCol := readWordOrQuoted(colWork, 0)
+			colName := unquoteIdent(colTok)
+			if colName != "" && myUtils.ValidateIdentifier(colName) == nil {
+				tail := strings.TrimSpace(colWork[afterCol:])
+				wNext, npNext := readWordOrQuoted(tail, 0)
+				typeRest := ""
+				if strings.EqualFold(wNext, "TYPE") {
+					typeRest = strings.TrimSpace(tail[npNext:])
+				} else if strings.EqualFold(wNext, "SET") {
+					w2, np2 := readWordOrQuoted(tail, npNext)
+					w3, np3 := readWordOrQuoted(tail, np2)
+					if strings.EqualFold(w2, "DATA") && strings.EqualFold(w3, "TYPE") {
+						typeRest = strings.TrimSpace(tail[np3:])
+					}
+				}
+				if typeRest != "" {
+					fi, _, _, _ := parseColumnDefinition(tableName, colName, typeRest)
+					fi.Null = ""
+					if fi.Type != "" {
+						out.modifiedFields = append(out.modifiedFields, fi)
+					}
+				}
+			}
+			continue
+		}
 		if !strings.EqualFold(w1, "ADD") {
 			continue
 		}
@@ -1004,7 +1153,8 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 		}
 	}
 
-	if len(out.fks) == 0 && len(out.pkCols) == 0 && len(out.uniqueCols) == 0 && len(out.mulCols) == 0 && len(out.addedFields) == 0 {
+	if len(out.fks) == 0 && len(out.pkCols) == 0 && len(out.uniqueCols) == 0 && len(out.mulCols) == 0 &&
+		len(out.addedFields) == 0 && len(out.modifiedFields) == 0 && len(out.renamedFields) == 0 {
 		return alterTableResult{}, false
 	}
 	return out, true
@@ -1126,7 +1276,7 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 		"PRIMARY": true, "UNIQUE": true, "COMMENT": true, "COLLATE": true,
 		"CHARSET": true, "GENERATED": true, "AS": true,
 		"ON": true, "REFERENCES": true, "CHECK": true, "CONSTRAINT": true,
-		"FIRST": true, "AFTER": true,
+		"FIRST": true, "AFTER": true, "USING": true,
 	}
 
 	var typeParts []string

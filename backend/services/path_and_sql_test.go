@@ -1073,3 +1073,109 @@ func TestDirectSubgraphSelfJoinAndLabelNameCreateRelationAndNegativeIDGuard(t *t
 		t.Fatalf("expected negative start_node error in GenerateSQLWithStore, got %v", err)
 	}
 }
+
+func TestMultiStartFairQuotaPreventsDegreeStarvation(t *testing.T) {
+	// 1. Built-in demo graph: even with Limit=1, fair per-start quota ensures both users.id and roles.id
+	// contribute paths to user_roles.granted_at (degree=2).
+	demo := memory.NewMemoryStore()
+	ctx := context.Background()
+	demoRes, err := QueryPathWithStore(ctx, demo, &domain.RelationQuery{
+		StartFields: []string{"users.id", "roles.id"},
+		EndFields:   []string{"user_roles.granted_at"},
+		Max:         6,
+		Limit:       1,
+	})
+	if err != nil {
+		t.Fatalf("QueryPathWithStore demo failed: %v", err)
+	}
+	if len(demoRes.Paths) != 2 {
+		t.Fatalf("expected 2 converging paths with Limit=1 fair multi-start quota, got %d", len(demoRes.Paths))
+	}
+
+	// 2. Synthetic store: s1 has 20 short 2-hop paths to other_target plus 1 path to comp.val (degree=2);
+	// s2 only has a 3-hop path to comp.val (degree=2). With Limit=10, comp.val must NOT be starved.
+	store := memory.NewEmptyMemoryStore()
+	s1, _ := store.MergeFieldNode(ctx, &domain.Node{Label: "s1", Name: "id", IsUnique: true})
+	s2, _ := store.MergeFieldNode(ctx, &domain.Node{Label: "s2", Name: "id", IsUnique: true})
+	other, _ := store.MergeFieldNode(ctx, &domain.Node{Label: "other", Name: "val"})
+	comp, _ := store.MergeFieldNode(ctx, &domain.Node{Label: "comp", Name: "val", Degree: 2})
+	hopA, _ := store.MergeFieldNode(ctx, &domain.Node{Label: "hop", Name: "a"})
+	hopB, _ := store.MergeFieldNode(ctx, &domain.Node{Label: "hop", Name: "b"})
+
+	for i := 0; i < 20; i++ {
+		mid, _ := store.MergeFieldNode(ctx, &domain.Node{Label: "mid", Name: string(rune('a' + i))})
+		_, _ = store.MergeRelation(ctx, s1.Id, mid.Id, "FK", nil, false)
+		_, _ = store.MergeRelation(ctx, mid.Id, other.Id, "FK", nil, false)
+	}
+	_, _ = store.MergeRelation(ctx, s1.Id, comp.Id, "FK", nil, false)
+	_, _ = store.MergeRelation(ctx, s2.Id, hopA.Id, "FK", nil, false)
+	_, _ = store.MergeRelation(ctx, hopA.Id, hopB.Id, "FK", nil, false)
+	_, _ = store.MergeRelation(ctx, hopB.Id, comp.Id, "FK", nil, false)
+
+	res, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartNode: []int64{s1.Id, s2.Id},
+		EndNode:   []int64{other.Id, comp.Id},
+		Max:       6,
+		Limit:     10,
+	})
+	if err != nil {
+		t.Fatalf("synthetic QueryPathWithStore failed: %v", err)
+	}
+	reachedComp := false
+	for _, p := range res.Paths {
+		if len(p.Nodes) > 0 && p.Nodes[len(p.Nodes)-1].Id == comp.Id {
+			reachedComp = true
+			break
+		}
+	}
+	if !reachedComp {
+		t.Fatalf("expected fair multi-start quota to preserve degree=2 target comp.val, got %d paths", len(res.Paths))
+	}
+}
+
+func TestIncrementalSnapshotMergeLinksExistingNodesAndDeduplicates(t *testing.T) {
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+
+	if _, err := store.MergeFieldNode(ctx, &domain.Node{Label: "users", Name: "id", IsUnique: true}); err != nil {
+		t.Fatalf("seed users.id failed: %v", err)
+	}
+
+	// Partial snapshot: duplicate invoices.user_id node entries + edge referencing existing users.id (absent from snapshot.Nodes)
+	res, err := ImportGraphWithStore(ctx, store, &domain.GraphSnapshot{
+		Mode: "merge",
+		Nodes: []domain.Node{
+			{Id: 100, Label: "invoices", Name: "user_id", Properties: map[string]string{"note": "v1"}},
+			{Id: 101, Label: "invoices", Name: "user_id", Properties: map[string]string{"note": "v2"}},
+		},
+		Relations: []domain.Relation{
+			{
+				FromNode:       &domain.Node{Id: 100, Label: "invoices", Name: "user_id"},
+				ToNode:         &domain.Node{Id: 999, Label: "users", Name: "id"},
+				Type:           "FK",
+				ToNodeIsUnique: true,
+			},
+			{
+				FromNode:       &domain.Node{Id: 101, Label: "invoices", Name: "user_id"},
+				ToNode:         &domain.Node{Id: 999, Label: "users", Name: "id"},
+				Type:           "FK",
+				ToNodeIsUnique: true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("incremental merge import failed: %v", err)
+	}
+	if res.ImportedNodes != 1 || res.ImportedRelations != 1 || res.SkippedRelations != 0 {
+		t.Fatalf("expected deduplicated 1 node, 1 relation, 0 skipped; got %+v", res)
+	}
+
+	qRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"invoices.user_id"},
+		EndFields:   []string{"users.id"},
+		Max:         3,
+	})
+	if err != nil || len(qRes.Paths) != 1 {
+		t.Fatalf("expected reachable path invoices.user_id -> users.id after incremental merge, got %+v (err=%v)", qRes, err)
+	}
+}

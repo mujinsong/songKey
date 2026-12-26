@@ -782,3 +782,106 @@ ALTER TABLE role_bindings ADD PRIMARY KEY (account_id, role_code);
 		t.Fatalf("expected SQL joining on creator_account_id, got %+v", qRes.SQL)
 	}
 }
+
+func TestCompositePKUpgradeBypassCleanupAndAlterModifyChangeType(t *testing.T) {
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+
+	// Stage 1: user_id is UNI and role_id ends in _id -> creates user_id <-> role_id SAME_TABLE edges
+	stage1 := `
+CREATE TABLE users (id BIGINT PRIMARY KEY);
+CREATE TABLE roles (id BIGINT PRIMARY KEY);
+CREATE TABLE teams (user_id BIGINT NOT NULL, role_id BIGINT NOT NULL, title VARCHAR(64), PRIMARY KEY (user_id, role_id));
+CREATE TABLE memberships (
+  user_id BIGINT UNIQUE,
+  role_id BIGINT,
+  extra_id BIGINT,
+  granted_at TIMESTAMP
+);
+`
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: stage1}); err != nil {
+		t.Fatalf("stage 1 import failed: %v", err)
+	}
+
+	// Stage 2: upgrade memberships to 2-column composite PK + FKs -> must clean stale user_id <-> role_id bypass edges
+	stage2 := `
+ALTER TABLE memberships
+  ADD PRIMARY KEY (user_id, role_id),
+  ADD FOREIGN KEY (user_id) REFERENCES users(id),
+  ADD FOREIGN KEY (role_id) REFERENCES roles(id);
+`
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: stage2}); err != nil {
+		t.Fatalf("stage 2 composite PK upgrade failed: %v", err)
+	}
+	failRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"memberships.granted_at"},
+		Max:         6,
+	})
+	if err != nil {
+		t.Fatalf("single-start query failed: %v", err)
+	}
+	if len(failRes.Paths) != 0 {
+		t.Fatalf("expected 0 paths from single start users.id after stale bypass cleanup, got %d", len(failRes.Paths))
+	}
+	okRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id", "roles.id"},
+		EndFields:   []string{"memberships.granted_at"},
+		Max:         6,
+	})
+	if err != nil || len(okRes.Paths) != 2 {
+		t.Fatalf("expected 2 paths with dual starts after composite PK upgrade, got %+v (err=%v)", okRes, err)
+	}
+
+	// Stage 3: upgrade memberships PK from 2 columns to 3 columns -> granted_at degree must upgrade 2 -> 3
+	stage3 := `ALTER TABLE memberships ADD PRIMARY KEY (user_id, role_id, extra_id);`
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: stage3}); err != nil {
+		t.Fatalf("stage 3 composite PK expansion failed: %v", err)
+	}
+	grantedID := findDemoNodeID(t, store, "memberships", "granted_at")
+	grantedMatch, _ := store.MatchNode(ctx, &domain.Node{Id: grantedID})
+	if len(grantedMatch.Nodes) != 1 || grantedMatch.Nodes[0].Degree != 3 {
+		t.Fatalf("expected memberships.granted_at upgraded to degree=3, got %+v", grantedMatch.Nodes)
+	}
+
+	// Stage 4: two-stage implicit composite FK against existing teams(user_id, role_id) + MODIFY / CHANGE / ALTER COLUMN TYPE
+	stage4 := `
+CREATE TABLE team_notes (
+  id BIGINT PRIMARY KEY,
+  user_id BIGINT NOT NULL,
+  role_id BIGINT NOT NULL,
+  score VARCHAR(16) NOT NULL,
+  legacy_txt VARCHAR(32) COMMENT 'old note',
+  FOREIGN KEY (user_id, role_id) REFERENCES teams
+);
+ALTER TABLE team_notes MODIFY COLUMN score BIGINT NOT NULL;
+ALTER TABLE team_notes CHANGE COLUMN legacy_txt body TEXT;
+ALTER TABLE team_notes ALTER COLUMN score SET DATA TYPE INTEGER USING score::integer;
+`
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: stage4}); err != nil {
+		t.Fatalf("stage 4 implicit composite FK + MODIFY/CHANGE/ALTER TYPE failed: %v", err)
+	}
+	teamUserID := findDemoNodeID(t, store, "teams", "user_id")
+	teamRoleID := findDemoNodeID(t, store, "teams", "role_id")
+	noteUserID := findDemoNodeID(t, store, "team_notes", "user_id")
+	noteRoleID := findDemoNodeID(t, store, "team_notes", "role_id")
+	fk1, _ := store.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "FK", FromNode: &domain.Node{Id: noteUserID}, ToNode: &domain.Node{Id: teamUserID}})
+	fk2, _ := store.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "FK", FromNode: &domain.Node{Id: noteRoleID}, ToNode: &domain.Node{Id: teamRoleID}})
+	if len(fk1.Relations) != 1 || len(fk2.Relations) != 1 {
+		t.Fatalf("expected two-stage implicit composite FK mapped to teams.user_id & teams.role_id, got fk1=%d fk2=%d", len(fk1.Relations), len(fk2.Relations))
+	}
+	scoreID := findDemoNodeID(t, store, "team_notes", "score")
+	scoreMatch, _ := store.MatchNode(ctx, &domain.Node{Id: scoreID})
+	if len(scoreMatch.Nodes) != 1 || scoreMatch.Nodes[0].Properties["type"] != "integer" {
+		t.Fatalf("expected team_notes.score type=integer after ALTER COLUMN SET DATA TYPE USING, got %+v", scoreMatch.Nodes)
+	}
+	bodyID := findDemoNodeID(t, store, "team_notes", "body")
+	bodyMatch, _ := store.MatchNode(ctx, &domain.Node{Id: bodyID})
+	if len(bodyMatch.Nodes) != 1 || bodyMatch.Nodes[0].Properties["type"] != "text" || bodyMatch.Nodes[0].Properties["comment"] != "old note" {
+		t.Fatalf("expected team_notes.body renamed from legacy_txt with type=text and preserved comment, got %+v", bodyMatch.Nodes)
+	}
+	oldLegacy, _ := store.MatchNode(ctx, &domain.Node{Id: -1, Label: "team_notes", Name: "legacy_txt", Properties: map[string]string{"name": "legacy_txt"}})
+	if len(oldLegacy.Nodes) != 0 {
+		t.Fatalf("expected legacy_txt replaced by body, got %+v", oldLegacy.Nodes)
+	}
+}

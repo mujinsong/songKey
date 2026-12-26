@@ -24,7 +24,7 @@
     </div>
 
     <div class="topbar-actions">
-      <input type="search" id="search-input" class="search-input" placeholder="搜索表名或字段名..." />
+      <input type="search" id="search-input" class="search-input" placeholder="搜索表名、字段或注释..." />
       <button class="btn btn-secondary" id="btn-export-graph">导出 JSON</button>
       <button class="btn btn-secondary" id="btn-import-graph">导入 JSON</button>
       <input type="file" id="import-file-input" accept=".json,application/json" style="display:none;" />
@@ -189,6 +189,10 @@
                   <span>目标唯一</span>
                 </label>
               </div>
+            </div>
+            <div class="field-group">
+              <label>扩展属性 (可选 JSON)</label>
+              <input type="text" id="create-rel-props" class="input" placeholder='{"constraint":"fk_orders_user"}' />
             </div>
             <label class="checkbox-label">
               <input type="checkbox" id="create-rel-bidirectional" />

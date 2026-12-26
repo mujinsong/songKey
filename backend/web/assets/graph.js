@@ -414,7 +414,10 @@
           if (tbl.toLowerCase().includes(this.searchTerm)) {
             matchedTables.add(tbl);
           }
-          if (`${n.label}.${fieldName}`.toLowerCase().includes(this.searchTerm)) {
+          const comment = (n.properties && n.properties.comment) || "";
+          const colType = (n.properties && n.properties.type) || "";
+          const haystack = `${n.label}.${fieldName} ${comment} ${colType} #${n.id}`.toLowerCase();
+          if (haystack.includes(this.searchTerm)) {
             matchedNodeIds.add(n.id);
             matchedTables.add(tbl);
           }

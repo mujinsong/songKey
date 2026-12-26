@@ -7,6 +7,7 @@ import (
 	"songKey/domain"
 	"songKey/global"
 	"songKey/myUtils"
+	"sort"
 	"strings"
 )
 
@@ -209,12 +210,30 @@ func syncSchemaToGraph(
 	tableSet := make(map[string]bool, len(tables))
 	batchTableSet := make(map[string]bool, len(tables))
 	tableSinglePK := make(map[string]domain.Node, len(tables))
+	resolvedTablePKCols := make(map[string][]string, len(tables))
 	for _, t := range tables {
 		tableSet[t] = true
 		batchTableSet[t] = true
 		if len(tablePKs[t]) == 1 {
 			if nd, ok := nodeByKey[t+"."+tablePKs[t][0].Field]; ok {
 				tableSinglePK[t] = nd
+			}
+		}
+		if len(tablePKs[t]) > 0 {
+			cols := make([]string, 0, len(tablePKs[t]))
+			for _, pk := range tablePKs[t] {
+				cols = append(cols, pk.Field)
+			}
+			resolvedTablePKCols[t] = cols
+		} else {
+			var unis []string
+			for _, f := range fieldsByTable[t] {
+				if f.Key == "UNI" {
+					unis = append(unis, f.Field)
+				}
+			}
+			if len(unis) == 1 {
+				resolvedTablePKCols[t] = unis
 			}
 		}
 	}
@@ -230,15 +249,16 @@ func syncSchemaToGraph(
 	}
 	if !needExisting && linkTable {
 		for _, t := range tables {
-			if len(tablePKs[t]) == 0 {
+			if len(tablePKs[t]) == 0 || len(tablePKs[t]) > 1 {
 				needExisting = true
 				break
 			}
 		}
 	}
 
-	// Seed existing graph tables, single PKs, and existing FK pairs upfront so implicit
-	// FK references, incremental ALTER TABLE column linking, and bidirectional inference work regardless of import order.
+	// Seed existing graph tables, single/composite PKs, and existing FK pairs upfront so implicit
+	// FK references, incremental ALTER TABLE column linking, stale composite-PK bypass cleanup,
+	// and bidirectional inference work regardless of import order.
 	var existingGraph *domain.Result
 	if needExisting {
 		if eg, gErr := graphStore.GetAllGraph(ctx); gErr == nil && eg != nil {
@@ -259,6 +279,14 @@ func syncSchemaToGraph(
 				}
 			}
 			for tbl, pks := range existingPKs {
+				sort.Slice(pks, func(i, j int) bool { return pks[i].Id < pks[j].Id })
+				if len(resolvedTablePKCols[tbl]) == 0 && len(pks) > 0 {
+					cols := make([]string, 0, len(pks))
+					for _, pk := range pks {
+						cols = append(cols, pk.DisplayName())
+					}
+					resolvedTablePKCols[tbl] = cols
+				}
 				if len(tablePKs[tbl]) == 0 && len(pks) == 1 {
 					tableSinglePK[tbl] = pks[0]
 				}
@@ -277,6 +305,37 @@ func syncSchemaToGraph(
 			fields := fieldsByTable[table]
 			pks := tablePKs[table]
 			isCompositePK := len(pks) > 1
+			if isCompositePK && existingGraph != nil {
+				pkIDSet := make(map[int64]bool, len(pks))
+				for _, pk := range pks {
+					if nd, ok := nodeByKey[table+"."+pk.Field]; ok {
+						pkIDSet[nd.Id] = true
+					}
+				}
+				tableNodeIDSet := make(map[int64]bool, len(fields))
+				for _, f := range fields {
+					if nd, ok := nodeByKey[table+"."+f.Field]; ok {
+						tableNodeIDSet[nd.Id] = true
+					}
+				}
+				var staleIDs []int64
+				for _, r := range existingGraph.Relations {
+					if r.Type != "SAME_TABLE" || r.FromNode == nil || r.ToNode == nil {
+						continue
+					}
+					if !tableNodeIDSet[r.FromNode.Id] || !tableNodeIDSet[r.ToNode.Id] {
+						continue
+					}
+					if (pkIDSet[r.FromNode.Id] && pkIDSet[r.ToNode.Id]) || (!pkIDSet[r.FromNode.Id] && pkIDSet[r.ToNode.Id]) {
+						staleIDs = append(staleIDs, r.Id)
+					}
+				}
+				if len(staleIDs) > 0 {
+					if _, err := graphStore.DeleteRelations(ctx, &domain.DeleteRelationsRequest{Ids: staleIDs}); err != nil {
+						return nil, err
+					}
+				}
+			}
 			if len(pks) == 0 {
 				if pkNode, ok := tableSinglePK[table]; ok {
 					pks = append(pks, domain.FieldInfo{Field: pkNode.DisplayName(), Key: "PRI"})
@@ -325,10 +384,20 @@ func syncSchemaToGraph(
 
 	// 3. Import declared foreign keys
 	if importFK {
+		ordByConstraint := make(map[string]int)
 		for _, fk := range fks {
 			refCol := fk.ReferencedColumnName
 			if refCol == "" {
-				if pkNode, ok := tableSinglePK[fk.ReferencedTableName]; ok {
+				ck := fk.TableName + "\x00" + fk.ConstraintName + "\x00" + fk.ReferencedTableName
+				ord := ordByConstraint[ck]
+				ordByConstraint[ck] = ord + 1
+
+				pks := resolvedTablePKCols[fk.ReferencedTableName]
+				if ord < len(pks) {
+					refCol = pks[ord]
+				} else if len(pks) == 1 {
+					refCol = pks[0]
+				} else if pkNode, ok := tableSinglePK[fk.ReferencedTableName]; ok {
 					refCol = pkNode.DisplayName()
 				}
 				if refCol == "" {

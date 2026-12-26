@@ -182,7 +182,7 @@ func (s *Neo4jStore) SetNode(ctx context.Context, node *domain.Node) (*domain.Re
 			targetLabel = oldLabels[0]
 		}
 		targetName := node.DisplayName()
-		if node.ReplaceProperties && targetName == "" && curName != "" {
+		if targetName == "" && curName != "" {
 			targetName = curName
 		}
 		if targetLabel != "" && targetName != "" && ValidateIdentifier(targetLabel) == nil {
@@ -718,7 +718,7 @@ func (s *Neo4jStore) MergeFieldNode(ctx context.Context, node *domain.Node) (*do
 	cypher := fmt.Sprintf(
 		"MERGE (n:%s {name: $name}) "+
 			"ON CREATE SET n.unique = $unique, n.degree = $degree "+
-			"ON MATCH SET n.unique = $unique, n.degree = CASE WHEN $degree > 1 AND (n.degree IS NULL OR n.degree <= 1) THEN $degree ELSE COALESCE(n.degree, $degree) END "+
+			"ON MATCH SET n.unique = $unique, n.degree = CASE WHEN n.degree IS NULL OR $degree > n.degree THEN $degree ELSE n.degree END "+
 			"SET n += $extra "+
 			"RETURN n",
 		node.Label,

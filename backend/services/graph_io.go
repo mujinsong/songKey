@@ -172,6 +172,7 @@ func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *d
 
 	oldToNewID := make(map[int64]int64, len(normNodes))
 	keyToNewID := make(map[string]int64, len(normNodes))
+	nodeIdxByID := make(map[int64]int, len(normNodes))
 	importedNodes := make([]domain.Node, 0, len(normNodes))
 
 	for _, nd := range normNodes {
@@ -183,7 +184,12 @@ func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *d
 			oldToNewID[nd.Id] = merged.Id
 		}
 		keyToNewID[nd.Label+"."+nd.DisplayName()] = merged.Id
-		importedNodes = append(importedNodes, *merged)
+		if idx, seen := nodeIdxByID[merged.Id]; seen {
+			importedNodes[idx] = *merged
+		} else {
+			nodeIdxByID[merged.Id] = len(importedNodes)
+			importedNodes = append(importedNodes, *merged)
+		}
 	}
 
 	resolveEndpoint := func(ep *domain.Node) (int64, bool) {
@@ -197,15 +203,29 @@ func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *d
 		}
 		if ep.Label != "" {
 			ep.Normalize()
-			if ep.DisplayName() != "" {
-				if newID, ok := keyToNewID[ep.Label+"."+ep.DisplayName()]; ok {
+			col := ep.DisplayName()
+			if col != "" {
+				if newID, ok := keyToNewID[ep.Label+"."+col]; ok {
 					return newID, true
+				}
+				if mode != "replace" && myUtils.ValidateIdentifier(ep.Label) == nil && myUtils.ValidateIdentifier(col) == nil {
+					mRes, mErr := store.MatchNode(ctx, &domain.Node{
+						Id:         -1,
+						Label:      ep.Label,
+						Name:       col,
+						Properties: map[string]string{"name": col},
+					})
+					if mErr == nil && mRes != nil && len(mRes.Nodes) == 1 {
+						keyToNewID[ep.Label+"."+col] = mRes.Nodes[0].Id
+						return mRes.Nodes[0].Id, true
+					}
 				}
 			}
 		}
 		return -1, false
 	}
 
+	relIdxByID := make(map[int64]int, len(snapshot.Relations))
 	importedRels := make([]domain.Relation, 0, len(snapshot.Relations))
 	skipped := 0
 	for i, rel := range snapshot.Relations {
@@ -220,7 +240,12 @@ func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *d
 		if err != nil {
 			return nil, fmt.Errorf("merge relation (%d)-[%s]->(%d): %w", fromID, relType, toID, err)
 		}
-		importedRels = append(importedRels, *mergedRel)
+		if idx, seen := relIdxByID[mergedRel.Id]; seen {
+			importedRels[idx] = *mergedRel
+		} else {
+			relIdxByID[mergedRel.Id] = len(importedRels)
+			importedRels = append(importedRels, *mergedRel)
+		}
 	}
 
 	return &domain.ImportGraphResult{

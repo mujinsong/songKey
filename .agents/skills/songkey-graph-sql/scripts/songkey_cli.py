@@ -284,6 +284,79 @@ def cmd_link(args):
     print(json.dumps(fwd_res, ensure_ascii=False, indent=2))
 
 
+def cmd_unlink(args):
+    payload = {}
+    if args.id:
+        for rid in args.id:
+            if rid < 0:
+                raise RuntimeError(f"--id must be >= 0 (got {rid})")
+        payload["ids"] = list(args.id)
+
+    rel_filter = {}
+    from_pair = None
+    to_pair = None
+    if args.from_field:
+        ft, fc = _split_field_arg(args.from_field, "--from")
+        from_pair = (ft, fc)
+        rel_filter["from_node"] = {"label": ft, "name": fc}
+    if args.to_field:
+        tt, tc = _split_field_arg(args.to_field, "--to")
+        to_pair = (tt, tc)
+        rel_filter["to_node"] = {"label": tt, "name": tc}
+    if args.type:
+        rel_filter["type"] = args.type.strip()
+
+    if rel_filter:
+        rels = [rel_filter]
+        if args.bidirectional and from_pair and to_pair and from_pair != to_pair:
+            rev = {
+                "from_node": {"label": to_pair[0], "name": to_pair[1]},
+                "to_node": {"label": from_pair[0], "name": from_pair[1]},
+            }
+            if args.type:
+                rev["type"] = args.type.strip()
+            rels.append(rev)
+        payload["relations"] = rels
+
+    if not payload:
+        raise RuntimeError("specify --id or at least one of --from, --to, --type")
+
+    res = request_json(args.url, "POST", "/deleteRelations", payload)
+    print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
+
+
+def cmd_add_node(args):
+    tbl, col = _split_field_arg(args.field, "--field")
+    if args.degree < 1:
+        raise RuntimeError(f"--degree must be >= 1 (got {args.degree})")
+    props = {"name": col}
+    if args.col_type:
+        props["type"] = args.col_type
+    if args.comment:
+        props["comment"] = args.comment
+    node = {
+        "label": tbl,
+        "name": col,
+        "unique": bool(args.unique),
+        "degree": args.degree,
+        "properties": props,
+    }
+    res = request_json(args.url, "POST", "/createNode", [node])
+    print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
+
+
+def cmd_delete_node(args):
+    if args.id >= 0:
+        selector = {"id": args.id}
+    elif args.field:
+        tbl, col = _split_field_arg(args.field, "--field")
+        selector = {"label": tbl, "name": col}
+    else:
+        raise RuntimeError("specify --field table.column or --id >= 0")
+    res = request_json(args.url, "POST", "/deleteNodes", [selector])
+    print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
+
+
 def build_parser():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--url", dest="sub_url", default=None, help=f"songKey server URL (default: {DEFAULT_URL})")
@@ -355,6 +428,27 @@ def build_parser():
     p_link.add_argument("--type", default="FK", help="Relationship type (default: FK)")
     p_link.add_argument("--bidirectional", action="store_true", help="Also create the reverse directed edge")
     p_link.set_defaults(func=cmd_link)
+
+    p_unlink = sub.add_parser("unlink", parents=[common], help="Delete relation(s) by ID or table.column selector")
+    p_unlink.add_argument("--id", type=int, action="append", help="Relation numeric ID(s) to delete")
+    p_unlink.add_argument("--from", dest="from_field", default="", help="Start column formatted as table.column")
+    p_unlink.add_argument("--to", dest="to_field", default="", help="Target column formatted as table.column")
+    p_unlink.add_argument("--type", default="", help="Relationship type filter")
+    p_unlink.add_argument("--bidirectional", action="store_true", help="Also delete the reverse directed edge")
+    p_unlink.set_defaults(func=cmd_unlink)
+
+    p_add_n = sub.add_parser("add-node", parents=[common], help="Create a field node (table.column)")
+    p_add_n.add_argument("--field", required=True, help="Column formatted as table.column")
+    p_add_n.add_argument("--unique", action="store_true", help="Mark column as unique / primary key")
+    p_add_n.add_argument("--degree", type=int, default=1, help="Required incoming degree (>= 1)")
+    p_add_n.add_argument("--type", dest="col_type", default="", help="Optional column data type")
+    p_add_n.add_argument("--comment", default="", help="Optional column comment")
+    p_add_n.set_defaults(func=cmd_add_node)
+
+    p_del_n = sub.add_parser("delete-node", parents=[common], help="Delete a field node by table.column or numeric ID")
+    p_del_n.add_argument("--field", default="", help="Column formatted as table.column")
+    p_del_n.add_argument("--id", type=int, default=-1, help="Numeric node ID")
+    p_del_n.set_defaults(func=cmd_delete_node)
 
     return parser
 

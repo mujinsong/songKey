@@ -1049,8 +1049,8 @@ func (s *MemoryStore) MergeFieldNode(ctx context.Context, node *domain.Node) (*d
 		existing := s.nodes[id]
 		if existing.Label == cp.Label && existing.DisplayName() == name {
 			existing.IsUnique = cp.IsUnique
-			// Preserve user-customized degree > 1 unless incoming degree is explicitly > 1
-			if existing.EffectiveDegree() <= 1 && cp.EffectiveDegree() > 1 {
+			// Preserve user-customized higher degree unless incoming degree is strictly greater
+			if cp.EffectiveDegree() > existing.EffectiveDegree() {
 				existing.Degree = cp.EffectiveDegree()
 			} else if existing.Degree <= 0 {
 				existing.Degree = cp.EffectiveDegree()
