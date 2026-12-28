@@ -96,8 +96,16 @@
       graphPill.className = `pill ${a.graph_ok ? "ok" : "warn"}`;
 
       const rdsPill = $("pill-rds");
-      rdsPill.textContent = a.rds_ok ? `RDS: ${a.rds_db || "ok"}` : "RDS: 未连接";
-      rdsPill.className = `pill ${a.rds_ok ? "ok" : "warn"}`;
+      if (a.rds_ok) {
+        rdsPill.textContent = `RDS: ${a.rds_db || "ok"}`;
+        rdsPill.className = "pill ok";
+      } else if (a.rds_optional) {
+        rdsPill.textContent = "RDS: 可选(未启用)";
+        rdsPill.className = "pill";
+      } else {
+        rdsPill.textContent = "RDS: 未连接";
+        rdsPill.className = "pill warn";
+      }
       $("current-db-name").textContent = a.rds_db || "--";
     } catch (err) {
       showToast("健康检查失败: " + err.message, true);
@@ -178,7 +186,9 @@
       listEl.innerHTML = "";
       const hint = document.createElement("div");
       hint.className = "empty-hint";
-      hint.textContent = "获取表失败: " + err.message;
+      hint.textContent = String(err.message || "").includes("rds store is not initialized")
+        ? "当前为纯图谱模式（未配置 MySQL 数据源），可通过「DDL 导入」或「节点 & 关系」建模"
+        : "获取表失败: " + err.message;
       listEl.appendChild(hint);
     }
   }
@@ -641,6 +651,14 @@
     };
 
     $("btn-query-path").onclick = runQueryPath;
+    for (const hopId of ["input-min-hops", "input-max-hops"]) {
+      $(hopId).addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          runQueryPath();
+        }
+      });
+    }
     $("select-join-type").onchange = () => {
       if (state.lastQueryResult && state.startIds.length > 0 && state.endIds.length > 0) {
         runQueryPath();
@@ -1045,6 +1063,12 @@
     };
 
     // RDS tab actions
+    $("input-db-name").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        $("btn-change-db").click();
+      }
+    });
     $("btn-change-db").onclick = async () => {
       const dbName = $("input-db-name").value.trim();
       if (!dbName) {
@@ -1126,6 +1150,12 @@
       ].join("\n");
     };
 
+    $("ddl-input").addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        $("btn-import-ddl").click();
+      }
+    });
     $("btn-import-ddl").onclick = async () => {
       const ddl = $("ddl-input").value.trim();
       if (!ddl) {

@@ -498,6 +498,13 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 			}
 		}
 
+		selfJoinPairKey := make(map[string]string)
+		selfJoinAdded := make(map[string]bool)
+		startIDSet := make(map[int64]bool, len(startIDs))
+		for _, sid := range startIDs {
+			startIDSet[sid] = true
+		}
+
 		for _, rel := range res.Relations {
 			if rel.FromNode == nil || rel.ToNode == nil {
 				continue
@@ -515,14 +522,40 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 			if fromKey == "" || toKey == "" {
 				continue
 			}
-			if fn.Id == tn.Id && rel.Type != "SAME_TABLE" && rel.Type != "" {
-				tbl := instanceTable[fromKey]
-				occ := tableNextOcc[tbl]
-				tableNextOcc[tbl] = occ + 1
-				toKey = fmt.Sprintf("%s#%d", tbl, occ)
-				registerInstance(toKey, tbl)
+			skipCrossEdge := false
+			if fromKey == toKey && rel.Type != "SAME_TABLE" && rel.Type != "" {
+				a, b := fn.Id, tn.Id
+				if a > b {
+					a, b = b, a
+				}
+				pairKey := fmt.Sprintf("%s:%d-%d", fromKey, a, b)
+				sjKey, exists := selfJoinPairKey[pairKey]
+				if !exists {
+					tbl := instanceTable[fromKey]
+					occ := tableNextOcc[tbl]
+					tableNextOcc[tbl] = occ + 1
+					sjKey = fmt.Sprintf("%s#%d", tbl, occ)
+					selfJoinPairKey[pairKey] = sjKey
+					registerInstance(sjKey, tbl)
+				}
+				toKey = sjKey
 				if len(endSet) == 0 || endSet[tn.Id] {
 					addEndTarget(tn, toKey)
+				}
+				for _, nextRel := range outRels[tn.Id] {
+					if (nextRel.Type == "SAME_TABLE" || nextRel.Type == "") && nextRel.ToNode != nil {
+						targetID := nextRel.ToNode.Id
+						if !startIDSet[targetID] && (len(endSet) == 0 || endSet[targetID]) {
+							if targetNode, okTN := nodeMap[targetID]; okTN {
+								addEndTarget(targetNode, toKey)
+							}
+						}
+					}
+				}
+				if selfJoinAdded[pairKey] {
+					skipCrossEdge = true
+				} else {
+					selfJoinAdded[pairKey] = true
 				}
 			}
 			fromCol := fn.DisplayName()
@@ -538,7 +571,7 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 				relType = "REL"
 			}
 			addStep(fmt.Sprintf("%s.%s -[%s]-> %s.%s", instanceTable[fromKey], fromCol, relType, instanceTable[toKey], toCol))
-			if fromKey == toKey {
+			if fromKey == toKey || skipCrossEdge {
 				continue
 			}
 			sig := fmt.Sprintf("%s.%s=%s.%s", fromKey, fromCol, toKey, toCol)
@@ -555,13 +588,16 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 		}
 	}
 
-	// Ensure any requested endID not yet bound via path endpoints resolves to its registered instance.
-	for _, eid := range endIDs {
-		if endTargetIDSeen[eid] {
-			continue
-		}
-		if nd, ok := nodeMap[eid]; ok {
-			addEndTarget(nd, nodeInstanceKey[eid])
+	// Ensure any requested endID not yet bound via path endpoints resolves to its registered instance
+	// in direct-subgraph mode (in path-query mode, omitted unreachable ends must not leak into SELECT).
+	if len(pathsForSQL) == 0 {
+		for _, eid := range endIDs {
+			if endTargetIDSeen[eid] {
+				continue
+			}
+			if nd, ok := nodeMap[eid]; ok {
+				addEndTarget(nd, nodeInstanceKey[eid])
+			}
 		}
 	}
 
@@ -719,7 +755,7 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 			continue
 		}
 		key := startInstanceKey[sid]
-		if key == "" {
+		if key == "" && len(pathsForSQL) == 0 {
 			key = nodeInstanceKey[sid]
 		}
 		alias := keyToAlias[key]

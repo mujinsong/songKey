@@ -19,6 +19,7 @@ type Server struct {
 	Graph       dao.GraphStore
 	RDS         dao.RDSStore
 	StorageMode string
+	RDSOptional bool
 	StartedAt   time.Time
 }
 
@@ -239,7 +240,10 @@ func (s *Server) handleSingle(ctx context.Context, raw json.RawMessage) (resp an
 
 	switch req.Method {
 	case "initialize":
-		res := s.handleInitialize(req.Params)
+		res, rpcErr := s.handleInitialize(req.Params)
+		if rpcErr != nil {
+			return rpcErrorWire{JSONRPC: JSONRPCVersion, ID: respID, Error: rpcErr}, true, rpcErr.Code
+		}
 		return rpcSuccessWire{JSONRPC: JSONRPCVersion, ID: respID, Result: res}, true, 0
 
 	case "ping":
@@ -366,12 +370,14 @@ func (s *Server) handleSingle(ctx context.Context, raw json.RawMessage) (resp an
 	}
 }
 
-func (s *Server) handleInitialize(rawParams json.RawMessage) map[string]any {
+func (s *Server) handleInitialize(rawParams json.RawMessage) (map[string]any, *JSONRPCError) {
 	var params struct {
 		ProtocolVersion string `json:"protocolVersion"`
 	}
-	if len(bytes.TrimSpace(rawParams)) > 0 {
-		_ = json.Unmarshal(rawParams, &params)
+	if trimmed := bytes.TrimSpace(rawParams); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if trimmed[0] != '{' || json.Unmarshal(trimmed, &params) != nil {
+			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "initialize params must be a JSON object"}
+		}
 	}
 
 	negotiated := DefaultProtocolVersion
@@ -397,5 +403,5 @@ func (s *Server) handleInitialize(rawParams json.RawMessage) map[string]any {
 			"Start by inspecting the schema via songkey_get_graph (with summary_only=true) or ingesting SQL DDL via songkey_import_ddl, " +
 			"then call songkey_query_path or songkey_generate_sql using table.column names to compute degree-validated JOIN paths and executable SQL, " +
 			"or songkey_impact_analysis before changing columns.",
-	}
+	}, nil
 }

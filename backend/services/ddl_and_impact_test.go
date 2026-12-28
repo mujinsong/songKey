@@ -1117,3 +1117,152 @@ CREATE TABLE orders (id BIGINT PRIMARY KEY, total DECIMAL(10,2));
 		t.Fatalf("expected standalone DROP TABLE IF EXISTS to succeed, got %v", err)
 	}
 }
+
+func TestDDLDropPrimaryKeySurrogateUpgradeAndFunctionalIndexFilter(t *testing.T) {
+	// 1. Functional index DATE(created_at) must NOT mark a column named `date` as UNI;
+	//    prefix length index email(64) MUST still mark `email` as UNI.
+	funcDDL := `
+CREATE TABLE events (
+  id BIGINT PRIMARY KEY,
+  date VARCHAR(16),
+  created_at DATETIME,
+  email VARCHAR(128),
+  UNIQUE KEY uk_email_prefix (email(64))
+);
+CREATE UNIQUE INDEX idx_ev_func ON events (DATE(created_at));
+`
+	tables, _, err := ParseMySQLDDL(funcDDL)
+	if err != nil {
+		t.Fatalf("ParseMySQLDDL failed: %v", err)
+	}
+	if len(tables) != 1 {
+		t.Fatalf("expected 1 table, got %+v", tables)
+	}
+	fMap := make(map[string]domain.FieldInfo)
+	for _, f := range tables[0].Fields {
+		fMap[f.Field] = f
+	}
+	if fMap["date"].Key == "UNI" {
+		t.Fatalf("expected functional index DATE(created_at) not to mark column `date` UNI, got %+v", fMap["date"])
+	}
+	if fMap["email"].Key != "UNI" {
+		t.Fatalf("expected prefix index email(64) to mark column `email` UNI, got %+v", fMap["email"])
+	}
+
+	// 2. Two-stage surrogate-PK migration: composite PK (user_id, role_id) -> single PK (id)
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+	stage1 := `
+CREATE TABLE users (id BIGINT PRIMARY KEY);
+CREATE TABLE roles (id BIGINT PRIMARY KEY);
+CREATE TABLE memberships (
+  user_id BIGINT NOT NULL,
+  role_id BIGINT NOT NULL,
+  granted_at DATETIME,
+  PRIMARY KEY (user_id, role_id),
+  FOREIGN KEY (user_id) REFERENCES users(id),
+  FOREIGN KEY (role_id) REFERENCES roles(id)
+);
+`
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: stage1}); err != nil {
+		t.Fatalf("stage 1 import failed: %v", err)
+	}
+	grantedID := findDemoNodeID(t, store, "memberships", "granted_at")
+	grantedPre, _ := store.MatchNode(ctx, &domain.Node{Id: grantedID})
+	if len(grantedPre.Nodes) != 1 || grantedPre.Nodes[0].Degree != 2 {
+		t.Fatalf("expected memberships.granted_at Degree=2 before DROP PRIMARY KEY, got %+v", grantedPre.Nodes)
+	}
+	failPre, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"memberships.granted_at"},
+		Max:         6,
+	})
+	if err != nil || len(failPre.Paths) != 0 {
+		t.Fatalf("expected 0 paths before surrogate PK upgrade, got %+v (err=%v)", failPre, err)
+	}
+
+	stage2 := `
+ALTER TABLE memberships
+  ADD COLUMN id BIGINT NOT NULL,
+  DROP PRIMARY KEY,
+  ADD PRIMARY KEY (id);
+`
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: stage2}); err != nil {
+		t.Fatalf("stage 2 DROP PRIMARY KEY migration failed: %v", err)
+	}
+	newID := findDemoNodeID(t, store, "memberships", "id")
+	newIDRes, _ := store.MatchNode(ctx, &domain.Node{Id: newID})
+	if len(newIDRes.Nodes) != 1 || !newIDRes.Nodes[0].IsUnique || newIDRes.Nodes[0].Properties["key"] != "PRI" {
+		t.Fatalf("expected memberships.id unique PRI, got %+v", newIDRes.Nodes)
+	}
+	for _, oldPKCol := range []string{"user_id", "role_id"} {
+		cid := findDemoNodeID(t, store, "memberships", oldPKCol)
+		cRes, _ := store.MatchNode(ctx, &domain.Node{Id: cid})
+		if len(cRes.Nodes) != 1 || cRes.Nodes[0].Properties["key"] != "" {
+			t.Fatalf("expected memberships.%s key cleared, got %+v", oldPKCol, cRes.Nodes)
+		}
+	}
+	grantedPost, _ := store.MatchNode(ctx, &domain.Node{Id: grantedID})
+	if len(grantedPost.Nodes) != 1 || grantedPost.Nodes[0].Degree != 1 {
+		t.Fatalf("expected memberships.granted_at Degree reset to 1, got %+v", grantedPost.Nodes)
+	}
+	okPost, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"memberships.granted_at"},
+		Max:         6,
+	})
+	if err != nil || len(okPost.Paths) == 0 {
+		t.Fatalf("expected single-start users.id -> memberships.granted_at to succeed after surrogate PK upgrade, got %+v (err=%v)", okPost, err)
+	}
+}
+
+func TestDDLCompositeIndexMulArrayTypeAndNamedNotNullConstraint(t *testing.T) {
+	ddl := `
+CREATE TABLE orgs (id BIGINT PRIMARY KEY);
+CREATE TABLE shipments (
+  id BIGINT PRIMARY KEY,
+  wh_code VARCHAR(16),
+  order_code VARCHAR(32),
+  tags VARCHAR(64)[] NOT NULL,
+  org_id BIGINT CONSTRAINT nn_ship_org NOT NULL REFERENCES orgs(id),
+  KEY idx_wh_order (wh_code, order_code)
+);
+`
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: ddl}); err != nil {
+		t.Fatalf("ImportDDLWithStore failed: %v", err)
+	}
+
+	shipID := findDemoNodeID(t, store, "shipments", "id")
+	orderCodeID := findDemoNodeID(t, store, "shipments", "order_code")
+	orderCodeRes, _ := store.MatchNode(ctx, &domain.Node{Id: orderCodeID})
+	if len(orderCodeRes.Nodes) != 1 || orderCodeRes.Nodes[0].Properties["key"] != "MUL" {
+		t.Fatalf("expected shipments.order_code key=MUL from composite KEY, got %+v", orderCodeRes.Nodes)
+	}
+	backRel, _ := store.MatchRelation(ctx, &domain.Relation{
+		Id:       -1,
+		Type:     "SAME_TABLE",
+		FromNode: &domain.Node{Id: orderCodeID},
+		ToNode:   &domain.Node{Id: shipID},
+	})
+	if len(backRel.Relations) != 1 {
+		t.Fatalf("expected reverse SAME_TABLE edge shipments.order_code -> shipments.id, got %d", len(backRel.Relations))
+	}
+
+	tagsID := findDemoNodeID(t, store, "shipments", "tags")
+	tagsRes, _ := store.MatchNode(ctx, &domain.Node{Id: tagsID})
+	if len(tagsRes.Nodes) != 1 || tagsRes.Nodes[0].Properties["type"] != "varchar(64)[]" {
+		t.Fatalf("expected shipments.tags type=varchar(64)[], got %+v", tagsRes.Nodes)
+	}
+
+	orgFKID := findDemoNodeID(t, store, "shipments", "org_id")
+	fkRes, _ := store.MatchRelation(ctx, &domain.Relation{
+		Id:       -1,
+		Type:     "FK",
+		FromNode: &domain.Node{Id: orgFKID},
+	})
+	if len(fkRes.Relations) != 1 || fkRes.Relations[0].Properties["constraint"] != "fk_shipments_org_id" {
+		t.Fatalf("expected FK constraint name fk_shipments_org_id (not nn_ship_org), got %+v", fkRes.Relations)
+	}
+}

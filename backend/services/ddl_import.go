@@ -174,7 +174,58 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 					nodesByTable[curTbl] = kept
 					mutatedGraph = true
 				}
+				oldPKCount := 0
+				if alterRes.dropPK {
+					oldPKCount = clearPrimaryKeys(tables[idx].Fields)
+				}
 				applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
+				if alterRes.dropPK {
+					curTbl := tables[idx].Table
+					newPKCount := 0
+					fieldKeyMap := make(map[string]string, len(tables[idx].Fields))
+					for _, f := range tables[idx].Fields {
+						fieldKeyMap[f.Field] = f.Key
+						if f.Key == "PRI" {
+							newPKCount++
+						}
+					}
+					targetDeg := 1
+					if newPKCount > 1 {
+						targetDeg = newPKCount
+					}
+					for ni, nd := range nodesByTable[curTbl] {
+						col := nd.DisplayName()
+						newKey, hasField := fieldKeyMap[col]
+						if !hasField {
+							continue
+						}
+						deg := nd.EffectiveDegree()
+						if oldPKCount > 1 && newKey != "PRI" && deg == oldPKCount {
+							deg = targetDeg
+						}
+						isUni := newKey == "UNI" || (newKey == "PRI" && newPKCount == 1)
+						props := make(map[string]string, len(nd.Properties)+2)
+						for k, v := range nd.Properties {
+							props[k] = v
+						}
+						props["key"] = newKey
+						if _, err := graphStore.SetNode(ctx, &domain.Node{
+							Id:         nd.Id,
+							Label:      curTbl,
+							Name:       col,
+							IsUnique:   isUni,
+							Degree:     deg,
+							Properties: props,
+						}); err != nil {
+							return nil, fmt.Errorf("update PK state on %s.%s: %w", curTbl, col, err)
+						}
+						nd.IsUnique = isUni
+						nd.Degree = deg
+						nd.Properties = props
+						nodesByTable[curTbl][ni] = nd
+						mutatedGraph = true
+					}
+				}
 				if alterRes.newTableName != "" && alterRes.newTableName != tables[idx].Table {
 					oldT := tables[idx].Table
 					newT := alterRes.newTableName
@@ -346,6 +397,9 @@ func materializeOrphanAddedTables(tables []schemaTableInput, fks []domain.Foreig
 				fks = filterFKsOnDropColumn(fks, tables[idx].Table, dc)
 			}
 		}
+		if alterRes.dropPK {
+			clearPrimaryKeys(tables[idx].Fields)
+		}
 		applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
 		if alterRes.newTableName != "" && alterRes.newTableName != tables[idx].Table {
 			oldT := tables[idx].Table
@@ -483,6 +537,9 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 				orphanDropFKs = append(orphanDropFKs, droppedFKSpec{table: tables[idx].Table, constraint: cName})
 			}
 		}
+		if alterRes.dropPK {
+			clearPrimaryKeys(tables[idx].Fields)
+		}
 		applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
 		if alterRes.newTableName != "" && alterRes.newTableName != tables[idx].Table {
 			oldT := tables[idx].Table
@@ -556,7 +613,7 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 				(len(alterRes.pkCols) > 0 || len(alterRes.uniqueCols) > 0 || len(alterRes.mulCols) > 0 ||
 					len(alterRes.addedFields) > 0 || len(alterRes.modifiedFields) > 0 ||
 					len(alterRes.renamedFields) > 0 || len(alterRes.droppedCols) > 0 ||
-					len(alterRes.droppedFKConstraints) > 0 || alterRes.newTableName != "") {
+					len(alterRes.droppedFKConstraints) > 0 || alterRes.dropPK || alterRes.newTableName != "") {
 				deferredAlters = append(deferredAlters, alterRes)
 			}
 			continue
@@ -601,7 +658,7 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 			if len(alterRes.pkCols) > 0 || len(alterRes.uniqueCols) > 0 || len(alterRes.mulCols) > 0 ||
 				len(alterRes.addedFields) > 0 || len(alterRes.modifiedFields) > 0 ||
 				len(alterRes.renamedFields) > 0 || len(alterRes.droppedCols) > 0 ||
-				len(alterRes.droppedFKConstraints) > 0 || alterRes.newTableName != "" {
+				len(alterRes.droppedFKConstraints) > 0 || alterRes.dropPK || alterRes.newTableName != "" {
 				orphanAlters = append(orphanAlters, alterRes)
 			}
 		}
@@ -1048,8 +1105,8 @@ func parseCreateTableStatement(stmt string) (schemaTableInput, []domain.ForeignK
 		case upper1 == "KEY" || upper1 == "INDEX" || upper1 == "FULLTEXT" || upper1 == "SPATIAL":
 			if upper1 == "KEY" || upper1 == "INDEX" {
 				cols := extractFirstParenIdentList(work)
-				if len(cols) > 0 {
-					mulSet[cols[0]] = true
+				for _, c := range cols {
+					mulSet[c] = true
 				}
 			}
 			continue
@@ -1092,6 +1149,17 @@ func parseCreateTableStatement(stmt string) (schemaTableInput, []domain.ForeignK
 	applyTableKeySets(fields, pkSet, uniqueSet, mulSet)
 
 	return schemaTableInput{Table: tableName, Fields: fields}, fks, true, nil
+}
+
+func clearPrimaryKeys(fields []domain.FieldInfo) int {
+	count := 0
+	for i := range fields {
+		if fields[i].Key == "PRI" {
+			fields[i].Key = ""
+			count++
+		}
+	}
+	return count
 }
 
 func applyTableFieldKeys(fields []domain.FieldInfo, pkCols, uniqueCols, mulCols []string) {
@@ -1218,6 +1286,7 @@ type alterTableResult struct {
 	renamedFields        []renamedFieldSpec
 	droppedCols          []string
 	droppedFKConstraints []string
+	dropPK               bool
 }
 
 func isQuotedIdentToken(tok string) bool {
@@ -1727,8 +1796,15 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 				}
 				continue
 			}
+			if !isQuotedIdentToken(kw1) && upper1 == "PRIMARY" {
+				kw2, _ := readWordOrQuoted(rem, kwEnd1)
+				if !isQuotedIdentToken(kw2) && strings.EqualFold(kw2, "KEY") {
+					out.dropPK = true
+				}
+				continue
+			}
 			if !isQuotedIdentToken(kw1) &&
-				(upper1 == "PRIMARY" || upper1 == "INDEX" || upper1 == "KEY" || upper1 == "CHECK" || upper1 == "PARTITION") {
+				(upper1 == "INDEX" || upper1 == "KEY" || upper1 == "CHECK" || upper1 == "PARTITION") {
 				continue
 			}
 			colWork := rem
@@ -1783,9 +1859,7 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 
 		case upper1 == "KEY" || upper1 == "INDEX":
 			cols := extractFirstParenIdentList(rem)
-			if len(cols) > 0 {
-				out.mulCols = append(out.mulCols, cols[0])
-			}
+			out.mulCols = append(out.mulCols, cols...)
 
 		default:
 			if constraintName != "" || upper1 == "CHECK" || upper1 == "FULLTEXT" || upper1 == "SPATIAL" || upper1 == "PARTITION" {
@@ -1831,7 +1905,7 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 
 	if len(out.fks) == 0 && len(out.pkCols) == 0 && len(out.uniqueCols) == 0 && len(out.mulCols) == 0 &&
 		len(out.addedFields) == 0 && len(out.modifiedFields) == 0 && len(out.renamedFields) == 0 &&
-		len(out.droppedCols) == 0 && len(out.droppedFKConstraints) == 0 && out.newTableName == "" {
+		len(out.droppedCols) == 0 && len(out.droppedFKConstraints) == 0 && !out.dropPK && out.newTableName == "" {
 		return alterTableResult{}, false
 	}
 	return out, true
@@ -1966,7 +2040,7 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 		if typeStopWords[up] {
 			break
 		}
-		if strings.HasPrefix(tokens[i].raw, "(") && len(typeParts) > 0 {
+		if (strings.HasPrefix(tokens[i].raw, "(") || strings.HasPrefix(tokens[i].raw, "[")) && len(typeParts) > 0 {
 			typeParts[len(typeParts)-1] += tokens[i].raw
 		} else {
 			typeParts = append(typeParts, tokens[i].raw)
@@ -1987,11 +2061,13 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 			}
 		case "NOT":
 			if i+1 < len(tokens) && strings.ToUpper(tokens[i+1].raw) == "NULL" {
+				inlineConstraintName = ""
 				fi.Null = "NO"
 				i += 2
 				continue
 			}
 		case "NULL":
+			inlineConstraintName = ""
 			fi.Null = "YES"
 		case "PRIMARY":
 			inlineConstraintName = ""
@@ -2484,11 +2560,35 @@ func extractFirstParenIdentListWithPos(s string) ([]string, int) {
 	rawParts := splitTopLevelComma(inner)
 	cols := make([]string, 0, len(rawParts))
 	for _, p := range rawParts {
-		tok, _ := readWordOrQuoted(strings.TrimSpace(p), 0)
+		trimmedPart := strings.TrimSpace(p)
+		tok, nextPos := readWordOrQuoted(trimmedPart, 0)
 		ident := unquoteIdent(tok)
-		if ident != "" {
-			cols = append(cols, ident)
+		if ident == "" {
+			continue
 		}
+		if !isQuotedIdentToken(tok) {
+			rem := strings.TrimSpace(trimmedPart[nextPos:])
+			if strings.HasPrefix(rem, "(") {
+				closeP := findMatchingParen(rem, 0)
+				isPrefixLen := false
+				if closeP > 1 {
+					innerDigits := strings.TrimSpace(rem[1:closeP])
+					if innerDigits != "" {
+						isPrefixLen = true
+						for k := 0; k < len(innerDigits); k++ {
+							if innerDigits[k] < '0' || innerDigits[k] > '9' {
+								isPrefixLen = false
+								break
+							}
+						}
+					}
+				}
+				if !isPrefixLen {
+					continue
+				}
+			}
+		}
+		cols = append(cols, ident)
 	}
 	return cols, closeIdx + 1
 }

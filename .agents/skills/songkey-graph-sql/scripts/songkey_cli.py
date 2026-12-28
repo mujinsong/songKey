@@ -71,6 +71,7 @@ def summarize_graph(graph_obj):
             "type": props.get("type", ""),
             "unique": bool(n.get("unique")),
             "degree": deg,
+            "comment": props.get("comment", ""),
         })
 
     for cols in tables.values():
@@ -107,6 +108,8 @@ def summarize_graph(graph_obj):
             "to_node_is_unique": bool(r.get("to_node_is_unique")),
             "constraint": (r.get("properties") or {}).get("constraint", ""),
         })
+
+    cross.sort(key=lambda r: (r.get("id") if r.get("id") is not None else -1))
 
     return {
         "table_count": len(tables),
@@ -352,6 +355,47 @@ def cmd_unlink(args):
     print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
 
 
+def cmd_update_relation(args):
+    selector = {}
+    if args.id >= 0:
+        selector["id"] = args.id
+    if args.from_field:
+        ft, fc = _split_field_arg(args.from_field, "--from")
+        selector["from_node"] = {"label": ft, "name": fc}
+    if args.to_field:
+        tt, tc = _split_field_arg(args.to_field, "--to")
+        selector["to_node"] = {"label": tt, "name": tc}
+    if args.type:
+        selector["type"] = args.type.strip()
+    if not selector:
+        raise RuntimeError("specify --id >= 0 or at least one of --from, --to, --type")
+
+    match_res = request_json(args.url, "POST", "/matchRelation", selector)
+    matched = ((match_res.get("attach") or {}).get("result") or {}).get("Relations") or []
+    if not matched:
+        raise RuntimeError("matching relation not found")
+    if len(matched) > 1:
+        raise RuntimeError(f"selector matched multiple ({len(matched)}) relations; pass --id")
+
+    existing = matched[0]
+    props = {}
+    if args.props:
+        parsed_props = json.loads(args.props)
+        if not isinstance(parsed_props, dict):
+            raise RuntimeError("--props must be a JSON object")
+        props = {str(k): "" if v is None else str(v) for k, v in parsed_props.items()}
+
+    to_unique = bool(existing.get("to_node_is_unique")) if args.to_unique is None else bool(args.to_unique)
+    payload = {
+        "id": existing.get("id"),
+        "to_node_is_unique": to_unique,
+        "properties": props,
+        "replace_properties": bool(args.replace_props),
+    }
+    res = request_json(args.url, "POST", "/setRelation", payload)
+    print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
+
+
 def cmd_add_node(args):
     tbl, col = _split_field_arg(args.field, "--field")
     if args.degree < 1:
@@ -519,6 +563,18 @@ def build_parser():
     p_unlink.add_argument("--type", default="", help="Relationship type filter")
     p_unlink.add_argument("--bidirectional", action="store_true", help="Also delete the reverse directed edge")
     p_unlink.set_defaults(func=cmd_unlink)
+
+    p_upd_r = sub.add_parser("update-relation", parents=[common], help="Update a relation by ID or table.column selector")
+    p_upd_r.add_argument("--id", type=int, default=-1, help="Numeric relation ID selector")
+    p_upd_r.add_argument("--from", dest="from_field", default="", help="Start column formatted as table.column")
+    p_upd_r.add_argument("--to", dest="to_field", default="", help="Target column formatted as table.column")
+    p_upd_r.add_argument("--type", default="", help="Relationship type filter")
+    uniq_rel_grp = p_upd_r.add_mutually_exclusive_group()
+    uniq_rel_grp.add_argument("--to-unique", dest="to_unique", action="store_true", default=None, help="Set to_node_is_unique=true")
+    uniq_rel_grp.add_argument("--not-to-unique", dest="to_unique", action="store_false", help="Set to_node_is_unique=false")
+    p_upd_r.add_argument("--props", default="", help="Optional JSON object of relation properties")
+    p_upd_r.add_argument("--replace-props", action="store_true", help="Replace all existing custom properties instead of merging")
+    p_upd_r.set_defaults(func=cmd_update_relation)
 
     p_add_n = sub.add_parser("add-node", parents=[common], help="Create a field node (table.column)")
     p_add_n.add_argument("--field", required=True, help="Column formatted as table.column")

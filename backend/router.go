@@ -66,6 +66,9 @@ func RegisterRoutes(r *server.Hertz, deps *Dependencies) {
 		rdsStore = deps.RDS
 	}
 	h := controller.NewHandler(graphStore, rdsStore, mode)
+	if deps != nil && deps.Config != nil && deps.Config.RDSOptional {
+		h.SetRDSOptional(true)
+	}
 
 	r.GET("/ping", func(c context.Context, ctx *app.RequestContext) {
 		ctx.JSON(consts.StatusOK, utils.H{"message": "pong"})

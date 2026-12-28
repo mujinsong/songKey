@@ -166,7 +166,7 @@ func (s *Server) listTools() []Tool {
 					"to_field":          map[string]any{"type": "string", "description": "End field formatted as table.column."},
 					"type":              map[string]any{"type": "string", "description": "Relationship type (e.g. FK, INFERRED_FK, SAME_TABLE)."},
 					"to_node_is_unique": map[string]any{"type": "boolean"},
-					"bidirectional":      map[string]any{"type": "boolean", "description": "When action=create, also create the reverse directed edge."},
+					"bidirectional":      map[string]any{"type": "boolean", "description": "When action=create or action=delete, also create or delete the reverse directed edge."},
 					"properties":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 					"replace_properties": map[string]any{"type": "boolean", "description": "When action=update, replace all existing custom properties instead of merging."},
 				},
@@ -694,6 +694,17 @@ func (s *Server) handleManageRelation(ctx context.Context, rawArgs json.RawMessa
 		}
 		if filter.HasSelector() {
 			req.Relations = []*domain.Relation{filter}
+			hasFrom := (args.FromNodeID != nil && *args.FromNodeID >= 0) || strings.TrimSpace(args.FromField) != ""
+			hasTo := (args.ToNodeID != nil && *args.ToNodeID >= 0) || strings.TrimSpace(args.ToField) != ""
+			if args.Bidirectional && hasFrom && hasTo {
+				revFilter, err := buildRelationFilter(nil, args.ToNodeID, args.FromNodeID, args.ToField, args.FromField, args.Type, args.ToNodeIsUnique, args.Properties)
+				if err != nil {
+					return toolError(err.Error()), nil
+				}
+				if revFilter.HasSelector() {
+					req.Relations = append(req.Relations, revFilter)
+				}
+			}
 		}
 		res, err := services.DeleteRelationsWithStore(ctx, s.Graph, req)
 		if err != nil {
@@ -827,11 +838,12 @@ func copyStringMap(src map[string]string) map[string]string {
 
 func buildGraphSummary(res *domain.Result) map[string]any {
 	type colSummary struct {
-		ID     int64  `json:"id"`
-		Name   string `json:"name"`
-		Type   string `json:"type,omitempty"`
-		Unique bool   `json:"unique"`
-		Degree int    `json:"degree"`
+		ID      int64  `json:"id"`
+		Name    string `json:"name"`
+		Type    string `json:"type,omitempty"`
+		Unique  bool   `json:"unique"`
+		Degree  int    `json:"degree"`
+		Comment string `json:"comment,omitempty"`
 	}
 	type edgeSummary struct {
 		ID              int64  `json:"id"`
@@ -857,11 +869,12 @@ func buildGraphSummary(res *domain.Result) map[string]any {
 			}
 			nodeNameByID[n.Id] = lbl + "." + col
 			tables[lbl] = append(tables[lbl], colSummary{
-				ID:     n.Id,
-				Name:   col,
-				Type:   n.Properties["type"],
-				Unique: n.IsUnique,
-				Degree: n.EffectiveDegree(),
+				ID:      n.Id,
+				Name:    col,
+				Type:    n.Properties["type"],
+				Unique:  n.IsUnique,
+				Degree:  n.EffectiveDegree(),
+				Comment: n.Properties["comment"],
 			})
 		}
 	}
@@ -891,6 +904,7 @@ func buildGraphSummary(res *domain.Result) map[string]any {
 				Constraint:     r.Properties["constraint"],
 			})
 		}
+		sort.Slice(crossEdges, func(i, j int) bool { return crossEdges[i].ID < crossEdges[j].ID })
 	}
 
 	return map[string]any{

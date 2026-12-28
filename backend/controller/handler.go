@@ -22,8 +22,17 @@ type Handler struct {
 	Graph       dao.GraphStore
 	RDS         dao.RDSStore
 	StorageMode string
+	RDSOptional bool
 	StartedAt   time.Time
 	MCP         *mcpserver.Server
+}
+
+// SetRDSOptional propagates RDSOptional to both the HTTP handler and its MCP server.
+func (h *Handler) SetRDSOptional(opt bool) {
+	h.RDSOptional = opt
+	if h.MCP != nil {
+		h.MCP.RDSOptional = opt
+	}
 }
 
 // NewHandler constructs a Handler with explicit GraphStore, RDSStore, and storage mode name.
@@ -42,7 +51,11 @@ func defaultHandler() *Handler {
 	if global.ActiveConfig != nil && global.ActiveConfig.StorageMode != "" {
 		mode = global.ActiveConfig.StorageMode
 	}
-	return NewHandler(global.Graph, global.RDS, mode)
+	h := NewHandler(global.Graph, global.RDS, mode)
+	if global.ActiveConfig != nil && global.ActiveConfig.RDSOptional {
+		h.SetRDSOptional(true)
+	}
+	return h
 }
 
 func hasJSONBody(body []byte) bool {
@@ -88,12 +101,12 @@ func (h *Handler) Health(ctx context.Context, c *app.RequestContext) {
 		} else {
 			rdsOK = true
 		}
-	} else {
+	} else if !h.RDSOptional {
 		rdsErr = "rds store not configured"
 	}
 
 	status := "degraded"
-	if graphOK && rdsOK {
+	if graphOK && (rdsOK || (h.RDS == nil && h.RDSOptional)) {
 		status = "healthy"
 	}
 	startedAt := h.StartedAt
@@ -108,6 +121,9 @@ func (h *Handler) Health(ctx context.Context, c *app.RequestContext) {
 		"rds_ok":         rdsOK,
 		"rds_db":         currentDB,
 		"uptime_seconds": int64(time.Since(startedAt).Seconds()),
+	}
+	if h.RDSOptional {
+		attach["rds_optional"] = true
 	}
 	if graphErr != "" {
 		attach["graph_error"] = graphErr

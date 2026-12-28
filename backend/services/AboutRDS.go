@@ -147,6 +147,24 @@ func syncSchemaToGraph(
 		}
 	}
 
+	priorPKCount := make(map[string]int)
+	priorNodeByKey := make(map[string]domain.Node)
+	var preGraph *domain.Result
+	if pg, preErr := graphStore.GetAllGraph(ctx); preErr == nil && pg != nil {
+		preGraph = pg
+		for _, nd := range pg.Nodes {
+			nd.Normalize()
+			col := nd.DisplayName()
+			if nd.Label == "" || col == "" {
+				continue
+			}
+			priorNodeByKey[nd.Label+"."+col] = nd
+			if nd.Properties["key"] == "PRI" {
+				priorPKCount[nd.Label]++
+			}
+		}
+	}
+
 	// 1. Sync field nodes for each table (respecting composite primary keys)
 	for _, ti := range tableInputs {
 		table := ti.Table
@@ -183,6 +201,20 @@ func syncSchemaToGraph(
 			})
 			if err != nil {
 				return nil, fmt.Errorf("merge node %s.%s: %w", table, f.Field, err)
+			}
+			if oldPKs := priorPKCount[table]; oldPKs > 1 && oldPKs != len(pks) && f.Key != "PRI" {
+				if prev, hadPrev := priorNodeByKey[table+"."+f.Field]; hadPrev && prev.EffectiveDegree() == oldPKs && merged.EffectiveDegree() != degree {
+					if setRes, sErr := graphStore.SetNode(ctx, &domain.Node{
+						Id:         merged.Id,
+						Label:      table,
+						Name:       f.Field,
+						IsUnique:   isUnique,
+						Degree:     degree,
+						Properties: merged.Properties,
+					}); sErr == nil && setRes != nil && len(setRes.Nodes) > 0 {
+						merged = &setRes.Nodes[0]
+					}
+				}
 			}
 			nodeByKey[table+"."+f.Field] = *merged
 			syncedNodes = append(syncedNodes, *merged)
@@ -261,8 +293,12 @@ func syncSchemaToGraph(
 	// and bidirectional inference work regardless of import order.
 	var existingGraph *domain.Result
 	if needExisting {
-		if eg, gErr := graphStore.GetAllGraph(ctx); gErr == nil && eg != nil {
+		if preGraph != nil {
+			existingGraph = preGraph
+		} else if eg, gErr := graphStore.GetAllGraph(ctx); gErr == nil && eg != nil {
 			existingGraph = eg
+		}
+		if existingGraph != nil {
 			existingPKs := make(map[string][]domain.Node)
 			for _, nd := range existingGraph.Nodes {
 				nd.Normalize()

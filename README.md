@@ -280,7 +280,7 @@ cd backend && go run .
 | | `POST /getFieldMessage` | 查询指定表数组（如 `["users","orders"]`）的字段结构 |
 | | `GET /ChangeRdsDb?dbName=xxx` | 线程安全切换 MySQL 数据库（兼容别名 `/changeRdsDb`） |
 | | `POST /syncRdsToGraph` | 一键同步指定表或全库字段、表内连通、外键与逻辑推断边（支持 `clear_existing: true` 先清空再同步） |
-| | `POST /importDdl` | 离线解析 `CREATE TABLE`、`DROP TABLE [IF EXISTS]`、`ALTER TABLE ADD / MODIFY / CHANGE / RENAME / DROP [COLUMN / FOREIGN KEY / CONSTRAINT]`、`RENAME TABLE`、`CREATE [UNIQUE] INDEX`、`COMMENT ON COLUMN` 与 SQLite `AUTOINCREMENT`（含行内 `REFERENCES`、PostgreSQL `pg_dump` dollar-quoted 语法、复合主键 `degree`）并幂等导入图谱（支持 `clear_existing: true` 校验成功后清空再导入） |
+| | `POST /importDdl` | 离线解析 `CREATE TABLE`、`DROP TABLE [IF EXISTS]`、`ALTER TABLE ADD / MODIFY / CHANGE / RENAME / DROP [COLUMN / PRIMARY KEY / FOREIGN KEY / CONSTRAINT]`、`RENAME TABLE`、`CREATE [UNIQUE] INDEX`、`COMMENT ON COLUMN` 与 SQLite `AUTOINCREMENT`（含行内 `REFERENCES`、PostgreSQL `pg_dump` dollar-quoted 语法、复合主键 `degree` 与函数索引过滤）并幂等导入图谱（支持 `clear_existing: true` 校验成功后清空再导入） |
 
 ### `curl` 实战示例
 
@@ -375,6 +375,7 @@ curl -s -X POST http://localhost:8090/importGraph \
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 impact orders.user_id --direction both
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 import-graph --file snapshot.json --replace
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 update-node --field orders.total_amount --degree 2 --comment "订单总额"
+  python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 update-relation --from orders.user_id --to users.id --type FK --props '{"note":"owner"}'
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 clear-graph
   ```
 

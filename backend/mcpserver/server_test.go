@@ -752,8 +752,9 @@ func TestMCPResourceTemplatesTableReadAndNonObjectToolArgs(t *testing.T) {
 		Contents []ResourceContents `json:"contents"`
 	}
 	if tblResp.Error != nil || json.Unmarshal(tblResp.Result, &readRes) != nil ||
-		len(readRes.Contents) != 1 || !strings.Contains(readRes.Contents[0].Text, `"order_no"`) {
-		t.Fatalf("expected orders table summary JSON, got %s (err=%+v)", string(tblResp.Result), tblResp.Error)
+		len(readRes.Contents) != 1 || !strings.Contains(readRes.Contents[0].Text, `"order_no"`) ||
+		!strings.Contains(readRes.Contents[0].Text, "订单号") {
+		t.Fatalf("expected orders table summary JSON with comment, got %s (err=%+v)", string(tblResp.Result), tblResp.Error)
 	}
 	missResp, _, missCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":82,"method":"resources/read","params":{"uri":"songkey://graph/table/missing_tbl"}}`)
 	if missCode != CodeResourceNotFound || missResp.Error == nil {
@@ -775,5 +776,47 @@ func TestMCPResourceTemplatesTableReadAndNonObjectToolArgs(t *testing.T) {
 	var degTool CallToolResult
 	if degResp.Error != nil || json.Unmarshal(degResp.Result, &degTool) != nil || !degTool.IsError {
 		t.Fatalf("expected IsError=true for match with degree=0, got resp=%+v result=%s", degResp, string(degResp.Result))
+	}
+
+	// 5. bidirectional=true on songkey_manage_relation delete removes both directions
+	crPayload := `{"jsonrpc":"2.0","id":86,"method":"tools/call","params":{"name":"songkey_manage_relation","arguments":{"action":"create","from_field":"orders.order_no","to_field":"users.email","type":"BI_TEST","bidirectional":true}}}`
+	crResp, _, _ := callRPCPayload(t, srv, crPayload)
+	var crTool CallToolResult
+	if crResp.Error != nil || json.Unmarshal(crResp.Result, &crTool) != nil || crTool.IsError {
+		t.Fatalf("create bidirectional relation failed: %+v", crResp)
+	}
+	delPayload := `{"jsonrpc":"2.0","id":87,"method":"tools/call","params":{"name":"songkey_manage_relation","arguments":{"action":"delete","from_field":"orders.order_no","to_field":"users.email","type":"BI_TEST","bidirectional":true}}}`
+	delResp, _, _ := callRPCPayload(t, srv, delPayload)
+	var delTool CallToolResult
+	if delResp.Error != nil || json.Unmarshal(delResp.Result, &delTool) != nil || delTool.IsError {
+		t.Fatalf("bidirectional delete failed: %+v", delResp)
+	}
+	var delRes domain.Result
+	_ = json.Unmarshal([]byte(delTool.Content[0].Text), &delRes)
+	if len(delRes.Relations) != 2 {
+		t.Fatalf("expected 2 relations removed by bidirectional delete, got %d (%s)", len(delRes.Relations), delTool.Content[0].Text)
+	}
+
+	// 6. initialize rejects non-object params and null id returns -32600
+	badInitResp, _, badInitCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":88,"method":"initialize","params":[1]}`)
+	if badInitCode != CodeInvalidParams || badInitResp.Error == nil {
+		t.Fatalf("expected -32602 for initialize params array, got code=%d resp=%+v", badInitCode, badInitResp)
+	}
+	nullIDResp, _, nullIDCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":null,"method":"ping"}`)
+	if nullIDCode != CodeInvalidRequest || nullIDResp.Error == nil {
+		t.Fatalf("expected -32600 for null request id, got code=%d resp=%+v", nullIDCode, nullIDResp)
+	}
+
+	// 7. RDSOptional=true reports healthy status on songkey://health when RDS is nil
+	optSrv := NewServer(mem, nil, "neo4j")
+	optSrv.RDSOptional = true
+	hResp, _, _ := callRPCPayload(t, optSrv, `{"jsonrpc":"2.0","id":89,"method":"resources/read","params":{"uri":"songkey://health"}}`)
+	var hContents struct {
+		Contents []ResourceContents `json:"contents"`
+	}
+	if hResp.Error != nil || json.Unmarshal(hResp.Result, &hContents) != nil || len(hContents.Contents) != 1 ||
+		!strings.Contains(hContents.Contents[0].Text, `"status": "healthy"`) ||
+		!strings.Contains(hContents.Contents[0].Text, `"rds_optional": true`) {
+		t.Fatalf("expected healthy optional-RDS health resource, got %s (err=%+v)", string(hResp.Result), hResp.Error)
 	}
 }

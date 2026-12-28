@@ -97,11 +97,11 @@ func (s *Server) readResource(ctx context.Context, uri string) ([]ResourceConten
 			} else {
 				rdsOK = true
 			}
-		} else {
+		} else if !s.RDSOptional {
 			rdsErr = "rds store not configured"
 		}
 		status := "degraded"
-		if graphOK && rdsOK {
+		if graphOK && (rdsOK || (s.RDS == nil && s.RDSOptional)) {
 			status = "healthy"
 		}
 		payload := map[string]any{
@@ -111,6 +111,9 @@ func (s *Server) readResource(ctx context.Context, uri string) ([]ResourceConten
 			"rds_ok":         rdsOK,
 			"rds_db":         currentDB,
 			"uptime_seconds": int64(time.Since(s.StartedAt).Seconds()),
+		}
+		if s.RDSOptional {
+			payload["rds_optional"] = true
 		}
 		if graphErr != "" {
 			payload["graph_error"] = graphErr

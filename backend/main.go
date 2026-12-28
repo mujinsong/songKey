@@ -104,6 +104,7 @@ func main() {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		srv := mcpserver.NewServer(global.Graph, global.RDS, cfg.StorageMode)
+		srv.RDSOptional = cfg.RDSOptional
 		if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil {
 			log.Fatalln("MCP Stdio Fail:", err)
 		}

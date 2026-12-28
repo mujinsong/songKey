@@ -1246,3 +1246,113 @@ func TestPartialUnreachableEndpointWarningsZeroHopSQLStepsAndSetNodeByLabelName(
 		t.Fatalf("expected error on negative degree in SetNode")
 	}
 }
+
+func TestIntermediateNodeDoesNotLeakIntoSelectOrWhereAndDirectMultiColSelfJoin(t *testing.T) {
+	// 1. Path-query mode: intermediate nodes orders.id (end) and orders.user_id (start)
+	//    that lack any >=9-hop valid path must NOT leak into SELECT or WHERE.
+	store := memory.NewMemoryStore()
+	ctx := context.Background()
+	res, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id", "orders.user_id"},
+		EndFields:   []string{"orders.id", "categories.name"},
+		Min:         9,
+		Max:         10,
+	})
+	if err != nil {
+		t.Fatalf("QueryPathWithStore failed: %v", err)
+	}
+	if len(res.Paths) == 0 || res.SQL == nil {
+		t.Fatalf("expected at least one >=9-hop path users.id -> categories.name, got %+v", res)
+	}
+	sqlText := res.SQL.SQL
+	selectLine := strings.Split(sqlText, "\n")[0]
+	if strings.Contains(selectLine, ".`id`") {
+		t.Fatalf("expected intermediate orders.id omitted from SELECT, got:\n%s", sqlText)
+	}
+	if strings.Contains(sqlText, "`user_id` = ?") {
+		t.Fatalf("expected unused start orders.user_id omitted from WHERE, got:\n%s", sqlText)
+	}
+	joinedWarn := strings.Join(res.SQL.Warnings, "\n")
+	if !strings.Contains(joinedWarn, "orders.id") || !strings.Contains(joinedWarn, "orders.user_id") {
+		t.Fatalf("expected warnings naming omitted orders.id and orders.user_id, got %v", res.SQL.Warnings)
+	}
+
+	// 2. Direct-subgraph multi-column bidirectional self-join
+	directSelf, err := GenerateSQLWithStore(ctx, nil, &domain.GenerateSQLRequest{
+		StartNode: []int64{2},
+		EndNode:   []int64{3},
+		JoinType:  "LEFT",
+		Nodes: []domain.Node{
+			{Id: 1, Label: "employees", Name: "manager_id"},
+			{Id: 2, Label: "employees", Name: "id"},
+			{Id: 3, Label: "employees", Name: "name"},
+		},
+		Relations: []domain.Relation{
+			{Id: 10, FromNode: &domain.Node{Id: 2}, ToNode: &domain.Node{Id: 1}, Type: "SAME_TABLE"},
+			{Id: 11, FromNode: &domain.Node{Id: 1}, ToNode: &domain.Node{Id: 2}, Type: "FK"},
+			{Id: 12, FromNode: &domain.Node{Id: 2}, ToNode: &domain.Node{Id: 1}, Type: "FK"},
+			{Id: 13, FromNode: &domain.Node{Id: 2}, ToNode: &domain.Node{Id: 3}, Type: "SAME_TABLE"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("direct multi-col self-join failed: %v", err)
+	}
+	if !strings.Contains(directSelf.SQL, "SELECT `t1`.`name`") ||
+		!strings.Contains(directSelf.SQL, "FROM `employees` AS `t0`") ||
+		!strings.Contains(directSelf.SQL, "LEFT JOIN `employees` AS `t1` ON `t0`.`manager_id` = `t1`.`id`") ||
+		!strings.Contains(directSelf.SQL, "WHERE `t0`.`id` = ?") ||
+		strings.Contains(directSelf.SQL, "`t2`") ||
+		strings.Contains(directSelf.SQL, "AND `t0`.`id` = `t1`.`manager_id`") {
+		t.Fatalf("unexpected direct multi-col self-join SQL:\n%s", directSelf.SQL)
+	}
+}
+
+func TestReSyncCompositePKTableToSinglePKResetsInferredDegreePreservesCustomDegree(t *testing.T) {
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `CREATE TABLE memberships (
+			user_id BIGINT NOT NULL,
+			role_id BIGINT NOT NULL,
+			granted_at DATETIME,
+			audit_note TEXT,
+			PRIMARY KEY (user_id, role_id)
+		);`,
+	}); err != nil {
+		t.Fatalf("initial composite-PK import failed: %v", err)
+	}
+
+	// Manually raise audit_note degree to 4; granted_at keeps inferred degree 2.
+	auditRes, err := SetNodeWithStore(ctx, store, &domain.Node{
+		Id:     -1,
+		Label:  "memberships",
+		Name:   "audit_note",
+		Degree: 4,
+	})
+	if err != nil || len(auditRes.Nodes) != 1 || auditRes.Nodes[0].Degree != 4 {
+		t.Fatalf("failed to set custom degree=4 on memberships.audit_note: %+v (err=%v)", auditRes, err)
+	}
+
+	// Re-import updated single-PK schema without ClearExisting.
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `CREATE TABLE memberships (
+			id BIGINT PRIMARY KEY,
+			user_id BIGINT NOT NULL,
+			role_id BIGINT NOT NULL,
+			granted_at DATETIME,
+			audit_note TEXT
+		);`,
+	}); err != nil {
+		t.Fatalf("re-import single-PK schema failed: %v", err)
+	}
+
+	grantedMatch, _ := store.MatchNode(ctx, &domain.Node{Id: -1, Label: "memberships", Name: "granted_at", Properties: map[string]string{"name": "granted_at"}})
+	if len(grantedMatch.Nodes) != 1 || grantedMatch.Nodes[0].Degree != 1 {
+		t.Fatalf("expected memberships.granted_at inferred degree reset from 2 to 1, got %+v", grantedMatch.Nodes)
+	}
+	auditMatch, _ := store.MatchNode(ctx, &domain.Node{Id: -1, Label: "memberships", Name: "audit_note", Properties: map[string]string{"name": "audit_note"}})
+	if len(auditMatch.Nodes) != 1 || auditMatch.Nodes[0].Degree != 4 {
+		t.Fatalf("expected memberships.audit_note custom degree=4 preserved, got %+v", auditMatch.Nodes)
+	}
+}

@@ -197,6 +197,8 @@ func AnalyzeImpactWithStore(ctx context.Context, store dao.GraphStore, req *doma
 	}
 	sort.Strings(impactedTables)
 
+	sort.SliceStable(relsOut, func(i, j int) bool { return relsOut[i].Id < relsOut[j].Id })
+
 	return &domain.ImpactAnalysisResult{
 		Origin:         origin,
 		Direction:      direction,
