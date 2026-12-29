@@ -128,3 +128,17 @@ func TestInitGlobalMapRelativeQueryPathFromMapDir(t *testing.T) {
 		t.Fatalf("expected error for invalid inline QueryPathContent")
 	}
 }
+
+func TestInitGlobalMapBundledResourceCypherMapJSON(t *testing.T) {
+	saveManageGlobals(t)
+	global.ActiveConfig = nil
+	_ = os.Setenv("SONGKEY_CYPHER_MAP_PATH", filepath.Join("..", "resource", "CypherMap.json"))
+
+	if err := InitGlobalMap(); err != nil {
+		t.Fatalf("InitGlobalMap with bundled resource/CypherMap.json failed: %v", err)
+	}
+	sec := global.KVMap["cypher"].(map[string]interface{})
+	if got := sec["QueryPathContent"].(string); got != resource.QueryPathCypher {
+		t.Fatalf("expected bundled QueryPathCypher loaded, got %q", got)
+	}
+}

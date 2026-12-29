@@ -393,11 +393,21 @@
         card.appendChild(div);
       }
       card.onclick = () => {
+        if (card.classList.contains("active")) {
+          card.classList.remove("active");
+          $("btn-show-combined-sql").style.display = "none";
+          $("sql-output").textContent = sqlObj.sql || "-- 未能生成 SQL（当前起点无法满足路径入度要求）";
+          syncHighlights();
+          return;
+        }
         document.querySelectorAll(".path-card").forEach((c) => c.classList.remove("active"));
         card.classList.add("active");
         if (p.sql) {
           $("sql-output").textContent = p.sql;
           $("btn-show-combined-sql").style.display = "inline-block";
+        } else {
+          $("sql-output").textContent = sqlObj.sql || "-- 未能生成 SQL（当前起点无法满足路径入度要求）";
+          $("btn-show-combined-sql").style.display = "none";
         }
         syncHighlights(p);
       };

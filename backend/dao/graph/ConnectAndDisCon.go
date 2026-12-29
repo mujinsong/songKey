@@ -6,6 +6,7 @@ import (
 	"log"
 	"songKey/config"
 	global2 "songKey/global"
+	"time"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 )
@@ -20,7 +21,9 @@ func ConnectNeo4j(cfg *config.Config) error {
 		log.Println("neo4j: init fail:", err)
 		return err
 	}
-	if err := driver.VerifyConnectivity(context.Background()); err != nil {
+	pingCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := driver.VerifyConnectivity(pingCtx); err != nil {
 		_ = driver.Close(context.Background())
 		log.Println("neo4j: connectivity check fail:", err)
 		return err

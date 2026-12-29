@@ -1,5 +1,5 @@
 {
   "cypher": {
-    "QueryPath": "backend/resource/QueryPath.cypher"
+    "QueryPath": "QueryPath.cypher"
   }
 }

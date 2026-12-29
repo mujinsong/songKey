@@ -8,6 +8,7 @@ import (
 	"songKey/domain"
 	"strings"
 	"testing"
+	"time"
 )
 
 func callRPCPayload(t *testing.T, srv *Server, payload string) (JSONRPCResponse, bool, int) {
@@ -818,5 +819,32 @@ func TestMCPResourceTemplatesTableReadAndNonObjectToolArgs(t *testing.T) {
 		!strings.Contains(hContents.Contents[0].Text, `"status": "healthy"`) ||
 		!strings.Contains(hContents.Contents[0].Text, `"rds_optional": true`) {
 		t.Fatalf("expected healthy optional-RDS health resource, got %s (err=%+v)", string(hResp.Result), hResp.Error)
+	}
+}
+
+func TestMCPServeStdioCancellationDoesNotBlock(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	var inBuf bytes.Buffer
+	for i := 0; i < 64; i++ {
+		inBuf.WriteString(`{"jsonrpc":"2.0","id":1,"method":"ping"}` + "\n")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan error, 1)
+	var outBuf bytes.Buffer
+	go func() {
+		done <- srv.ServeStdio(ctx, &inBuf, &outBuf)
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ServeStdio returned error on cancelled ctx: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("ServeStdio blocked after context cancellation")
 	}
 }

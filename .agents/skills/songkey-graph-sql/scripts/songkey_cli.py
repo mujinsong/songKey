@@ -43,27 +43,37 @@ def request_json(base_url, method, path, body=None):
     return parsed
 
 
+def parse_node_degree(n, props):
+    raw = n.get("degree")
+    if raw is None or raw == "":
+        raw = props.get("degree")
+    try:
+        deg = int(raw) if raw not in (None, "") else 1
+    except (TypeError, ValueError):
+        deg = 1
+    return max(1, deg)
+
+
+def parse_props_json(raw):
+    if not raw:
+        return {}
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise RuntimeError("--props must be a JSON object")
+    return {str(k): "" if v is None else str(v) for k, v in parsed.items()}
+
+
 def summarize_graph(graph_obj):
     nodes = graph_obj.get("Nodes") or []
     rels = graph_obj.get("Relations") or []
     tables = {}
     node_names = {}
 
-    def _parse_degree(n, props):
-        raw = n.get("degree")
-        if raw is None or raw == "":
-            raw = props.get("degree")
-        try:
-            deg = int(raw) if raw not in (None, "") else 1
-        except (TypeError, ValueError):
-            deg = 1
-        return max(1, deg)
-
     for n in nodes:
         props = n.get("properties") or {}
         lbl = n.get("label") or "default"
         col = n.get("name") or props.get("name") or f"node_{n.get('id')}"
-        deg = _parse_degree(n, props)
+        deg = parse_node_degree(n, props)
         node_names[n.get("id")] = f"{lbl}.{col}"
         tables.setdefault(lbl, []).append({
             "id": n.get("id"),
@@ -289,18 +299,25 @@ def _split_field_arg(raw, flag_name):
 def cmd_link(args):
     ft, fc = _split_field_arg(args.from_field, "--from")
     tt, tc = _split_field_arg(args.to_field, "--to")
-    fwd = request_json(args.url, "POST", "/createRelation", {
+    extra_props = parse_props_json(args.props)
+    fwd_body = {
         "from_node": {"label": ft, "name": fc},
         "to_node": {"label": tt, "name": tc},
         "type": args.type,
-    })
+    }
+    if extra_props:
+        fwd_body["properties"] = extra_props
+    fwd = request_json(args.url, "POST", "/createRelation", fwd_body)
     fwd_res = (fwd.get("attach") or {}).get("result", {})
     if args.bidirectional and (ft, fc) != (tt, tc):
-        rev = request_json(args.url, "POST", "/createRelation", {
+        rev_body = {
             "from_node": {"label": tt, "name": tc},
             "to_node": {"label": ft, "name": fc},
             "type": args.type,
-        })
+        }
+        if extra_props:
+            rev_body["properties"] = extra_props
+        rev = request_json(args.url, "POST", "/createRelation", rev_body)
         rev_res = (rev.get("attach") or {}).get("result", {})
         nodes_by_id = {}
         for n in (fwd_res.get("Nodes") or []) + (rev_res.get("Nodes") or []):
@@ -378,12 +395,7 @@ def cmd_update_relation(args):
         raise RuntimeError(f"selector matched multiple ({len(matched)}) relations; pass --id")
 
     existing = matched[0]
-    props = {}
-    if args.props:
-        parsed_props = json.loads(args.props)
-        if not isinstance(parsed_props, dict):
-            raise RuntimeError("--props must be a JSON object")
-        props = {str(k): "" if v is None else str(v) for k, v in parsed_props.items()}
+    props = parse_props_json(args.props)
 
     to_unique = bool(existing.get("to_node_is_unique")) if args.to_unique is None else bool(args.to_unique)
     payload = {
@@ -400,7 +412,8 @@ def cmd_add_node(args):
     tbl, col = _split_field_arg(args.field, "--field")
     if args.degree < 1:
         raise RuntimeError(f"--degree must be >= 1 (got {args.degree})")
-    props = {"name": col}
+    props = parse_props_json(args.props)
+    props["name"] = col
     if args.col_type:
         props["type"] = args.col_type
     if args.comment:
@@ -435,9 +448,14 @@ def cmd_update_node(args):
         raise RuntimeError(f"selector matched multiple ({len(matched)}) nodes; pass --id")
 
     existing = matched[0]
-    props = dict(existing.get("properties") or {})
+    existing_props = dict(existing.get("properties") or {})
+    if args.replace_props:
+        props = parse_props_json(args.props)
+    else:
+        props = dict(existing_props)
+        props.update(parse_props_json(args.props))
     target_label = args.label.strip() if args.label else (existing.get("label") or "")
-    target_name = args.name.strip() if args.name else (existing.get("name") or props.get("name") or "")
+    target_name = args.name.strip() if args.name else (existing.get("name") or existing_props.get("name") or "")
     if target_name:
         props["name"] = target_name
     if args.col_type is not None:
@@ -445,7 +463,7 @@ def cmd_update_node(args):
     if args.comment is not None:
         props["comment"] = args.comment
     target_unique = bool(existing.get("unique")) if args.unique is None else bool(args.unique)
-    target_degree = args.degree if args.degree >= 1 else max(1, int(existing.get("degree") or props.get("degree") or 1))
+    target_degree = args.degree if args.degree >= 1 else parse_node_degree(existing, existing_props)
     props["degree"] = str(target_degree)
 
     payload = {
@@ -455,6 +473,7 @@ def cmd_update_node(args):
         "unique": target_unique,
         "degree": target_degree,
         "properties": props,
+        "replace_properties": bool(args.replace_props),
     }
     res = request_json(args.url, "POST", "/setNode", [payload])
     print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
@@ -554,6 +573,7 @@ def build_parser():
     p_link.add_argument("--to", dest="to_field", required=True, help="Target column formatted as table.column")
     p_link.add_argument("--type", default="FK", help="Relationship type (default: FK)")
     p_link.add_argument("--bidirectional", action="store_true", help="Also create the reverse directed edge")
+    p_link.add_argument("--props", default="", help="Optional JSON object of relation properties")
     p_link.set_defaults(func=cmd_link)
 
     p_unlink = sub.add_parser("unlink", parents=[common], help="Delete relation(s) by ID or table.column selector")
@@ -582,6 +602,7 @@ def build_parser():
     p_add_n.add_argument("--degree", type=int, default=1, help="Required incoming degree (>= 1)")
     p_add_n.add_argument("--type", dest="col_type", default="", help="Optional column data type")
     p_add_n.add_argument("--comment", default="", help="Optional column comment")
+    p_add_n.add_argument("--props", default="", help="Optional JSON object of custom node properties")
     p_add_n.set_defaults(func=cmd_add_node)
 
     p_upd_n = sub.add_parser("update-node", parents=[common], help="Update an existing field node by table.column or numeric ID")
@@ -595,6 +616,8 @@ def build_parser():
     uniq_grp.add_argument("--not-unique", dest="unique", action="store_false", help="Set unique=false")
     p_upd_n.add_argument("--type", dest="col_type", default=None, help="Optional column data type")
     p_upd_n.add_argument("--comment", default=None, help="Optional column comment")
+    p_upd_n.add_argument("--props", default="", help="Optional JSON object of custom node properties")
+    p_upd_n.add_argument("--replace-props", action="store_true", help="Replace all existing custom properties instead of merging")
     p_upd_n.set_defaults(func=cmd_update_node)
 
     p_del_n = sub.add_parser("delete-node", parents=[common], help="Delete a field node by table.column or numeric ID")

@@ -28,12 +28,12 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 		linkTable = *req.LinkTableFields
 	}
 
-	tables, fks, orphanAlters, orphanIndexes, orphanComments, orphanDropTables, orphanDropFKs, sawDropTable, err := parseMySQLDDLDetailed(req.DDL)
+	tables, fks, orphanAlters, orphanIndexes, orphanComments, orphanDropTables, orphanDropFKs, orphanLikes, sawRecognizedDDL, err := parseMySQLDDLDetailed(req.DDL)
 	if err != nil {
 		return nil, err
 	}
-	mutatedGraph := sawDropTable
-	if !req.ClearExisting && (len(orphanDropTables) > 0 || len(orphanDropFKs) > 0 || len(orphanAlters) > 0 || len(orphanIndexes) > 0 || len(orphanComments) > 0) {
+	mutatedGraph := sawRecognizedDDL
+	if !req.ClearExisting && (len(orphanDropTables) > 0 || len(orphanDropFKs) > 0 || len(orphanAlters) > 0 || len(orphanIndexes) > 0 || len(orphanComments) > 0 || len(orphanLikes) > 0) {
 		if eg, gErr := graphStore.GetAllGraph(ctx); gErr == nil && eg != nil {
 			nodesByTable := make(map[string][]domain.Node)
 			for _, nd := range eg.Nodes {
@@ -52,6 +52,33 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 				delete(nodesByTable, dt)
 				delete(hydratedIdx, dt)
 				mutatedGraph = true
+			}
+			for _, pair := range orphanLikes {
+				newTbl, srcTbl := pair[0], pair[1]
+				srcNodes := nodesByTable[srcTbl]
+				if len(srcNodes) == 0 {
+					continue
+				}
+				sort.Slice(srcNodes, func(i, j int) bool { return srcNodes[i].Id < srcNodes[j].Id })
+				fields := make([]domain.FieldInfo, 0, len(srcNodes))
+				for _, nd := range srcNodes {
+					fields = append(fields, domain.FieldInfo{
+						Field:   nd.DisplayName(),
+						Type:    nd.Properties["type"],
+						Key:     nd.Properties["key"],
+						Comment: nd.Properties["comment"],
+					})
+				}
+				already := false
+				for _, ti := range tables {
+					if ti.Table == newTbl {
+						already = true
+						break
+					}
+				}
+				if !already {
+					tables = append(tables, schemaTableInput{Table: newTbl, Fields: fields})
+				}
 			}
 			ensureHydrated := func(tbl string) (int, bool) {
 				if idx, ok := hydratedIdx[tbl]; ok {
@@ -107,6 +134,7 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 				for _, mf := range alterRes.modifiedFields {
 					tables[idx].Fields = mergeModifiedField(tables[idx].Fields, mf)
 				}
+				clearFieldDefaults(tables[idx].Fields, alterRes.defaultClearedCols)
 				for _, rf := range alterRes.renamedFields {
 					curTbl := tables[idx].Table
 					if rf.oldName != "" && rf.oldName != rf.field.Field {
@@ -385,6 +413,7 @@ func materializeOrphanAddedTables(tables []schemaTableInput, fks []domain.Foreig
 		for _, mf := range alterRes.modifiedFields {
 			tables[idx].Fields = mergeModifiedField(tables[idx].Fields, mf)
 		}
+		clearFieldDefaults(tables[idx].Fields, alterRes.defaultClearedCols)
 		for _, rf := range alterRes.renamedFields {
 			tables[idx].Fields = applyRenamedField(tables[idx].Fields, rf)
 			if rf.oldName != "" && rf.oldName != rf.field.Field {
@@ -421,7 +450,7 @@ func materializeOrphanAddedTables(tables []schemaTableInput, fks []domain.Foreig
 
 // ParseMySQLDDL parses CREATE TABLE statements (MySQL dialect) into table metadata and foreign keys.
 func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, error) {
-	tables, fks, orphanAlters, _, _, _, _, sawDropTable, err := parseMySQLDDLDetailed(ddl)
+	tables, fks, orphanAlters, _, _, _, _, _, sawRecognizedDDL, err := parseMySQLDDLDetailed(ddl)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -436,13 +465,118 @@ func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, err
 		}
 		tables = nonEmpty
 	}
-	if len(tables) == 0 && len(fks) == 0 && !sawDropTable {
+	if len(tables) == 0 && len(fks) == 0 && !sawRecognizedDDL {
 		return nil, nil, fmt.Errorf("no valid CREATE TABLE or ALTER TABLE FOREIGN KEY statements found in DDL")
 	}
 	return tables, fks, nil
 }
 
-func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, []alterTableResult, []createIndexResult, []columnCommentResult, []string, []droppedFKSpec, bool, error) {
+func cloneFieldInfoSlice(src []domain.FieldInfo) []domain.FieldInfo {
+	out := make([]domain.FieldInfo, len(src))
+	copy(out, src)
+	return out
+}
+
+func parseCreateTableLikeStatement(stmt string) (newTable, srcTable string, ok bool) {
+	trimmed := strings.TrimSpace(stmt)
+	if trimmed == "" {
+		return "", "", false
+	}
+	pos := 0
+	tok, nextPos := readWordOrQuoted(trimmed, pos)
+	if isQuotedIdentToken(tok) || !strings.EqualFold(tok, "CREATE") {
+		return "", "", false
+	}
+	pos = nextPos
+	tok, nextPos = readWordOrQuoted(trimmed, pos)
+	for !isQuotedIdentToken(tok) &&
+		(strings.EqualFold(tok, "GLOBAL") ||
+			strings.EqualFold(tok, "LOCAL") ||
+			strings.EqualFold(tok, "TEMPORARY") ||
+			strings.EqualFold(tok, "TEMP") ||
+			strings.EqualFold(tok, "UNLOGGED")) {
+		pos = nextPos
+		tok, nextPos = readWordOrQuoted(trimmed, pos)
+	}
+	if isQuotedIdentToken(tok) || !strings.EqualFold(tok, "TABLE") {
+		return "", "", false
+	}
+	pos = nextPos
+	savePos := pos
+	t1, p1 := readWordOrQuoted(trimmed, pos)
+	t2, p2 := readWordOrQuoted(trimmed, p1)
+	t3, p3 := readWordOrQuoted(trimmed, p2)
+	if !isQuotedIdentToken(t1) && strings.EqualFold(t1, "IF") && strings.EqualFold(t2, "NOT") && strings.EqualFold(t3, "EXISTS") {
+		pos = p3
+	} else {
+		pos = savePos
+	}
+	rawNew, pos := readTableIdent(trimmed, pos)
+	newTable = cleanTableIdent(rawNew)
+	if newTable == "" || myUtils.ValidateIdentifier(newTable) != nil {
+		return "", "", false
+	}
+	for pos < len(trimmed) && isSpace(trimmed[pos]) {
+		pos++
+	}
+	if pos >= len(trimmed) {
+		return "", "", false
+	}
+	if trimmed[pos] != '(' {
+		kw, afterKW := readWordOrQuoted(trimmed, pos)
+		if !isQuotedIdentToken(kw) && strings.EqualFold(kw, "LIKE") {
+			rawSrc, _ := readTableIdent(trimmed, afterKW)
+			srcTable = cleanTableIdent(rawSrc)
+		}
+	} else {
+		closeIdx := findMatchingParen(trimmed, pos)
+		if closeIdx > pos {
+			items := splitTopLevelComma(trimmed[pos+1 : closeIdx])
+			if len(items) == 1 {
+				clause := strings.TrimSpace(items[0])
+				kw, afterKW := readWordOrQuoted(clause, 0)
+				if !isQuotedIdentToken(kw) && strings.EqualFold(kw, "LIKE") {
+					rawSrc, _ := readTableIdent(clause, afterKW)
+					srcTable = cleanTableIdent(rawSrc)
+				}
+			}
+		}
+	}
+	if srcTable == "" || myUtils.ValidateIdentifier(srcTable) != nil {
+		return "", "", false
+	}
+	return newTable, srcTable, true
+}
+
+func parseDropIndexStatement(stmt string) bool {
+	trimmed := strings.TrimSpace(stmt)
+	if trimmed == "" {
+		return false
+	}
+	t1, p1 := readWordOrQuoted(trimmed, 0)
+	if isQuotedIdentToken(t1) || !strings.EqualFold(t1, "DROP") {
+		return false
+	}
+	t2, p2 := readWordOrQuoted(trimmed, p1)
+	if isQuotedIdentToken(t2) || !strings.EqualFold(t2, "INDEX") {
+		return false
+	}
+	pos := p2
+	tok, np := readWordOrQuoted(trimmed, pos)
+	if !isQuotedIdentToken(tok) && strings.EqualFold(tok, "CONCURRENTLY") {
+		pos = np
+	}
+	tA, pA := readWordOrQuoted(trimmed, pos)
+	tB, pB := readWordOrQuoted(trimmed, pA)
+	if !isQuotedIdentToken(tA) && strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "EXISTS") {
+		pos = pB
+	}
+	rawIdx, _ := readTableIdent(trimmed, pos)
+	idxName := cleanTableIdent(rawIdx)
+	return idxName != "" && myUtils.ValidateIdentifier(idxName) == nil
+}
+
+func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, []alterTableResult, []createIndexResult, []columnCommentResult, []string, []droppedFKSpec, [][2]string, bool, error) {
 	cleaned := stripSQLComments(ddl)
 	stmts := splitSQLStatements(cleaned)
 
@@ -451,13 +585,15 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 	var deferredAlters []alterTableResult
 	var deferredIndexes []createIndexResult
 	var deferredComments []columnCommentResult
+	var deferredLikes [][2]string
 	var orphanAlters []alterTableResult
 	var orphanIndexes []createIndexResult
 	var orphanComments []columnCommentResult
 	var orphanDropTables []string
+	var orphanLikes [][2]string
 	dropTableSeen := make(map[string]bool)
 	var orphanDropFKs []droppedFKSpec
-	sawDropTable := false
+	sawRecognizedDDL := false
 	tableSeen := make(map[string]bool)
 	tableIdxByName := make(map[string]int)
 	tableRenameMap := make(map[string]string)
@@ -518,6 +654,7 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 		for _, mf := range alterRes.modifiedFields {
 			tables[idx].Fields = mergeModifiedField(tables[idx].Fields, mf)
 		}
+		clearFieldDefaults(tables[idx].Fields, alterRes.defaultClearedCols)
 		for _, rf := range alterRes.renamedFields {
 			tables[idx].Fields = applyRenamedField(tables[idx].Fields, rf)
 			if rf.oldName != "" && rf.oldName != rf.field.Field {
@@ -571,7 +708,7 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 
 	for _, stmt := range stmts {
 		if droppedTbls, okDrop := parseDropTableStatement(stmt); okDrop {
-			sawDropTable = true
+			sawRecognizedDDL = true
 			for _, dt := range droppedTbls {
 				target := dt
 				if _, ok := tableIdxByName[target]; !ok {
@@ -592,9 +729,36 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 			continue
 		}
 
+		if parseDropIndexStatement(stmt) {
+			sawRecognizedDDL = true
+			continue
+		}
+
+		if newTbl, srcTbl, okLike := parseCreateTableLikeStatement(stmt); okLike {
+			if !tableSeen[newTbl] {
+				srcTarget := srcTbl
+				if _, ok := tableIdxByName[srcTarget]; !ok {
+					if mapped := resolveTable(srcTbl); mapped != srcTbl {
+						srcTarget = mapped
+					}
+				}
+				if sIdx, ok := tableIdxByName[srcTarget]; ok && len(tables[sIdx].Fields) > 0 {
+					tableSeen[newTbl] = true
+					tableIdxByName[newTbl] = len(tables)
+					tables = append(tables, schemaTableInput{
+						Table:  newTbl,
+						Fields: cloneFieldInfoSlice(tables[sIdx].Fields),
+					})
+				} else {
+					deferredLikes = append(deferredLikes, [2]string{newTbl, srcTbl})
+				}
+			}
+			continue
+		}
+
 		ti, tableFKs, ok, err := parseCreateTableStatement(stmt)
 		if err != nil {
-			return nil, nil, nil, nil, nil, nil, nil, false, err
+			return nil, nil, nil, nil, nil, nil, nil, nil, false, err
 		}
 		if ok {
 			if tableSeen[ti.Table] {
@@ -608,10 +772,14 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 		}
 
 		if alterRes, okAlter := parseAlterTableConstraints(stmt); okAlter {
+			if alterRes.noOpDDL {
+				sawRecognizedDDL = true
+			}
 			fks = append(fks, alterRes.fks...)
 			if !applyAlter(alterRes, false) &&
 				(len(alterRes.pkCols) > 0 || len(alterRes.uniqueCols) > 0 || len(alterRes.mulCols) > 0 ||
 					len(alterRes.addedFields) > 0 || len(alterRes.modifiedFields) > 0 ||
+					len(alterRes.defaultClearedCols) > 0 ||
 					len(alterRes.renamedFields) > 0 || len(alterRes.droppedCols) > 0 ||
 					len(alterRes.droppedFKConstraints) > 0 || alterRes.dropPK || alterRes.newTableName != "") {
 				deferredAlters = append(deferredAlters, alterRes)
@@ -657,6 +825,7 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 		if !applyAlter(alterRes, false) {
 			if len(alterRes.pkCols) > 0 || len(alterRes.uniqueCols) > 0 || len(alterRes.mulCols) > 0 ||
 				len(alterRes.addedFields) > 0 || len(alterRes.modifiedFields) > 0 ||
+				len(alterRes.defaultClearedCols) > 0 ||
 				len(alterRes.renamedFields) > 0 || len(alterRes.droppedCols) > 0 ||
 				len(alterRes.droppedFKConstraints) > 0 || alterRes.dropPK || alterRes.newTableName != "" {
 				orphanAlters = append(orphanAlters, alterRes)
@@ -700,6 +869,25 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 		}
 	}
 
+	// Retry deferred CREATE TABLE ... LIKE statements
+	for _, pair := range deferredLikes {
+		newTbl, srcTbl := pair[0], pair[1]
+		if tableSeen[newTbl] {
+			continue
+		}
+		srcTarget := resolveTable(srcTbl)
+		if sIdx, ok := tableIdxByName[srcTarget]; ok && len(tables[sIdx].Fields) > 0 {
+			tableSeen[newTbl] = true
+			tableIdxByName[newTbl] = len(tables)
+			tables = append(tables, schemaTableInput{
+				Table:  newTbl,
+				Fields: cloneFieldInfoSlice(tables[sIdx].Fields),
+			})
+		} else {
+			orphanLikes = append(orphanLikes, [2]string{newTbl, srcTarget})
+		}
+	}
+
 	// Resolve implicit REFERENCES parent (without explicit column list) against parsed PK/UNI columns.
 	ordByConstraint := make(map[string]int)
 	for i := range fks {
@@ -735,7 +923,7 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 		}
 	}
 
-	return tables, fks, orphanAlters, orphanIndexes, orphanComments, orphanDropTables, orphanDropFKs, sawDropTable, nil
+	return tables, fks, orphanAlters, orphanIndexes, orphanComments, orphanDropTables, orphanDropFKs, orphanLikes, sawRecognizedDDL, nil
 }
 
 func matchDollarQuoteTag(s string, pos int) string {
@@ -1286,7 +1474,24 @@ type alterTableResult struct {
 	renamedFields        []renamedFieldSpec
 	droppedCols          []string
 	droppedFKConstraints []string
+	defaultClearedCols   []string
 	dropPK               bool
+	noOpDDL              bool
+}
+
+func clearFieldDefaults(fields []domain.FieldInfo, cols []string) {
+	if len(cols) == 0 {
+		return
+	}
+	set := make(map[string]bool, len(cols))
+	for _, c := range cols {
+		set[c] = true
+	}
+	for i := range fields {
+		if set[fields[i].Field] {
+			fields[i].Default = ""
+		}
+	}
 }
 
 func isQuotedIdentToken(tok string) bool {
@@ -1719,6 +1924,38 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 					w3, np3 := readWordOrQuoted(tail, np2)
 					if strings.EqualFold(w2, "DATA") && strings.EqualFold(w3, "TYPE") {
 						typeRest = strings.TrimSpace(tail[np3:])
+					} else if strings.EqualFold(w2, "NOT") && strings.EqualFold(w3, "NULL") {
+						out.modifiedFields = append(out.modifiedFields, domain.FieldInfo{Field: colName, Null: "NO"})
+					} else if strings.EqualFold(w2, "DEFAULT") {
+						defExpr := strings.TrimSpace(tail[np2:])
+						if defExpr != "" {
+							if strings.EqualFold(defExpr, "NULL") {
+								out.defaultClearedCols = append(out.defaultClearedCols, colName)
+							} else {
+								parsed, _, _, _ := parseColumnDefinition(tableName, colName, "TEXT DEFAULT "+defExpr)
+								if parsed.Default == "" {
+									out.defaultClearedCols = append(out.defaultClearedCols, colName)
+								} else {
+									out.modifiedFields = append(out.modifiedFields, domain.FieldInfo{Field: colName, Default: parsed.Default})
+								}
+							}
+						}
+					}
+				} else if strings.EqualFold(wNext, "DROP") {
+					w2, np2 := readWordOrQuoted(tail, npNext)
+					w3, _ := readWordOrQuoted(tail, np2)
+					if strings.EqualFold(w2, "NOT") && strings.EqualFold(w3, "NULL") {
+						out.modifiedFields = append(out.modifiedFields, domain.FieldInfo{Field: colName, Null: "YES"})
+					} else if strings.EqualFold(w2, "DEFAULT") {
+						out.defaultClearedCols = append(out.defaultClearedCols, colName)
+					}
+				} else if strings.EqualFold(wNext, "ADD") {
+					w2, _ := readWordOrQuoted(tail, npNext)
+					if strings.EqualFold(w2, "GENERATED") {
+						parsed, _, _, _ := parseColumnDefinition(tableName, colName, "BIGINT "+strings.TrimSpace(tail[npNext:]))
+						if parsed.Extra != "" {
+							out.modifiedFields = append(out.modifiedFields, domain.FieldInfo{Field: colName, Extra: parsed.Extra})
+						}
 					}
 				}
 				if typeRest != "" {
@@ -1804,7 +2041,20 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 				continue
 			}
 			if !isQuotedIdentToken(kw1) &&
-				(upper1 == "INDEX" || upper1 == "KEY" || upper1 == "CHECK" || upper1 == "PARTITION") {
+				(upper1 == "INDEX" || upper1 == "KEY" || upper1 == "CHECK") {
+				cWork := strings.TrimSpace(rem[kwEnd1:])
+				tA, pA := readWordOrQuoted(cWork, 0)
+				tB, pB := readWordOrQuoted(cWork, pA)
+				if !isQuotedIdentToken(tA) && strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "EXISTS") {
+					cWork = strings.TrimSpace(cWork[pB:])
+				}
+				cTok, _ := readWordOrQuoted(cWork, 0)
+				if name := unquoteIdent(cTok); name != "" && myUtils.ValidateIdentifier(name) == nil {
+					out.noOpDDL = true
+				}
+				continue
+			}
+			if !isQuotedIdentToken(kw1) && upper1 == "PARTITION" {
 				continue
 			}
 			colWork := rem
@@ -1904,8 +2154,9 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 	}
 
 	if len(out.fks) == 0 && len(out.pkCols) == 0 && len(out.uniqueCols) == 0 && len(out.mulCols) == 0 &&
-		len(out.addedFields) == 0 && len(out.modifiedFields) == 0 && len(out.renamedFields) == 0 &&
-		len(out.droppedCols) == 0 && len(out.droppedFKConstraints) == 0 && !out.dropPK && out.newTableName == "" {
+		len(out.addedFields) == 0 && len(out.modifiedFields) == 0 && len(out.defaultClearedCols) == 0 &&
+		len(out.renamedFields) == 0 && len(out.droppedCols) == 0 && len(out.droppedFKConstraints) == 0 &&
+		!out.dropPK && !out.noOpDDL && out.newTableName == "" {
 		return alterTableResult{}, false
 	}
 	return out, true

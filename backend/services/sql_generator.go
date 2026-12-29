@@ -304,9 +304,19 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 		}
 	}
 
-	// Assign instance keys per path to detect self-joins or revisited tables in the same path.
+	// boundPeerCol maps instA + "\x00" + colA + "\x00" + instB -> colB across paths so
+	// composite FKs (colA1=colB1 AND colA2=colB2) share one alias while role-playing FKs
+	// (colA1=colB AND colA2=colB with colA1 != colA2) allocate distinct aliases.
+	boundPeerCol := make(map[string]string)
+	// boundTargetTablePeer maps dstInst + "\x00" + dstCol + "\x00" + srcTable -> srcInst + "\x00" + srcCol
+	// so distinct role-playing instances of srcTable (e.g. users#0 vs users#1) do not collapse back
+	// onto the same downstream dstInst on the exact same dstCol (e.g. departments#0.id).
+	boundTargetTablePeer := make(map[string]string)
+
+	// Assign instance keys per path to detect self-joins, revisited tables, or role-playing FKs.
 	for _, p := range pathsForSQL {
 		tableVisitCount := make(map[string]int)
+		usedInstKeysInPath := make(map[string]bool)
 		pathInstKeys := make([]string, len(p.Nodes))
 		for i, n := range p.Nodes {
 			tbl := n.Label
@@ -323,23 +333,43 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 				if i-1 < len(p.Relations) {
 					relType = p.Relations[i-1].Type
 				}
-				// New alias if crossing a non-SAME_TABLE edge onto the same table (self-join)
-				// or returning to a previously exited table within the same path.
-				if tbl == prevTbl && relType != "SAME_TABLE" && relType != "" {
-					tableVisitCount[tbl]++
-				} else if tbl != prevTbl {
-					for j := 0; j < i; j++ {
-						jt := p.Nodes[j].Label
-						if jt == "" {
-							jt = fmt.Sprintf("node_%d", p.Nodes[j].Id)
-						}
-						if jt == tbl {
-							tableVisitCount[tbl]++
-							break
-						}
+				crossingInstance := tbl != prevTbl || (relType != "SAME_TABLE" && relType != "")
+				if crossingInstance {
+					fromKey := pathInstKeys[i-1]
+					usedInstKeysInPath[fromKey] = true
+					fromCol := p.Nodes[i-1].DisplayName()
+					if fromCol == "" {
+						fromCol = "id"
 					}
+					toCol := n.DisplayName()
+					if toCol == "" {
+						toCol = "id"
+					}
+					candOcc := 0
+					for {
+						candKey := fmt.Sprintf("%s#%d", tbl, candOcc)
+						if usedInstKeysInPath[candKey] {
+							candOcc++
+							continue
+						}
+						prevTo, has1 := boundPeerCol[fromKey+"\x00"+fromCol+"\x00"+candKey]
+						prevFrom, has2 := boundPeerCol[candKey+"\x00"+toCol+"\x00"+fromKey]
+						prevSameTblPeer, has3 := boundTargetTablePeer[candKey+"\x00"+toCol+"\x00"+prevTbl]
+						if (has1 && prevTo != toCol) || (has2 && prevFrom != fromCol) || (has3 && prevSameTblPeer != fromKey+"\x00"+fromCol) {
+							candOcc++
+							continue
+						}
+						break
+					}
+					occ = candOcc
+					tableVisitCount[tbl] = occ
+					chosenKey := fmt.Sprintf("%s#%d", tbl, occ)
+					boundPeerCol[fromKey+"\x00"+fromCol+"\x00"+chosenKey] = toCol
+					boundPeerCol[chosenKey+"\x00"+toCol+"\x00"+fromKey] = fromCol
+					boundTargetTablePeer[chosenKey+"\x00"+toCol+"\x00"+prevTbl] = fromKey + "\x00" + fromCol
+				} else {
+					occ = tableVisitCount[tbl]
 				}
-				occ = tableVisitCount[tbl]
 			}
 			key := fmt.Sprintf("%s#%d", tbl, occ)
 			pathInstKeys[i] = key
@@ -824,11 +854,20 @@ func buildSelectColumns(
 	exprs := make([]string, 0, len(targets))
 	exprSeen := make(map[string]bool)
 	usedColAliases := make(map[string]bool)
+	for col, cnt := range colCount {
+		if cnt == 1 {
+			usedColAliases[col] = true
+		}
+	}
+	instRank := make(map[string]int, len(instances))
+	for idx, inst := range instances {
+		instRank[inst.key] = idx
+	}
 	sort.SliceStable(targets, func(i, j int) bool {
 		if targets[i].node.Id != targets[j].node.Id {
 			return targets[i].node.Id < targets[j].node.Id
 		}
-		return targets[i].instKey < targets[j].instKey
+		return instRank[targets[i].instKey] < instRank[targets[j].instKey]
 	})
 	for _, bt := range targets {
 		nd := bt.node

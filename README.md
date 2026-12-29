@@ -280,7 +280,7 @@ cd backend && go run .
 | | `POST /getFieldMessage` | 查询指定表数组（如 `["users","orders"]`）的字段结构 |
 | | `GET /ChangeRdsDb?dbName=xxx` | 线程安全切换 MySQL 数据库（兼容别名 `/changeRdsDb`） |
 | | `POST /syncRdsToGraph` | 一键同步指定表或全库字段、表内连通、外键与逻辑推断边（支持 `clear_existing: true` 先清空再同步） |
-| | `POST /importDdl` | 离线解析 `CREATE TABLE`、`DROP TABLE [IF EXISTS]`、`ALTER TABLE ADD / MODIFY / CHANGE / RENAME / DROP [COLUMN / PRIMARY KEY / FOREIGN KEY / CONSTRAINT]`、`RENAME TABLE`、`CREATE [UNIQUE] INDEX`、`COMMENT ON COLUMN` 与 SQLite `AUTOINCREMENT`（含行内 `REFERENCES`、PostgreSQL `pg_dump` dollar-quoted 语法、复合主键 `degree` 与函数索引过滤）并幂等导入图谱（支持 `clear_existing: true` 校验成功后清空再导入） |
+| | `POST /importDdl` | 离线解析 `CREATE TABLE`（含 `CREATE TABLE ... LIKE`）、`DROP TABLE [IF EXISTS]`、`DROP INDEX [IF EXISTS]`、`ALTER TABLE ADD / MODIFY / CHANGE / RENAME / DROP [COLUMN / PRIMARY KEY / FOREIGN KEY / CONSTRAINT / INDEX]`、PostgreSQL `ALTER COLUMN`（`SET/DROP NOT NULL`、`SET/DROP DEFAULT`、`ADD GENERATED ... AS IDENTITY`）、`RENAME TABLE`、`CREATE [UNIQUE] INDEX`、`COMMENT ON COLUMN` 与 SQLite `AUTOINCREMENT`（含行内 `REFERENCES`、PostgreSQL `pg_dump` dollar-quoted 语法、复合主键 `degree` 与函数索引过滤）并幂等导入图谱（支持 `clear_existing: true` 校验成功后清空再导入） |
 
 ### `curl` 实战示例
 

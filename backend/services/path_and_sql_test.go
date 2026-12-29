@@ -1356,3 +1356,81 @@ func TestReSyncCompositePKTableToSinglePKResetsInferredDegreePreservesCustomDegr
 		t.Fatalf("expected memberships.audit_note custom degree=4 preserved, got %+v", auditMatch.Nodes)
 	}
 }
+
+func TestRolePlayingForeignKeysGenerateDistinctTableAliases(t *testing.T) {
+	store := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+	ddl := `
+CREATE TABLE departments (
+  id BIGINT PRIMARY KEY,
+  dept_name VARCHAR(64) NOT NULL
+);
+CREATE TABLE users (
+  id BIGINT PRIMARY KEY,
+  username VARCHAR(64) NOT NULL,
+  dept_id BIGINT REFERENCES departments(id)
+);
+CREATE TABLE transfers (
+  id BIGINT PRIMARY KEY,
+  from_user_id BIGINT NOT NULL REFERENCES users(id),
+  to_user_id BIGINT NOT NULL REFERENCES users(id),
+  amount DECIMAL(10,2)
+);
+`
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{DDL: ddl}); err != nil {
+		t.Fatalf("ImportDDLWithStore failed: %v", err)
+	}
+
+	// Case A: outgoing role-playing FKs (transfers.from_user_id & transfers.to_user_id -> users.username)
+	outRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"transfers.from_user_id", "transfers.to_user_id"},
+		EndFields:   []string{"users.username"},
+		Max:         4,
+	})
+	if err != nil {
+		t.Fatalf("outgoing role-playing query failed: %v", err)
+	}
+	if outRes.SQL == nil ||
+		!strings.Contains(outRes.SQL.SQL, "LEFT JOIN `users` AS `t1` ON `t0`.`from_user_id` = `t1`.`id`") ||
+		!strings.Contains(outRes.SQL.SQL, "LEFT JOIN `users` AS `t2` ON `t0`.`to_user_id` = `t2`.`id`") ||
+		!strings.Contains(outRes.SQL.SQL, "`t1`.`username` AS `users_username`") ||
+		!strings.Contains(outRes.SQL.SQL, "`t2`.`username` AS `users_t2_username`") {
+		t.Fatalf("expected distinct role-playing aliases for outgoing FKs, got:\n%+v", outRes.SQL)
+	}
+
+	// Case B: incoming role-playing FKs (users.id -> transfers.from_user_id & transfers.to_user_id)
+	inRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"transfers.from_user_id", "transfers.to_user_id"},
+		Max:         4,
+	})
+	if err != nil {
+		t.Fatalf("incoming role-playing query failed: %v", err)
+	}
+	if inRes.SQL == nil ||
+		!strings.Contains(inRes.SQL.SQL, "LEFT JOIN `transfers` AS `t1` ON `t0`.`id` = `t1`.`from_user_id`") ||
+		!strings.Contains(inRes.SQL.SQL, "LEFT JOIN `transfers` AS `t2` ON `t0`.`id` = `t2`.`to_user_id`") {
+		t.Fatalf("expected distinct role-playing aliases for incoming FKs, got:\n%+v", inRes.SQL)
+	}
+
+	// Case C: multi-hop role-playing FKs (transfers -> users -> departments) keep distinct department aliases
+	mhRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"transfers.from_user_id", "transfers.to_user_id"},
+		EndFields:   []string{"departments.dept_name"},
+		Max:         6,
+	})
+	if err != nil {
+		t.Fatalf("multi-hop role-playing query failed: %v", err)
+	}
+	whereIdx := strings.Index(mhRes.SQL.SQL, "\nWHERE ")
+	wherePart := ""
+	if whereIdx >= 0 {
+		wherePart = mhRes.SQL.SQL[whereIdx:]
+	}
+	if mhRes.SQL == nil ||
+		strings.Count(mhRes.SQL.SQL, "JOIN `users`") != 2 ||
+		strings.Count(mhRes.SQL.SQL, "JOIN `departments`") != 2 ||
+		strings.Contains(wherePart, "dept_id") {
+		t.Fatalf("expected 2 users joins and 2 departments joins without dept_id leaked to WHERE, got:\n%s", mhRes.SQL.SQL)
+	}
+}
