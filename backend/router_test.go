@@ -585,4 +585,81 @@ func TestClearGraphAndReplaceImportHTTPEndpoints(t *testing.T) {
 	if wNosniff.Result().Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("expected X-Content-Type-Options: nosniff, got %q", wNosniff.Result().Header.Get("X-Content-Type-Options"))
 	}
+
+	// 5. Partial POST /setNode & POST /setRelation omit unique / to_node_is_unique without clobbering true,
+	//    while explicit false overrides unique=true and to_node_is_unique=true.
+	_, uNameMatch := performJSON(t, srv2, http.MethodPost, "/matchNode", map[string]any{
+		"label": "users",
+		"name":  "username",
+	})
+	uNameNode := uNameMatch["attach"].(map[string]any)["result"].(map[string]any)["Nodes"].([]any)[0].(map[string]any)
+	uNameID := int64(uNameNode["id"].(float64))
+	if uNameNode["unique"] != true {
+		t.Fatalf("expected demo users.username to start unique=true, got %+v", uNameNode)
+	}
+	code, updPartialNode := performJSON(t, srv2, http.MethodPost, "/setNode", []map[string]any{
+		{"id": uNameID, "degree": 2},
+	})
+	if code != http.StatusOK || updPartialNode["attach"].(map[string]any)["result"].([]any)[0].(map[string]any)["Nodes"].([]any)[0].(map[string]any)["unique"] != true {
+		t.Fatalf("expected omitted unique in POST /setNode to preserve true, got %+v", updPartialNode)
+	}
+	code, updFalseNode := performJSON(t, srv2, http.MethodPost, "/setNode", []map[string]any{
+		{"id": uNameID, "unique": false},
+	})
+	if code != http.StatusOK || updFalseNode["attach"].(map[string]any)["result"].([]any)[0].(map[string]any)["Nodes"].([]any)[0].(map[string]any)["unique"] != false {
+		t.Fatalf("expected explicit unique=false in POST /setNode to set false, got %+v", updFalseNode)
+	}
+
+	// Restore users.username unique=true to verify CreateRelation explicit false vs omitted true inheritance
+	_, _ = performJSON(t, srv2, http.MethodPost, "/setNode", []map[string]any{
+		{"id": uNameID, "unique": true},
+	})
+	code, crFalse := performJSON(t, srv2, http.MethodPost, "/createRelation", map[string]any{
+		"from_node":         map[string]any{"label": "orders", "name": "order_no"},
+		"to_node":           map[string]any{"label": "users", "name": "username"},
+		"type":              "EXPLICIT_FALSE_REL",
+		"to_node_is_unique": false,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("createRelation EXPLICIT_FALSE_REL failed: %d %+v", code, crFalse)
+	}
+	expFalseRel := crFalse["attach"].(map[string]any)["result"].(map[string]any)["Relations"].([]any)[0].(map[string]any)
+	if expFalseRel["to_node_is_unique"] != false {
+		t.Fatalf("expected explicit to_node_is_unique=false honored on unique target, got %+v", expFalseRel)
+	}
+
+	_, orderNoMatch := performJSON(t, srv2, http.MethodPost, "/matchNode", map[string]any{
+		"label": "orders",
+		"name":  "order_no",
+	})
+	orderNoID := int64(orderNoMatch["attach"].(map[string]any)["result"].(map[string]any)["Nodes"].([]any)[0].(map[string]any)["id"].(float64))
+	code, crOmit := performJSON(t, srv2, http.MethodPost, "/createRelation", map[string]any{
+		"from_node": map[string]any{"id": orderNoID},
+		"to_node":   map[string]any{"id": uNameID},
+		"type":      "OMIT_UNIQUE_REL",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("createRelation OMIT_UNIQUE_REL failed: %d %+v", code, crOmit)
+	}
+	omitRel := crOmit["attach"].(map[string]any)["result"].(map[string]any)["Relations"].([]any)[0].(map[string]any)
+	omitRelID := int64(omitRel["id"].(float64))
+	if omitRel["to_node_is_unique"] != true {
+		t.Fatalf("expected omitted to_node_is_unique with numeric id to inherit live unique=true, got %+v", omitRel)
+	}
+
+	// Partial POST /setRelation omitting to_node_is_unique preserves true; explicit false sets false
+	code, srOmit := performJSON(t, srv2, http.MethodPost, "/setRelation", map[string]any{
+		"id":         omitRelID,
+		"properties": map[string]string{"note": "keep_uni"},
+	})
+	if code != http.StatusOK || srOmit["attach"].(map[string]any)["result"].(map[string]any)["Relations"].([]any)[0].(map[string]any)["to_node_is_unique"] != true {
+		t.Fatalf("expected omitted to_node_is_unique in POST /setRelation to preserve true, got %+v", srOmit)
+	}
+	code, srFalse := performJSON(t, srv2, http.MethodPost, "/setRelation", map[string]any{
+		"id":                omitRelID,
+		"to_node_is_unique": false,
+	})
+	if code != http.StatusOK || srFalse["attach"].(map[string]any)["result"].(map[string]any)["Relations"].([]any)[0].(map[string]any)["to_node_is_unique"] != false {
+		t.Fatalf("expected explicit to_node_is_unique=false in POST /setRelation to set false, got %+v", srFalse)
+	}
 }

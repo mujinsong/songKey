@@ -138,7 +138,7 @@ func (cypher *CypherStruct) SetNode(name string, node *domain.Node, mp map[strin
 	node.Normalize()
 	conjunction := ","
 
-	if mp["unique"] || mp["all"] {
+	if !node.UniqueOmitted() && (mp["unique"] || mp["all"]) {
 		cypher.tryAddSetConjunction(conjunction)
 		p := cypher.addParam(node.IsUnique)
 		cypher.SetCypher.WriteString(fmt.Sprintf(" %s.unique=%s ", name, p))
@@ -176,8 +176,11 @@ func (cypher *CypherStruct) SetRelation(name string, relation *domain.Relation, 
 		return cypher
 	}
 	conjunction := ","
-	toUnique := relation.ToNodeIsUnique || (relation.ToNode != nil && relation.ToNode.IsUnique)
-	if len(mp) == 0 || mp["unique"] || mp["all"] {
+	toUnique := relation.ToNodeIsUnique
+	if !relation.HasExplicitToUnique() {
+		toUnique = toUnique || (relation.ToNode != nil && relation.ToNode.IsUnique)
+	}
+	if !relation.ToUniqueOmitted() && (len(mp) == 0 || mp["unique"] || mp["all"]) {
 		cypher.tryAddSetConjunction(conjunction)
 		p := cypher.addParam(toUnique)
 		cypher.SetCypher.WriteString(fmt.Sprintf(" %s.unique=%s ", name, p))

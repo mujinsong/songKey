@@ -848,3 +848,21 @@ func TestMCPServeStdioCancellationDoesNotBlock(t *testing.T) {
 		t.Fatalf("ServeStdio blocked after context cancellation")
 	}
 }
+
+func TestMCPCreateRelationHonorsExplicitToNodeIsUniqueFalse(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	resp, _, _ := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":95,"method":"tools/call","params":{"name":"songkey_manage_relation","arguments":{"action":"create","from_field":"orders.user_id","to_field":"users.id","type":"NON_UNIQUE_LINK","to_node_is_unique":false}}}`)
+	var toolRes CallToolResult
+	if resp.Error != nil || json.Unmarshal(resp.Result, &toolRes) != nil || toolRes.IsError {
+		t.Fatalf("create relation with to_node_is_unique=false failed: %+v %+v", resp, toolRes)
+	}
+	var out domain.Result
+	if err := json.Unmarshal([]byte(toolRes.Content[0].Text), &out); err != nil {
+		t.Fatalf("unmarshal tool result failed: %v", err)
+	}
+	if len(out.Relations) != 1 || out.Relations[0].ToNodeIsUnique {
+		t.Fatalf("expected to_node_is_unique=false honored against unique target users.id, got %+v", out.Relations)
+	}
+}

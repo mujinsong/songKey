@@ -1433,4 +1433,35 @@ CREATE TABLE transfers (
 		strings.Contains(wherePart, "dept_id") {
 		t.Fatalf("expected 2 users joins and 2 departments joins without dept_id leaked to WHERE, got:\n%s", mhRes.SQL.SQL)
 	}
+
+	// Case D: direct-subgraph mode (Nodes + Relations, no Paths) with bidirectional role-playing FKs
+	tID := domain.Node{Id: 1, Label: "transfers", Name: "id", IsUnique: true}
+	tFrom := domain.Node{Id: 2, Label: "transfers", Name: "from_user_id"}
+	tTo := domain.Node{Id: 3, Label: "transfers", Name: "to_user_id"}
+	uID := domain.Node{Id: 4, Label: "users", Name: "id", IsUnique: true}
+	uName := domain.Node{Id: 5, Label: "users", Name: "username"}
+	directRoleSQL, err := GenerateSQLWithStore(ctx, nil, &domain.GenerateSQLRequest{
+		StartNode: []int64{tID.Id},
+		EndNode:   []int64{uName.Id},
+		Nodes:     []domain.Node{tID, tFrom, tTo, uID, uName},
+		Relations: []domain.Relation{
+			{Id: 10, FromNode: &tID, ToNode: &tFrom, Type: "SAME_TABLE"},
+			{Id: 11, FromNode: &tID, ToNode: &tTo, Type: "SAME_TABLE"},
+			{Id: 12, FromNode: &tFrom, ToNode: &uID, Type: "FK"},
+			{Id: 13, FromNode: &uID, ToNode: &tFrom, Type: "FK"},
+			{Id: 14, FromNode: &tTo, ToNode: &uID, Type: "FK"},
+			{Id: 15, FromNode: &uID, ToNode: &tTo, Type: "FK"},
+			{Id: 16, FromNode: &uID, ToNode: &uName, Type: "SAME_TABLE"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("direct-subgraph role-playing SQL generation failed: %v", err)
+	}
+	if strings.Count(directRoleSQL.SQL, "LEFT JOIN `users`") != 2 ||
+		!strings.Contains(directRoleSQL.SQL, "ON `t0`.`from_user_id` = `t1`.`id`") ||
+		!strings.Contains(directRoleSQL.SQL, "ON `t0`.`to_user_id` = `t2`.`id`") ||
+		!strings.Contains(directRoleSQL.SQL, "`t1`.`username` AS `users_username`") ||
+		!strings.Contains(directRoleSQL.SQL, "`t2`.`username` AS `users_t2_username`") {
+		t.Fatalf("expected direct-subgraph role-playing aliases t1/t2 and aliased SELECT columns, got:\n%s", directRoleSQL.SQL)
+	}
 }

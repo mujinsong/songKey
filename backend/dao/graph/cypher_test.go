@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"encoding/json"
 	"songKey/domain"
 	"strings"
 	"testing"
@@ -221,5 +222,43 @@ func TestConvertNeoNodeAndRelDoNotLeakInternalUniqueProperty(t *testing.T) {
 	}
 	if _, leaked := rel.Properties["unique"]; leaked {
 		t.Fatalf("internal unique property must not leak into rel.Properties: %+v", rel.Properties)
+	}
+}
+
+func TestCypherSetOmitsUniqueWhenUnmarshaledWithoutField(t *testing.T) {
+	var nOmit domain.Node
+	if err := json.Unmarshal([]byte(`{"id":5,"degree":2,"properties":{"comment":"x"}}`), &nOmit); err != nil {
+		t.Fatalf("unmarshal node failed: %v", err)
+	}
+	cyN := &CypherStruct{}
+	cyN.MatchNode(&domain.Node{Id: nOmit.Id}).Set("n0", &nOmit, []string{"all"}).ReturnNode()
+	qN, _, err := cyN.Build()
+	if err != nil || strings.Contains(qN, "n0.unique") {
+		t.Fatalf("expected omitted unique not to emit n0.unique in SET, got q=%q err=%v", qN, err)
+	}
+
+	var rOmit domain.Relation
+	if err := json.Unmarshal([]byte(`{"id":9,"properties":{"note":"keep"}}`), &rOmit); err != nil {
+		t.Fatalf("unmarshal relation failed: %v", err)
+	}
+	cyR := &CypherStruct{}
+	cyR.MatchRelation(&domain.Relation{Id: rOmit.Id}).Set("r0", &rOmit, []string{"all"}).ReturnAll()
+	qR, _, err := cyR.Build()
+	if err != nil || strings.Contains(qR, "r0.unique") {
+		t.Fatalf("expected omitted to_node_is_unique not to emit r0.unique in SET, got q=%q err=%v", qR, err)
+	}
+
+	var rFalse domain.Relation
+	if err := json.Unmarshal([]byte(`{"id":9,"to_node_is_unique":false,"to_node":{"id":1,"unique":true}}`), &rFalse); err != nil {
+		t.Fatalf("unmarshal relation false failed: %v", err)
+	}
+	cyRF := &CypherStruct{}
+	cyRF.MatchRelation(&domain.Relation{Id: rFalse.Id}).Set("r0", &rFalse, []string{"all"}).ReturnAll()
+	qRF, paramsRF, err := cyRF.Build()
+	if err != nil || !strings.Contains(qRF, "r0.unique=") {
+		t.Fatalf("expected explicit to_node_is_unique=false to emit r0.unique, got q=%q err=%v", qRF, err)
+	}
+	if b, ok := paramsRF["p1"].(bool); !ok || b {
+		t.Fatalf("expected r0.unique param to be bool false, got %+v", paramsRF)
 	}
 }

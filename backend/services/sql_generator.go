@@ -530,9 +530,18 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 
 		selfJoinPairKey := make(map[string]string)
 		selfJoinAdded := make(map[string]bool)
+		directBoundPeerCol := make(map[string]string)
 		startIDSet := make(map[int64]bool, len(startIDs))
 		for _, sid := range startIDs {
 			startIDSet[sid] = true
+		}
+		bindRoleEndTargets := func(tbl, origKey, newKey string) {
+			for _, n := range res.Nodes {
+				if tableOf(n) == tbl && !startIDSet[n.Id] && (len(endSet) == 0 || endSet[n.Id]) {
+					addEndTarget(n, origKey)
+					addEndTarget(n, newKey)
+				}
+			}
 		}
 
 		for _, rel := range res.Relations {
@@ -595,6 +604,55 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 			}
 			if toCol == "" {
 				toCol = "id"
+			}
+			if fromKey != toKey && !skipCrossEdge {
+				prevTo, has1 := directBoundPeerCol[fromKey+"\x00"+fromCol+"\x00"+toKey]
+				prevFrom, has2 := directBoundPeerCol[toKey+"\x00"+toCol+"\x00"+fromKey]
+				fromConflict := has1 && prevTo != toCol
+				toConflict := has2 && prevFrom != fromCol
+				if toConflict {
+					origToKey := toKey
+					toTbl := instanceTable[toKey]
+					candOcc := 0
+					var candKey string
+					for {
+						candKey = fmt.Sprintf("%s#%d", toTbl, candOcc)
+						p1, h1 := directBoundPeerCol[fromKey+"\x00"+fromCol+"\x00"+candKey]
+						p2, h2 := directBoundPeerCol[candKey+"\x00"+toCol+"\x00"+fromKey]
+						if (!h1 || p1 == toCol) && (!h2 || p2 == fromCol) {
+							break
+						}
+						candOcc++
+					}
+					if candOcc >= tableNextOcc[toTbl] {
+						tableNextOcc[toTbl] = candOcc + 1
+					}
+					registerInstance(candKey, toTbl)
+					toKey = candKey
+					bindRoleEndTargets(toTbl, origToKey, candKey)
+				} else if fromConflict {
+					origFromKey := fromKey
+					fromTbl := instanceTable[fromKey]
+					candOcc := 0
+					var candKey string
+					for {
+						candKey = fmt.Sprintf("%s#%d", fromTbl, candOcc)
+						p1, h1 := directBoundPeerCol[candKey+"\x00"+fromCol+"\x00"+toKey]
+						p2, h2 := directBoundPeerCol[toKey+"\x00"+toCol+"\x00"+candKey]
+						if (!h1 || p1 == toCol) && (!h2 || p2 == fromCol) {
+							break
+						}
+						candOcc++
+					}
+					if candOcc >= tableNextOcc[fromTbl] {
+						tableNextOcc[fromTbl] = candOcc + 1
+					}
+					registerInstance(candKey, fromTbl)
+					fromKey = candKey
+					bindRoleEndTargets(fromTbl, origFromKey, candKey)
+				}
+				directBoundPeerCol[fromKey+"\x00"+fromCol+"\x00"+toKey] = toCol
+				directBoundPeerCol[toKey+"\x00"+toCol+"\x00"+fromKey] = fromCol
 			}
 			relType := rel.Type
 			if relType == "" {

@@ -578,24 +578,26 @@ func (s *Server) handleManageRelation(ctx context.Context, rawArgs json.RawMessa
 		if args.ToNodeIsUnique != nil {
 			toUnique = *args.ToNodeIsUnique
 		}
-		fwdRes, err := services.CreateRelationWithStore(ctx, s.Graph, &domain.Relation{
-			FromNode:       &fromNode,
-			ToNode:         &toNode,
-			Type:           relType,
-			ToNodeIsUnique: toUnique,
-			Properties:     copyStringMap(args.Properties),
-		})
+		fwdRel := &domain.Relation{
+			FromNode:   &domain.Node{Id: fromNode.Id},
+			ToNode:     &domain.Node{Id: toNode.Id},
+			Type:       relType,
+			Properties: copyStringMap(args.Properties),
+		}
+		fwdRel.SetExplicitToUnique(toUnique)
+		fwdRes, err := services.CreateRelationWithStore(ctx, s.Graph, fwdRel)
 		if err != nil {
 			return toolError(err.Error()), nil
 		}
 		if args.Bidirectional && fromNode.Id != toNode.Id {
-			revRes, err := services.CreateRelationWithStore(ctx, s.Graph, &domain.Relation{
-				FromNode:       &toNode,
-				ToNode:         &fromNode,
-				Type:           relType,
-				ToNodeIsUnique: fromNode.IsUnique,
-				Properties:     copyStringMap(args.Properties),
-			})
+			revRel := &domain.Relation{
+				FromNode:   &domain.Node{Id: toNode.Id},
+				ToNode:     &domain.Node{Id: fromNode.Id},
+				Type:       relType,
+				Properties: copyStringMap(args.Properties),
+			}
+			revRel.SetExplicitToUnique(fromNode.IsUnique)
+			revRes, err := services.CreateRelationWithStore(ctx, s.Graph, revRel)
 			if err != nil {
 				return toolError(err.Error()), nil
 			}

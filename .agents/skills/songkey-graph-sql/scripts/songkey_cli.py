@@ -305,6 +305,8 @@ def cmd_link(args):
         "to_node": {"label": tt, "name": tc},
         "type": args.type,
     }
+    if args.to_unique is not None:
+        fwd_body["to_node_is_unique"] = bool(args.to_unique)
     if extra_props:
         fwd_body["properties"] = extra_props
     fwd = request_json(args.url, "POST", "/createRelation", fwd_body)
@@ -573,6 +575,9 @@ def build_parser():
     p_link.add_argument("--to", dest="to_field", required=True, help="Target column formatted as table.column")
     p_link.add_argument("--type", default="FK", help="Relationship type (default: FK)")
     p_link.add_argument("--bidirectional", action="store_true", help="Also create the reverse directed edge")
+    uniq_link_grp = p_link.add_mutually_exclusive_group()
+    uniq_link_grp.add_argument("--to-unique", dest="to_unique", action="store_true", default=None, help="Explicitly set to_node_is_unique=true")
+    uniq_link_grp.add_argument("--not-to-unique", dest="to_unique", action="store_false", help="Explicitly set to_node_is_unique=false")
     p_link.add_argument("--props", default="", help="Optional JSON object of relation properties")
     p_link.set_defaults(func=cmd_link)
 

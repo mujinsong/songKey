@@ -408,7 +408,9 @@ func (s *MemoryStore) SetNode(ctx context.Context, node *domain.Node) (*domain.R
 	if incoming.Label != "" {
 		existing.Label = incoming.Label
 	}
-	existing.IsUnique = incoming.IsUnique
+	if !incoming.UniqueOmitted() {
+		existing.IsUnique = incoming.IsUnique
+	}
 	if incoming.Degree > 0 {
 		existing.Degree = incoming.Degree
 	}
@@ -600,7 +602,15 @@ func (s *MemoryStore) CreateRelation(ctx context.Context, relation *domain.Relat
 		}
 		props[k] = v
 	}
-	toUnique := relation.ToNodeIsUnique || relation.ToNode.IsUnique
+	var toUnique bool
+	switch {
+	case relation.HasExplicitToUnique():
+		toUnique = relation.ToNodeIsUnique
+	case relation.ToUniqueOmitted():
+		toUnique = toNode.IsUnique
+	default:
+		toUnique = relation.ToNodeIsUnique || relation.ToNode.IsUnique
+	}
 	relIDs := make([]int64, 0, len(s.relations))
 	for id := range s.relations {
 		relIDs = append(relIDs, id)
@@ -761,7 +771,14 @@ func (s *MemoryStore) SetRelation(ctx context.Context, relation *domain.Relation
 		props[k] = v
 	}
 	existing.Properties = props
-	existing.ToNodeIsUnique = relation.ToNodeIsUnique || (relation.ToNode != nil && relation.ToNode.IsUnique)
+	switch {
+	case relation.ToUniqueOmitted():
+		// preserve existing.ToNodeIsUnique
+	case relation.HasExplicitToUnique():
+		existing.ToNodeIsUnique = relation.ToNodeIsUnique
+	default:
+		existing.ToNodeIsUnique = relation.ToNodeIsUnique || (relation.ToNode != nil && relation.ToNode.IsUnique)
+	}
 	s.relations[relation.Id] = existing
 	return &domain.Result{
 		Nodes:     make([]domain.Node, 0),

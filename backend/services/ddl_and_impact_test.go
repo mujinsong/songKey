@@ -1383,3 +1383,202 @@ CREATE TABLE users_archive LIKE users;
 		t.Fatalf("expected SELECT 1; to still return error")
 	}
 }
+
+func TestDDLCreateTableLikeOrderingAndIncrementalHydration(t *testing.T) {
+	// 1. Single-batch forward-referenced CREATE TABLE ... LIKE with ALTER / INDEX / COMMENT before base table
+	singleDDL := `
+CREATE TABLE users_v2 LIKE users;
+ALTER TABLE users_v2 ADD COLUMN tag VARCHAR(32);
+CREATE UNIQUE INDEX idx_users_v2_tag ON users_v2 (tag);
+COMMENT ON COLUMN users_v2.email IS 'cloned email';
+CREATE TABLE users (
+  id BIGINT PRIMARY KEY,
+  email VARCHAR(128) UNIQUE
+);
+`
+	tables, _, err := ParseMySQLDDL(singleDDL)
+	if err != nil {
+		t.Fatalf("ParseMySQLDDL forward LIKE failed: %v", err)
+	}
+	if len(tables) != 2 {
+		t.Fatalf("expected 2 tables (users, users_v2), got %+v", tables)
+	}
+	store1 := memory.NewEmptyMemoryStore()
+	ctx := context.Background()
+	if _, err := ImportDDLWithStore(ctx, store1, &domain.ImportDDLRequest{DDL: singleDDL}); err != nil {
+		t.Fatalf("ImportDDLWithStore forward LIKE failed: %v", err)
+	}
+	tagID := findDemoNodeID(t, store1, "users_v2", "tag")
+	tagRes, _ := store1.MatchNode(ctx, &domain.Node{Id: tagID})
+	if len(tagRes.Nodes) != 1 || !tagRes.Nodes[0].IsUnique || tagRes.Nodes[0].Properties["type"] != "varchar(32)" {
+		t.Fatalf("expected users_v2.tag unique varchar(32), got %+v", tagRes.Nodes)
+	}
+	emailID := findDemoNodeID(t, store1, "users_v2", "email")
+	emailRes, _ := store1.MatchNode(ctx, &domain.Node{Id: emailID})
+	if len(emailRes.Nodes) != 1 || emailRes.Nodes[0].Properties["comment"] != "cloned email" {
+		t.Fatalf("expected users_v2.email comment='cloned email', got %+v", emailRes.Nodes)
+	}
+
+	// 2. Two-stage incremental LIKE + ALTER + UNIQUE INDEX + COMMENT without duplicating users_v2
+	store2 := memory.NewEmptyMemoryStore()
+	if _, err := ImportDDLWithStore(ctx, store2, &domain.ImportDDLRequest{
+		DDL: `CREATE TABLE users (id BIGINT PRIMARY KEY, email VARCHAR(128) UNIQUE, legacy_col INT);`,
+	}); err != nil {
+		t.Fatalf("stage 1 import failed: %v", err)
+	}
+	if _, err := ImportDDLWithStore(ctx, store2, &domain.ImportDDLRequest{
+		DDL: `
+CREATE TABLE users_v2 LIKE users;
+ALTER TABLE users_v2 ADD COLUMN tag VARCHAR(32);
+ALTER TABLE users_v2 MODIFY COLUMN email TEXT;
+ALTER TABLE users_v2 DROP COLUMN legacy_col;
+CREATE UNIQUE INDEX idx_users_v2_tag ON users_v2 (tag);
+COMMENT ON COLUMN users_v2.email IS 'migrated email';
+`,
+	}); err != nil {
+		t.Fatalf("stage 2 LIKE+ALTER import failed: %v", err)
+	}
+	v2Graph, err := GetGraphFilteredWithStore(ctx, store2, "users_v2")
+	if err != nil {
+		t.Fatalf("GetGraphFilteredWithStore users_v2 failed: %v", err)
+	}
+	if len(v2Graph.Nodes) != 3 {
+		t.Fatalf("expected exactly 3 nodes on users_v2 (id, email, tag), got %d: %+v", len(v2Graph.Nodes), v2Graph.Nodes)
+	}
+	v2TagID := findDemoNodeID(t, store2, "users_v2", "tag")
+	v2TagRes, _ := store2.MatchNode(ctx, &domain.Node{Id: v2TagID})
+	if len(v2TagRes.Nodes) != 1 || !v2TagRes.Nodes[0].IsUnique {
+		t.Fatalf("expected users_v2.tag unique=true, got %+v", v2TagRes.Nodes)
+	}
+	v2EmailID := findDemoNodeID(t, store2, "users_v2", "email")
+	v2EmailRes, _ := store2.MatchNode(ctx, &domain.Node{Id: v2EmailID})
+	if len(v2EmailRes.Nodes) != 1 || v2EmailRes.Nodes[0].Properties["type"] != "text" || v2EmailRes.Nodes[0].Properties["comment"] != "migrated email" {
+		t.Fatalf("expected users_v2.email modified to text with comment, got %+v", v2EmailRes.Nodes)
+	}
+}
+
+func TestDDLDropConstraintPKAndStaleSameTableCleanup(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Single-batch PostgreSQL DROP CONSTRAINT custom_pk + ADD PRIMARY KEY
+	singleDDL := `
+CREATE TABLE accounts (
+  legacy_id BIGINT,
+  account_uid VARCHAR(64),
+  note TEXT,
+  CONSTRAINT custom_accounts_pk PRIMARY KEY (legacy_id)
+);
+ALTER TABLE accounts DROP CONSTRAINT custom_accounts_pk;
+ALTER TABLE accounts ADD CONSTRAINT accounts_new_pk PRIMARY KEY (account_uid);
+`
+	tables, _, err := ParseMySQLDDL(singleDDL)
+	if err != nil {
+		t.Fatalf("ParseMySQLDDL DROP CONSTRAINT PK failed: %v", err)
+	}
+	if len(tables) != 1 || tables[0].PKConstraint != "accounts_new_pk" {
+		t.Fatalf("expected pkConstraint=accounts_new_pk, got %+v", tables)
+	}
+	fm := make(map[string]domain.FieldInfo)
+	for _, f := range tables[0].Fields {
+		fm[f.Field] = f
+	}
+	if fm["legacy_id"].Key != "" || fm["account_uid"].Key != "PRI" {
+		t.Fatalf("expected legacy_id cleared and account_uid=PRI, got %+v", fm)
+	}
+
+	// 2. Two-stage custom composite PK drop resets degree, clears pk_constraint, and deletes stale SAME_TABLE edges
+	store := memory.NewEmptyMemoryStore()
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `CREATE TABLE items (
+  tenant_id BIGINT NOT NULL,
+  item_id BIGINT NOT NULL,
+  item_uid VARCHAR(64) NOT NULL,
+  title VARCHAR(64),
+  CONSTRAINT items_comp_pk PRIMARY KEY (tenant_id, item_id)
+);`,
+	}); err != nil {
+		t.Fatalf("stage 1 custom composite PK import failed: %v", err)
+	}
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `ALTER TABLE items DROP CONSTRAINT items_comp_pk CASCADE;
+ALTER TABLE items ADD PRIMARY KEY (item_uid);`,
+	}); err != nil {
+		t.Fatalf("stage 2 DROP CONSTRAINT custom PK failed: %v", err)
+	}
+	tenantRes, _ := store.MatchNode(ctx, &domain.Node{Id: -1, Label: "items", Name: "tenant_id", Properties: map[string]string{"name": "tenant_id"}})
+	titleRes, _ := store.MatchNode(ctx, &domain.Node{Id: -1, Label: "items", Name: "title", Properties: map[string]string{"name": "title"}})
+	uidRes, _ := store.MatchNode(ctx, &domain.Node{Id: -1, Label: "items", Name: "item_uid", Properties: map[string]string{"name": "item_uid"}})
+	if tenantRes.Nodes[0].IsUnique || tenantRes.Nodes[0].Properties["key"] != "" {
+		t.Fatalf("expected tenant_id no longer PK/unique, got %+v", tenantRes.Nodes[0])
+	}
+	if _, hasPKC := tenantRes.Nodes[0].Properties["pk_constraint"]; hasPKC {
+		t.Fatalf("expected pk_constraint removed from retired PK node, got %+v", tenantRes.Nodes[0].Properties)
+	}
+	if titleRes.Nodes[0].Degree != 1 {
+		t.Fatalf("expected items.title degree reset to 1, got %+v", titleRes.Nodes[0])
+	}
+	if !uidRes.Nodes[0].IsUnique || uidRes.Nodes[0].Properties["key"] != "PRI" {
+		t.Fatalf("expected items.item_uid promoted to unique PRI, got %+v", uidRes.Nodes[0])
+	}
+	oldEdge, _ := store.MatchRelation(ctx, &domain.Relation{
+		Id:       -1,
+		Type:     "SAME_TABLE",
+		FromNode: &domain.Node{Id: tenantRes.Nodes[0].Id},
+		ToNode:   &domain.Node{Id: titleRes.Nodes[0].Id},
+	})
+	if len(oldEdge.Relations) != 0 {
+		t.Fatalf("expected stale SAME_TABLE edge tenant_id->title deleted, got %+v", oldEdge.Relations)
+	}
+	newEdge, _ := store.MatchRelation(ctx, &domain.Relation{
+		Id:       -1,
+		Type:     "SAME_TABLE",
+		FromNode: &domain.Node{Id: uidRes.Nodes[0].Id},
+		ToNode:   &domain.Node{Id: titleRes.Nodes[0].Id},
+	})
+	if len(newEdge.Relations) != 1 {
+		t.Fatalf("expected new SAME_TABLE edge item_uid->title created, got %+v", newEdge.Relations)
+	}
+
+	// 3. Default PostgreSQL <table>_pkey drop & single-PK replacement stale SAME_TABLE cleanup
+	storeDef := memory.NewEmptyMemoryStore()
+	if _, err := ImportDDLWithStore(ctx, storeDef, &domain.ImportDDLRequest{
+		DDL: `CREATE TABLE widgets (id BIGINT PRIMARY KEY, code VARCHAR(64), label VARCHAR(64));`,
+	}); err != nil {
+		t.Fatalf("widgets stage 1 failed: %v", err)
+	}
+	if _, err := ImportDDLWithStore(ctx, storeDef, &domain.ImportDDLRequest{
+		DDL: `ALTER TABLE widgets DROP CONSTRAINT widgets_pkey;
+ALTER TABLE widgets ADD PRIMARY KEY (code);`,
+	}); err != nil {
+		t.Fatalf("widgets stage 2 DROP CONSTRAINT widgets_pkey failed: %v", err)
+	}
+	wID := findDemoNodeID(t, storeDef, "widgets", "id")
+	wCode := findDemoNodeID(t, storeDef, "widgets", "code")
+	wLabel := findDemoNodeID(t, storeDef, "widgets", "label")
+	wOldRes, _ := storeDef.MatchNode(ctx, &domain.Node{Id: wID})
+	wCodeRes, _ := storeDef.MatchNode(ctx, &domain.Node{Id: wCode})
+	if wOldRes.Nodes[0].IsUnique || wOldRes.Nodes[0].Properties["key"] != "" {
+		t.Fatalf("expected widgets.id demoted, got %+v", wOldRes.Nodes[0])
+	}
+	if !wCodeRes.Nodes[0].IsUnique || wCodeRes.Nodes[0].Properties["key"] != "PRI" {
+		t.Fatalf("expected widgets.code promoted to PRI, got %+v", wCodeRes.Nodes[0])
+	}
+	staleW, _ := storeDef.MatchRelation(ctx, &domain.Relation{
+		Id:       -1,
+		Type:     "SAME_TABLE",
+		FromNode: &domain.Node{Id: wID},
+		ToNode:   &domain.Node{Id: wLabel},
+	})
+	if len(staleW.Relations) != 0 {
+		t.Fatalf("expected stale SAME_TABLE edge widgets.id->widgets.label removed, got %+v", staleW.Relations)
+	}
+	freshW, _ := storeDef.MatchRelation(ctx, &domain.Relation{
+		Id:       -1,
+		Type:     "SAME_TABLE",
+		FromNode: &domain.Node{Id: wCode},
+		ToNode:   &domain.Node{Id: wLabel},
+	})
+	if len(freshW.Relations) != 1 {
+		t.Fatalf("expected new SAME_TABLE edge widgets.code->widgets.label, got %+v", freshW.Relations)
+	}
+}

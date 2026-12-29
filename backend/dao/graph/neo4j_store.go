@@ -159,7 +159,7 @@ func (s *Neo4jStore) SetNode(ctx context.Context, node *domain.Node) (*domain.Re
 	}()
 
 	out, err := session.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
-		lblRes, err := tx.Run(ctx, "MATCH (n0) WHERE id(n0) = $id RETURN labels(n0) AS lbls, n0.name AS curName, n0.degree AS curDeg", map[string]any{"id": node.Id})
+		lblRes, err := tx.Run(ctx, "MATCH (n0) WHERE id(n0) = $id RETURN labels(n0) AS lbls, n0.name AS curName, n0.degree AS curDeg, n0.unique AS curUni", map[string]any{"id": node.Id})
 		if err != nil {
 			return nil, err
 		}
@@ -197,6 +197,12 @@ func (s *Neo4jStore) SetNode(ctx context.Context, node *domain.Node) (*domain.Re
 				if d > 0 {
 					curDeg = d
 				}
+			}
+		}
+		curUni := false
+		if rawUni, ok := lblRes.Record().Get("curUni"); ok {
+			if bUni, ok := rawUni.(bool); ok {
+				curUni = bUni
 			}
 		}
 		if err := lblRes.Err(); err != nil {
@@ -268,8 +274,12 @@ func (s *Neo4jStore) SetNode(ctx context.Context, node *domain.Node) (*domain.Re
 					deg = curDeg
 				}
 			}
+			uni := node.IsUnique
+			if node.UniqueOmitted() {
+				uni = curUni
+			}
 			fullProps := map[string]any{
-				"unique": node.IsUnique,
+				"unique": uni,
 				"degree": deg,
 			}
 			if targetName != "" {
@@ -418,14 +428,23 @@ func (s *Neo4jStore) CreateRelation(ctx context.Context, relation *domain.Relati
 		}
 		props[k] = v
 	}
-	props["unique"] = relation.ToNodeIsUnique || relation.ToNode.IsUnique
+	setClause := "SET r0 += $props "
+	switch {
+	case relation.ToUniqueOmitted():
+		setClause = "SET r0 += $props, r0.unique = COALESCE(n1.unique, false) "
+	case relation.HasExplicitToUnique():
+		props["unique"] = relation.ToNodeIsUnique
+	default:
+		props["unique"] = relation.ToNodeIsUnique || relation.ToNode.IsUnique
+	}
 	cypher := fmt.Sprintf(
 		"MATCH (n0) WHERE id(n0) = $fromId "+
 			"MATCH (n1) WHERE id(n1) = $toId "+
 			"MERGE (n0)-[r0:%s]->(n1) "+
-			"SET r0 += $props "+
+			"%s"+
 			"RETURN n0, r0, n1",
 		relation.Type,
+		setClause,
 	)
 	return RunWriteWithParams(ctx, s.driver, s.database, cypher, map[string]any{
 		"fromId": relation.FromNode.Id,
@@ -456,9 +475,7 @@ func (s *Neo4jStore) SetRelation(ctx context.Context, relation *domain.Relation)
 		return nil, fmt.Errorf("valid relation id >= 0 is required")
 	}
 	if relation.ReplaceProperties {
-		fullProps := map[string]any{
-			"unique": relation.ToNodeIsUnique || (relation.ToNode != nil && relation.ToNode.IsUnique),
-		}
+		fullProps := make(map[string]any, len(relation.Properties)+1)
 		for k, v := range relation.Properties {
 			if k == "unique" {
 				continue
@@ -468,8 +485,18 @@ func (s *Neo4jStore) SetRelation(ctx context.Context, relation *domain.Relation)
 			}
 			fullProps[k] = v
 		}
+		cypherQuery := "MATCH (n0)-[r0]->(n1) WHERE id(r0) = $id SET r0 = $props RETURN n0, r0, n1"
+		if relation.ToUniqueOmitted() {
+			cypherQuery = "MATCH (n0)-[r0]->(n1) WHERE id(r0) = $id WITH n0, r0, n1, COALESCE(r0.unique, false) AS curUni SET r0 = $props, r0.unique = curUni RETURN n0, r0, n1"
+		} else {
+			toUnique := relation.ToNodeIsUnique
+			if !relation.HasExplicitToUnique() {
+				toUnique = toUnique || (relation.ToNode != nil && relation.ToNode.IsUnique)
+			}
+			fullProps["unique"] = toUnique
+		}
 		res, err := RunWriteWithParams(ctx, s.driver, s.database,
-			"MATCH (n0)-[r0]->(n1) WHERE id(r0) = $id SET r0 = $props RETURN n0, r0, n1",
+			cypherQuery,
 			map[string]any{"id": relation.Id, "props": fullProps},
 		)
 		if err == nil && res != nil {

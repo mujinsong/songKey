@@ -132,7 +132,20 @@ class SongKeyCLITests(unittest.TestCase):
             ],
         )
         self.assertEqual(calls[0][3]["properties"], {"note": "b"})
+        self.assertNotIn("to_node_is_unique", calls[0][3])
         self.assertEqual(calls[1][3]["from_node"], {"label": "users", "name": "id"})
+
+        calls_nu, _, _ = self._run_cli(
+            ["link", "--from", "orders.user_id", "--to", "users.id", "--not-to-unique"],
+            [{"attach": {"result": {"Relations": [{"id": 12}]}}}],
+        )
+        self.assertIs(calls_nu[0][3]["to_node_is_unique"], False)
+
+        calls_tu, _, _ = self._run_cli(
+            ["link", "--from", "orders.user_id", "--to", "users.id", "--to-unique"],
+            [{"attach": {"result": {"Relations": [{"id": 13}]}}}],
+        )
+        self.assertIs(calls_tu[0][3]["to_node_is_unique"], True)
 
         calls, _, _ = self._run_cli(
             ["update-relation", "--from", "orders.user_id", "--to", "users.id", "--type", "FK", "--props", '{"note":"u"}', "--replace-props"],

@@ -12,8 +12,9 @@ import (
 )
 
 type schemaTableInput struct {
-	Table  string
-	Fields []domain.FieldInfo
+	Table        string
+	Fields       []domain.FieldInfo
+	PKConstraint string
 }
 
 // GetFieldMes fetches column metadata for the specified tables using global.RDS.
@@ -187,17 +188,21 @@ func syncSchemaToGraph(
 			if isCompositePK && f.Key != "PRI" {
 				degree = len(pks)
 			}
+			props := map[string]string{
+				"name":    f.Field,
+				"type":    f.Type,
+				"key":     f.Key,
+				"comment": f.Comment,
+			}
+			if f.Key == "PRI" && ti.PKConstraint != "" {
+				props["pk_constraint"] = ti.PKConstraint
+			}
 			merged, err := graphStore.MergeFieldNode(ctx, &domain.Node{
-				Label:    table,
-				Name:     f.Field,
-				IsUnique: isUnique,
-				Degree:   degree,
-				Properties: map[string]string{
-					"name":    f.Field,
-					"type":    f.Type,
-					"key":     f.Key,
-					"comment": f.Comment,
-				},
+				Label:      table,
+				Name:       f.Field,
+				IsUnique:   isUnique,
+				Degree:     degree,
+				Properties: props,
 			})
 			if err != nil {
 				return nil, fmt.Errorf("merge node %s.%s: %w", table, f.Field, err)
@@ -280,10 +285,14 @@ func syncSchemaToGraph(
 		}
 	}
 	if !needExisting && linkTable {
-		for _, t := range tables {
-			if len(tablePKs[t]) == 0 || len(tablePKs[t]) > 1 {
-				needExisting = true
-				break
+		if preGraph != nil {
+			needExisting = true
+		} else {
+			for _, t := range tables {
+				if len(tablePKs[t]) == 0 || len(tablePKs[t]) > 1 {
+					needExisting = true
+					break
+				}
 			}
 		}
 	}
@@ -336,42 +345,12 @@ func syncSchemaToGraph(
 	}
 
 	// 2. Link intra-table fields (PK/UNI -> non-PK fields; avoid linking composite PK columns to each other)
+	// and prune any stale intra-table SAME_TABLE edges no longer valid for each synced table.
 	if linkTable {
 		for _, table := range tables {
 			fields := fieldsByTable[table]
 			pks := tablePKs[table]
 			isCompositePK := len(pks) > 1
-			if isCompositePK && existingGraph != nil {
-				pkIDSet := make(map[int64]bool, len(pks))
-				for _, pk := range pks {
-					if nd, ok := nodeByKey[table+"."+pk.Field]; ok {
-						pkIDSet[nd.Id] = true
-					}
-				}
-				tableNodeIDSet := make(map[int64]bool, len(fields))
-				for _, f := range fields {
-					if nd, ok := nodeByKey[table+"."+f.Field]; ok {
-						tableNodeIDSet[nd.Id] = true
-					}
-				}
-				var staleIDs []int64
-				for _, r := range existingGraph.Relations {
-					if r.Type != "SAME_TABLE" || r.FromNode == nil || r.ToNode == nil {
-						continue
-					}
-					if !tableNodeIDSet[r.FromNode.Id] || !tableNodeIDSet[r.ToNode.Id] {
-						continue
-					}
-					if (pkIDSet[r.FromNode.Id] && pkIDSet[r.ToNode.Id]) || (!pkIDSet[r.FromNode.Id] && pkIDSet[r.ToNode.Id]) {
-						staleIDs = append(staleIDs, r.Id)
-					}
-				}
-				if len(staleIDs) > 0 {
-					if _, err := graphStore.DeleteRelations(ctx, &domain.DeleteRelationsRequest{Ids: staleIDs}); err != nil {
-						return nil, err
-					}
-				}
-			}
 			if len(pks) == 0 {
 				if pkNode, ok := tableSinglePK[table]; ok {
 					pks = append(pks, domain.FieldInfo{Field: pkNode.DisplayName(), Key: "PRI"})
@@ -385,6 +364,13 @@ func syncSchemaToGraph(
 					}
 				}
 			}
+			syncedFieldIDSet := make(map[int64]bool, len(fields))
+			for _, f := range fields {
+				if nd, ok := nodeByKey[table+"."+f.Field]; ok {
+					syncedFieldIDSet[nd.Id] = true
+				}
+			}
+			validSameTablePairs := make(map[string]bool)
 			for _, pk := range pks {
 				pkNode, okPK := nodeByKey[table+"."+pk.Field]
 				if !okPK {
@@ -406,12 +392,33 @@ func syncSchemaToGraph(
 						return nil, err
 					}
 					addRel(rel)
+					validSameTablePairs[fmt.Sprintf("%d->%d", pkNode.Id, otherNode.Id)] = true
 					if !isCompositePK && (f.Key == "MUL" || f.Key == "UNI" || strings.HasSuffix(f.Field, "_id")) {
 						backRel, err := graphStore.MergeRelation(ctx, otherNode.Id, pkNode.Id, "SAME_TABLE", map[string]string{"table": table}, pkNode.IsUnique)
 						if err != nil {
 							return nil, err
 						}
 						addRel(backRel)
+						validSameTablePairs[fmt.Sprintf("%d->%d", otherNode.Id, pkNode.Id)] = true
+					}
+				}
+			}
+			if existingGraph != nil && len(syncedFieldIDSet) > 0 {
+				var staleIDs []int64
+				for _, r := range existingGraph.Relations {
+					if r.Type != "SAME_TABLE" || r.FromNode == nil || r.ToNode == nil {
+						continue
+					}
+					if !syncedFieldIDSet[r.FromNode.Id] || !syncedFieldIDSet[r.ToNode.Id] {
+						continue
+					}
+					if !validSameTablePairs[fmt.Sprintf("%d->%d", r.FromNode.Id, r.ToNode.Id)] {
+						staleIDs = append(staleIDs, r.Id)
+					}
+				}
+				if len(staleIDs) > 0 {
+					if _, err := graphStore.DeleteRelations(ctx, &domain.DeleteRelationsRequest{Ids: staleIDs}); err != nil {
+						return nil, err
 					}
 				}
 			}

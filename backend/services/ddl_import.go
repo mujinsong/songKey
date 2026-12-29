@@ -44,7 +44,10 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 				}
 				nodesByTable[nd.Label] = append(nodesByTable[nd.Label], nd)
 			}
-			hydratedIdx := make(map[string]int)
+			hydratedIdx := make(map[string]int, len(tables))
+			for i, ti := range tables {
+				hydratedIdx[ti.Table] = i
+			}
 			for _, dt := range orphanDropTables {
 				if _, err := graphStore.DeleteNodes(ctx, []*domain.Node{{Id: -1, Label: dt}}); err != nil {
 					return nil, fmt.Errorf("drop table nodes %s: %w", dt, err)
@@ -53,32 +56,40 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 				delete(hydratedIdx, dt)
 				mutatedGraph = true
 			}
-			for _, pair := range orphanLikes {
-				newTbl, srcTbl := pair[0], pair[1]
-				srcNodes := nodesByTable[srcTbl]
-				if len(srcNodes) == 0 {
-					continue
-				}
-				sort.Slice(srcNodes, func(i, j int) bool { return srcNodes[i].Id < srcNodes[j].Id })
-				fields := make([]domain.FieldInfo, 0, len(srcNodes))
-				for _, nd := range srcNodes {
-					fields = append(fields, domain.FieldInfo{
-						Field:   nd.DisplayName(),
-						Type:    nd.Properties["type"],
-						Key:     nd.Properties["key"],
-						Comment: nd.Properties["comment"],
-					})
-				}
-				already := false
-				for _, ti := range tables {
-					if ti.Table == newTbl {
-						already = true
-						break
+			pendingLikes := orphanLikes
+			for progressed := true; progressed && len(pendingLikes) > 0; {
+				progressed = false
+				var remaining [][2]string
+				for _, pair := range pendingLikes {
+					newTbl, srcTbl := pair[0], pair[1]
+					if _, exists := hydratedIdx[newTbl]; exists {
+						progressed = true
+						continue
 					}
-				}
-				if !already {
+					var fields []domain.FieldInfo
+					if sIdx, ok := hydratedIdx[srcTbl]; ok && len(tables[sIdx].Fields) > 0 {
+						fields = cloneFieldInfoSlice(tables[sIdx].Fields)
+					} else if srcNodes := nodesByTable[srcTbl]; len(srcNodes) > 0 {
+						sort.Slice(srcNodes, func(i, j int) bool { return srcNodes[i].Id < srcNodes[j].Id })
+						fields = make([]domain.FieldInfo, 0, len(srcNodes))
+						for _, nd := range srcNodes {
+							fields = append(fields, domain.FieldInfo{
+								Field:   nd.DisplayName(),
+								Type:    nd.Properties["type"],
+								Key:     nd.Properties["key"],
+								Comment: nd.Properties["comment"],
+							})
+						}
+					}
+					if len(fields) == 0 {
+						remaining = append(remaining, pair)
+						continue
+					}
 					tables = append(tables, schemaTableInput{Table: newTbl, Fields: fields})
+					hydratedIdx[newTbl] = len(tables) - 1
+					progressed = true
 				}
+				pendingLikes = remaining
 			}
 			ensureHydrated := func(tbl string) (int, bool) {
 				if idx, ok := hydratedIdx[tbl]; ok {
@@ -90,7 +101,11 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 				}
 				sort.Slice(existingNodes, func(i, j int) bool { return existingNodes[i].Id < existingNodes[j].Id })
 				fields := make([]domain.FieldInfo, 0, len(existingNodes))
+				pkC := ""
 				for _, nd := range existingNodes {
+					if nd.Properties["key"] == "PRI" && nd.Properties["pk_constraint"] != "" && pkC == "" {
+						pkC = nd.Properties["pk_constraint"]
+					}
 					fields = append(fields, domain.FieldInfo{
 						Field:   nd.DisplayName(),
 						Type:    nd.Properties["type"],
@@ -99,7 +114,7 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 					})
 				}
 				idx := len(tables)
-				tables = append(tables, schemaTableInput{Table: tbl, Fields: fields})
+				tables = append(tables, schemaTableInput{Table: tbl, Fields: fields, PKConstraint: pkC})
 				hydratedIdx[tbl] = idx
 				return idx, true
 			}
@@ -118,14 +133,21 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 						tables[idx].Fields = mergeModifiedField(tables[idx].Fields, af)
 					}
 				}
-				if len(alterRes.droppedFKConstraints) > 0 {
-					curTbl := alterRes.table
-					if ok {
-						curTbl = tables[idx].Table
+				curTblForPK := alterRes.table
+				var curNodeIDsForPK map[int64]bool
+				dropPKByC := false
+				if ok {
+					curTblForPK = tables[idx].Table
+					curNodeIDsForPK = make(map[int64]bool, len(nodesByTable[curTblForPK]))
+					for _, nd := range nodesByTable[curTblForPK] {
+						curNodeIDsForPK[nd.Id] = true
 					}
+					dropPKByC = shouldDropPKByConstraint(curTblForPK, tables[idx].PKConstraint, tables[idx].Fields, fks, eg.Relations, curNodeIDsForPK, alterRes.droppedConstraints)
+				}
+				if len(alterRes.droppedFKConstraints) > 0 {
 					for _, cName := range alterRes.droppedFKConstraints {
-						fks = filterFKsOnDropConstraint(fks, curTbl, cName)
-						orphanDropFKs = append(orphanDropFKs, droppedFKSpec{table: curTbl, constraint: cName})
+						fks = filterFKsOnDropConstraint(fks, curTblForPK, cName)
+						orphanDropFKs = append(orphanDropFKs, droppedFKSpec{table: curTblForPK, constraint: cName})
 					}
 				}
 				if !ok {
@@ -202,13 +224,18 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 					nodesByTable[curTbl] = kept
 					mutatedGraph = true
 				}
+				curTbl := tables[idx].Table
+				effectiveDropPK := alterRes.dropPK || dropPKByC
 				oldPKCount := 0
-				if alterRes.dropPK {
+				if effectiveDropPK {
 					oldPKCount = clearPrimaryKeys(tables[idx].Fields)
+					tables[idx].PKConstraint = ""
 				}
 				applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
-				if alterRes.dropPK {
-					curTbl := tables[idx].Table
+				if alterRes.pkConstraint != "" && len(alterRes.pkCols) > 0 {
+					tables[idx].PKConstraint = alterRes.pkConstraint
+				}
+				if effectiveDropPK {
 					newPKCount := 0
 					fieldKeyMap := make(map[string]string, len(tables[idx].Fields))
 					for _, f := range tables[idx].Fields {
@@ -237,13 +264,18 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 							props[k] = v
 						}
 						props["key"] = newKey
+						_, hadPKC := props["pk_constraint"]
+						if hadPKC {
+							delete(props, "pk_constraint")
+						}
 						if _, err := graphStore.SetNode(ctx, &domain.Node{
-							Id:         nd.Id,
-							Label:      curTbl,
-							Name:       col,
-							IsUnique:   isUni,
-							Degree:     deg,
-							Properties: props,
+							Id:                nd.Id,
+							Label:             curTbl,
+							Name:              col,
+							IsUnique:          isUni,
+							Degree:            deg,
+							Properties:        props,
+							ReplaceProperties: hadPKC,
 						}); err != nil {
 							return nil, fmt.Errorf("update PK state on %s.%s: %w", curTbl, col, err)
 						}
@@ -398,6 +430,7 @@ func materializeOrphanAddedTables(tables []schemaTableInput, fks []domain.Foreig
 				tables[idx].Fields = mergeModifiedField(tables[idx].Fields, af)
 			}
 		}
+		dropPKByC := exists && shouldDropPKByConstraint(tables[idx].Table, tables[idx].PKConstraint, tables[idx].Fields, fks, nil, nil, alterRes.droppedConstraints)
 		if len(alterRes.droppedFKConstraints) > 0 {
 			curTbl := alterRes.table
 			if exists {
@@ -426,10 +459,14 @@ func materializeOrphanAddedTables(tables []schemaTableInput, fks []domain.Foreig
 				fks = filterFKsOnDropColumn(fks, tables[idx].Table, dc)
 			}
 		}
-		if alterRes.dropPK {
+		if alterRes.dropPK || dropPKByC {
 			clearPrimaryKeys(tables[idx].Fields)
+			tables[idx].PKConstraint = ""
 		}
 		applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
+		if alterRes.pkConstraint != "" && len(alterRes.pkCols) > 0 {
+			tables[idx].PKConstraint = alterRes.pkConstraint
+		}
 		if alterRes.newTableName != "" && alterRes.newTableName != tables[idx].Table {
 			oldT := tables[idx].Table
 			newT := alterRes.newTableName
@@ -668,16 +705,21 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 				fks = filterFKsOnDropColumn(fks, tables[idx].Table, dc)
 			}
 		}
+		dropPKByC := shouldDropPKByConstraint(tables[idx].Table, tables[idx].PKConstraint, tables[idx].Fields, fks, nil, nil, alterRes.droppedConstraints)
 		if len(alterRes.droppedFKConstraints) > 0 {
 			for _, cName := range alterRes.droppedFKConstraints {
 				fks = filterFKsOnDropConstraint(fks, tables[idx].Table, cName)
 				orphanDropFKs = append(orphanDropFKs, droppedFKSpec{table: tables[idx].Table, constraint: cName})
 			}
 		}
-		if alterRes.dropPK {
+		if alterRes.dropPK || dropPKByC {
 			clearPrimaryKeys(tables[idx].Fields)
+			tables[idx].PKConstraint = ""
 		}
 		applyTableFieldKeys(tables[idx].Fields, alterRes.pkCols, alterRes.uniqueCols, alterRes.mulCols)
+		if alterRes.pkConstraint != "" && len(alterRes.pkCols) > 0 {
+			tables[idx].PKConstraint = alterRes.pkConstraint
+		}
 		if alterRes.newTableName != "" && alterRes.newTableName != tables[idx].Table {
 			oldT := tables[idx].Table
 			newT := alterRes.newTableName
@@ -819,6 +861,34 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 		}
 	}
 
+	// Resolve deferred CREATE TABLE ... LIKE statements before deferred ALTER/INDEX/COMMENT
+	// so forward-referenced LIKE tables receive subsequent edits in the same batch.
+	for progressed := true; progressed && len(deferredLikes) > 0; {
+		progressed = false
+		var remaining [][2]string
+		for _, pair := range deferredLikes {
+			newTbl, srcTbl := pair[0], pair[1]
+			if tableSeen[newTbl] {
+				progressed = true
+				continue
+			}
+			srcTarget := resolveTable(srcTbl)
+			if sIdx, ok := tableIdxByName[srcTarget]; ok && len(tables[sIdx].Fields) > 0 {
+				tableSeen[newTbl] = true
+				tableIdxByName[newTbl] = len(tables)
+				tables = append(tables, schemaTableInput{
+					Table:  newTbl,
+					Fields: cloneFieldInfoSlice(tables[sIdx].Fields),
+				})
+				progressed = true
+			} else {
+				remaining = append(remaining, [2]string{newTbl, srcTarget})
+			}
+		}
+		deferredLikes = remaining
+	}
+	orphanLikes = append(orphanLikes, deferredLikes...)
+
 	// Retry deferred ALTER / INDEX / COMMENT statements without allowCreate so ImportDDLWithStore
 	// can hydrate existing tables from graphStore before creating new ones.
 	for _, alterRes := range deferredAlters {
@@ -866,25 +936,6 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 			}
 		} else {
 			orphanComments = append(orphanComments, resolvedCmt)
-		}
-	}
-
-	// Retry deferred CREATE TABLE ... LIKE statements
-	for _, pair := range deferredLikes {
-		newTbl, srcTbl := pair[0], pair[1]
-		if tableSeen[newTbl] {
-			continue
-		}
-		srcTarget := resolveTable(srcTbl)
-		if sIdx, ok := tableIdxByName[srcTarget]; ok && len(tables[sIdx].Fields) > 0 {
-			tableSeen[newTbl] = true
-			tableIdxByName[newTbl] = len(tables)
-			tables = append(tables, schemaTableInput{
-				Table:  newTbl,
-				Fields: cloneFieldInfoSlice(tables[sIdx].Fields),
-			})
-		} else {
-			orphanLikes = append(orphanLikes, [2]string{newTbl, srcTarget})
 		}
 	}
 
@@ -1238,6 +1289,7 @@ func parseCreateTableStatement(stmt string) (schemaTableInput, []domain.ForeignK
 	var fields []domain.FieldInfo
 	fieldIdx := make(map[string]int)
 	pkSet := make(map[string]bool)
+	pkConstraint := ""
 	uniqueSet := make(map[string]bool)
 	mulSet := make(map[string]bool)
 	var fks []domain.ForeignKeyInfo
@@ -1265,6 +1317,9 @@ func parseCreateTableStatement(stmt string) (schemaTableInput, []domain.ForeignK
 
 		switch {
 		case upper1 == "PRIMARY" && upper2 == "KEY":
+			if constraintName != "" {
+				pkConstraint = constraintName
+			}
 			cols := extractFirstParenIdentList(work)
 			for _, col := range cols {
 				pkSet[col] = true
@@ -1314,10 +1369,13 @@ func parseCreateTableStatement(stmt string) (schemaTableInput, []domain.ForeignK
 		}
 
 		rest := strings.TrimSpace(clause[restStart:])
-		fi, inlinePK, inlineUni, inlineFK := parseColumnDefinition(tableName, colName, rest)
+		fi, inlinePK, inlineUni, inlinePKC, inlineFK := parseColumnDefinition(tableName, colName, rest)
 		if inlinePK {
 			pkSet[colName] = true
 			fi.Null = "NO"
+			if inlinePKC != "" {
+				pkConstraint = inlinePKC
+			}
 		}
 		if inlineUni {
 			uniqueSet[colName] = true
@@ -1336,7 +1394,7 @@ func parseCreateTableStatement(stmt string) (schemaTableInput, []domain.ForeignK
 
 	applyTableKeySets(fields, pkSet, uniqueSet, mulSet)
 
-	return schemaTableInput{Table: tableName, Fields: fields}, fks, true, nil
+	return schemaTableInput{Table: tableName, Fields: fields, PKConstraint: pkConstraint}, fks, true, nil
 }
 
 func clearPrimaryKeys(fields []domain.FieldInfo) int {
@@ -1467,6 +1525,7 @@ type alterTableResult struct {
 	newTableName         string
 	fks                  []domain.ForeignKeyInfo
 	pkCols               []string
+	pkConstraint         string
 	uniqueCols           []string
 	mulCols              []string
 	addedFields          []domain.FieldInfo
@@ -1474,9 +1533,63 @@ type alterTableResult struct {
 	renamedFields        []renamedFieldSpec
 	droppedCols          []string
 	droppedFKConstraints []string
+	droppedConstraints   []string
 	defaultClearedCols   []string
 	dropPK               bool
 	noOpDDL              bool
+}
+
+func shouldDropPKByConstraint(
+	curTable, curPKConstraint string,
+	fields []domain.FieldInfo,
+	fks []domain.ForeignKeyInfo,
+	egRels []domain.Relation,
+	tableNodeIDs map[int64]bool,
+	droppedConstraints []string,
+) bool {
+	if len(droppedConstraints) == 0 {
+		return false
+	}
+	hasPK := false
+	for _, f := range fields {
+		if f.Key == "PRI" {
+			hasPK = true
+			break
+		}
+	}
+	if !hasPK {
+		return false
+	}
+	for _, cName := range droppedConstraints {
+		isFK := false
+		for _, fk := range fks {
+			if fk.TableName == curTable && fk.ConstraintName == cName {
+				isFK = true
+				break
+			}
+		}
+		if !isFK {
+			for _, r := range egRels {
+				if r.Type != "FK" || r.Properties["constraint"] != cName {
+					continue
+				}
+				fromMatch := r.FromNode != nil && (r.FromNode.Label == curTable || tableNodeIDs[r.FromNode.Id])
+				toMatch := r.ToNode != nil && (r.ToNode.Label == curTable || tableNodeIDs[r.ToNode.Id])
+				if fromMatch || toMatch {
+					isFK = true
+					break
+				}
+			}
+		}
+		if isFK {
+			continue
+		}
+		if (curPKConstraint != "" && cName == curPKConstraint) ||
+			(curPKConstraint == "" && strings.EqualFold(cName, curTable+"_pkey")) {
+			return true
+		}
+	}
+	return false
 }
 
 func clearFieldDefaults(fields []domain.FieldInfo, cols []string) {
@@ -1705,21 +1818,21 @@ func applyRenamedField(fields []domain.FieldInfo, rf renamedFieldSpec) []domain.
 	return mergeModifiedField(fields, rf.field)
 }
 
-func parseAlterAddedColumn(tableName, clause string) (fi domain.FieldInfo, isPK, isUni bool, fk *domain.ForeignKeyInfo, ok bool) {
+func parseAlterAddedColumn(tableName, clause string) (fi domain.FieldInfo, isPK, isUni bool, pkConstraint string, fk *domain.ForeignKeyInfo, ok bool) {
 	colTok, restStart := readWordOrQuoted(clause, 0)
 	colName := unquoteIdent(colTok)
 	if colName == "" || myUtils.ValidateIdentifier(colName) != nil {
-		return domain.FieldInfo{}, false, false, nil, false
+		return domain.FieldInfo{}, false, false, "", nil, false
 	}
 	rest := strings.TrimSpace(clause[restStart:])
 	if rest == "" {
-		return domain.FieldInfo{}, false, false, nil, false
+		return domain.FieldInfo{}, false, false, "", nil, false
 	}
-	fi, isPK, isUni, fk = parseColumnDefinition(tableName, colName, rest)
+	fi, isPK, isUni, pkConstraint, fk = parseColumnDefinition(tableName, colName, rest)
 	if fi.Type == "" {
-		return domain.FieldInfo{}, false, false, nil, false
+		return domain.FieldInfo{}, false, false, "", nil, false
 	}
-	return fi, isPK, isUni, fk, true
+	return fi, isPK, isUni, pkConstraint, fk, true
 }
 
 type createIndexResult struct {
@@ -1859,12 +1972,15 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 			if !strings.HasPrefix(cw, `"`) && !strings.HasPrefix(cw, "`") && strings.EqualFold(cw, "COLUMN") {
 				colWork = strings.TrimSpace(colWork[cp:])
 			}
-			fi, isPK, isUni, fk, okCol := parseAlterAddedColumn(tableName, colWork)
+			fi, isPK, isUni, pkC, fk, okCol := parseAlterAddedColumn(tableName, colWork)
 			if okCol {
 				if isPK {
 					fi.Key = "PRI"
 					fi.Null = "NO"
 					out.pkCols = append(out.pkCols, fi.Field)
+					if pkC != "" {
+						out.pkConstraint = pkC
+					}
 				} else if isUni {
 					fi.Key = "UNI"
 					out.uniqueCols = append(out.uniqueCols, fi.Field)
@@ -1886,12 +2002,15 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 			oldTok, afterOld := readWordOrQuoted(colWork, 0)
 			oldName := unquoteIdent(oldTok)
 			if oldName != "" && myUtils.ValidateIdentifier(oldName) == nil {
-				fi, isPK, isUni, fk, okCol := parseAlterAddedColumn(tableName, strings.TrimSpace(colWork[afterOld:]))
+				fi, isPK, isUni, pkC, fk, okCol := parseAlterAddedColumn(tableName, strings.TrimSpace(colWork[afterOld:]))
 				if okCol {
 					if isPK {
 						fi.Key = "PRI"
 						fi.Null = "NO"
 						out.pkCols = append(out.pkCols, fi.Field)
+						if pkC != "" {
+							out.pkConstraint = pkC
+						}
 					} else if isUni {
 						fi.Key = "UNI"
 						out.uniqueCols = append(out.uniqueCols, fi.Field)
@@ -1932,7 +2051,7 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 							if strings.EqualFold(defExpr, "NULL") {
 								out.defaultClearedCols = append(out.defaultClearedCols, colName)
 							} else {
-								parsed, _, _, _ := parseColumnDefinition(tableName, colName, "TEXT DEFAULT "+defExpr)
+								parsed, _, _, _, _ := parseColumnDefinition(tableName, colName, "TEXT DEFAULT "+defExpr)
 								if parsed.Default == "" {
 									out.defaultClearedCols = append(out.defaultClearedCols, colName)
 								} else {
@@ -1952,14 +2071,14 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 				} else if strings.EqualFold(wNext, "ADD") {
 					w2, _ := readWordOrQuoted(tail, npNext)
 					if strings.EqualFold(w2, "GENERATED") {
-						parsed, _, _, _ := parseColumnDefinition(tableName, colName, "BIGINT "+strings.TrimSpace(tail[npNext:]))
+						parsed, _, _, _, _ := parseColumnDefinition(tableName, colName, "BIGINT "+strings.TrimSpace(tail[npNext:]))
 						if parsed.Extra != "" {
 							out.modifiedFields = append(out.modifiedFields, domain.FieldInfo{Field: colName, Extra: parsed.Extra})
 						}
 					}
 				}
 				if typeRest != "" {
-					fi, _, _, _ := parseColumnDefinition(tableName, colName, typeRest)
+					fi, _, _, _, _ := parseColumnDefinition(tableName, colName, typeRest)
 					fi.Null = ""
 					if fi.Type != "" {
 						out.modifiedFields = append(out.modifiedFields, fi)
@@ -2030,6 +2149,7 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 				cName := unquoteIdent(cTok)
 				if cName != "" && myUtils.ValidateIdentifier(cName) == nil {
 					out.droppedFKConstraints = append(out.droppedFKConstraints, cName)
+					out.droppedConstraints = append(out.droppedConstraints, cName)
 				}
 				continue
 			}
@@ -2096,6 +2216,9 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 			out.mulCols = append(out.mulCols, localCols...)
 
 		case upper1 == "PRIMARY" && upper2 == "KEY":
+			if constraintName != "" {
+				out.pkConstraint = constraintName
+			}
 			cols := extractFirstParenIdentList(rem)
 			out.pkCols = append(out.pkCols, cols...)
 
@@ -2134,13 +2257,16 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 				colClauses = []string{colWork}
 			}
 			for _, cc := range colClauses {
-				fi, isPK, isUni, fk, okCol := parseAlterAddedColumn(tableName, strings.TrimSpace(cc))
+				fi, isPK, isUni, pkC, fk, okCol := parseAlterAddedColumn(tableName, strings.TrimSpace(cc))
 				if !okCol {
 					continue
 				}
 				out.addedFields = append(out.addedFields, fi)
 				if isPK {
 					out.pkCols = append(out.pkCols, fi.Field)
+					if pkC != "" {
+						out.pkConstraint = pkC
+					}
 				}
 				if isUni {
 					out.uniqueCols = append(out.uniqueCols, fi.Field)
@@ -2262,7 +2388,7 @@ func readSchemaTableFromTokens(tokens []sqlTok, startIdx int) (string, int) {
 	return cleanTableIdent(raw), next
 }
 
-func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo, isPK, isUni bool, fk *domain.ForeignKeyInfo) {
+func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo, isPK, isUni bool, pkConstraint string, fk *domain.ForeignKeyInfo) {
 	fi = domain.FieldInfo{
 		Field: colName,
 		Null:  "YES",
@@ -2270,7 +2396,7 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 
 	tokens := tokenizeOutsideQuotes(rest)
 	if len(tokens) == 0 {
-		return fi, false, false, nil
+		return fi, false, false, "", nil
 	}
 
 	typeStopWords := map[string]bool{
@@ -2321,9 +2447,11 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 			inlineConstraintName = ""
 			fi.Null = "YES"
 		case "PRIMARY":
+			pkC := inlineConstraintName
 			inlineConstraintName = ""
 			if i+1 < len(tokens) && strings.ToUpper(tokens[i+1].raw) == "KEY" {
 				isPK = true
+				pkConstraint = pkC
 				i += 2
 				continue
 			}
@@ -2422,7 +2550,7 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 		}
 		i++
 	}
-	return fi, isPK, isUni, fk
+	return fi, isPK, isUni, pkConstraint, fk
 }
 
 type sqlTok struct {

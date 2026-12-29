@@ -23,6 +23,12 @@ type Node struct {
 	Degree            int               `json:"degree,omitempty"`
 	Properties        map[string]string `json:"properties"`
 	ReplaceProperties bool              `json:"replace_properties,omitempty"`
+	uniqueOmitted     bool
+}
+
+// UniqueOmitted reports whether "unique" was omitted from JSON unmarshaling.
+func (n *Node) UniqueOmitted() bool {
+	return n != nil && n.uniqueOmitted
 }
 
 // NewNode constructs a Node with default Id=-1 and initialized Properties map.
@@ -103,11 +109,12 @@ func (n *Node) HasSelector() bool {
 		len(n.Properties) > 0
 }
 
-// UnmarshalJSON ensures omitted "id" defaults to -1 while explicit "id": 0 is preserved.
+// UnmarshalJSON ensures omitted "id" defaults to -1 while explicit "id": 0 is preserved,
+// and tracks whether "unique" was explicitly supplied.
 func (n *Node) UnmarshalJSON(data []byte) error {
 	type nodeJSON struct {
 		Id                *int64            `json:"id"`
-		IsUnique          bool              `json:"unique"`
+		IsUnique          *bool             `json:"unique"`
 		Label             string            `json:"label"`
 		Name              string            `json:"name"`
 		Degree            int               `json:"degree"`
@@ -123,7 +130,13 @@ func (n *Node) UnmarshalJSON(data []byte) error {
 	} else {
 		n.Id = -1
 	}
-	n.IsUnique = aux.IsUnique
+	if aux.IsUnique != nil {
+		n.IsUnique = *aux.IsUnique
+		n.uniqueOmitted = false
+	} else {
+		n.IsUnique = false
+		n.uniqueOmitted = true
+	}
 	n.Label = aux.Label
 	n.Name = aux.Name
 	n.Degree = aux.Degree
@@ -146,6 +159,28 @@ type Relation struct {
 	Type              string            `json:"type"`
 	Properties        map[string]string `json:"properties"`
 	ReplaceProperties bool              `json:"replace_properties,omitempty"`
+	toUniqueOmitted   bool
+	toUniqueExplicit  bool
+}
+
+// ToUniqueOmitted reports whether "to_node_is_unique" was omitted from JSON unmarshaling.
+func (r *Relation) ToUniqueOmitted() bool {
+	return r != nil && r.toUniqueOmitted
+}
+
+// HasExplicitToUnique reports whether "to_node_is_unique" was explicitly set via JSON or SetExplicitToUnique.
+func (r *Relation) HasExplicitToUnique() bool {
+	return r != nil && r.toUniqueExplicit
+}
+
+// SetExplicitToUnique marks ToNodeIsUnique as explicitly specified (honoring false even if ToNode is unique).
+func (r *Relation) SetExplicitToUnique(v bool) {
+	if r == nil {
+		return
+	}
+	r.ToNodeIsUnique = v
+	r.toUniqueExplicit = true
+	r.toUniqueOmitted = false
 }
 
 // NewRelation constructs a Relation with default Id=-1 and initialized Properties map.
@@ -169,13 +204,14 @@ func (r *Relation) HasSelector() bool {
 		(r.ToNode != nil && r.ToNode.HasSelector())
 }
 
-// UnmarshalJSON ensures omitted "id" defaults to -1 while explicit "id": 0 is preserved.
+// UnmarshalJSON ensures omitted "id" defaults to -1 while explicit "id": 0 is preserved,
+// and tracks whether "to_node_is_unique" was explicitly supplied.
 func (r *Relation) UnmarshalJSON(data []byte) error {
 	type relationJSON struct {
 		FromNode          *Node             `json:"from_node"`
 		ToNode            *Node             `json:"to_node"`
 		Id                *int64            `json:"id"`
-		ToNodeIsUnique    bool              `json:"to_node_is_unique"`
+		ToNodeIsUnique    *bool             `json:"to_node_is_unique"`
 		Type              string            `json:"type"`
 		Properties        map[string]string `json:"properties"`
 		ReplaceProperties bool              `json:"replace_properties"`
@@ -191,7 +227,15 @@ func (r *Relation) UnmarshalJSON(data []byte) error {
 	} else {
 		r.Id = -1
 	}
-	r.ToNodeIsUnique = aux.ToNodeIsUnique
+	if aux.ToNodeIsUnique != nil {
+		r.ToNodeIsUnique = *aux.ToNodeIsUnique
+		r.toUniqueExplicit = true
+		r.toUniqueOmitted = false
+	} else {
+		r.ToNodeIsUnique = false
+		r.toUniqueExplicit = false
+		r.toUniqueOmitted = true
+	}
 	r.Type = aux.Type
 	r.ReplaceProperties = aux.ReplaceProperties
 	if aux.Properties != nil {
