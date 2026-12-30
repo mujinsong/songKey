@@ -83,6 +83,10 @@ func (h *Handler) ChangeRdsDb(ctx context.Context, c *app.RequestContext) {
 }
 
 func (h *Handler) SyncRdsToGraph(ctx context.Context, c *app.RequestContext) {
+	if h.RDS == nil {
+		respondErr(c, consts.StatusServiceUnavailable, constants.ERROR_DATABASE, "rds store is not initialized")
+		return
+	}
 	req := &domain.SyncRDSRequest{}
 	if body, _ := c.Body(); hasJSONBody(body) {
 		if err := c.BindJSON(req); err != nil {

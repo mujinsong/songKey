@@ -866,3 +866,46 @@ func TestMCPCreateRelationHonorsExplicitToNodeIsUniqueFalse(t *testing.T) {
 		t.Fatalf("expected to_node_is_unique=false honored against unique target users.id, got %+v", out.Relations)
 	}
 }
+
+func TestMCPMatchExplicitFalseUniqueFilters(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	// 1. Match non-unique columns on users (email, status); exclude id and username
+	nResp, _, _ := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":96,"method":"tools/call","params":{"name":"songkey_manage_node","arguments":{"action":"match","label":"users","unique":false}}}`)
+	var nTool CallToolResult
+	if nResp.Error != nil || json.Unmarshal(nResp.Result, &nTool) != nil || nTool.IsError {
+		t.Fatalf("match non-unique users nodes failed: %+v %+v", nResp, nTool)
+	}
+	var nRes domain.Result
+	if err := json.Unmarshal([]byte(nTool.Content[0].Text), &nRes); err != nil {
+		t.Fatalf("unmarshal node match result: %v", err)
+	}
+	if len(nRes.Nodes) != 2 {
+		t.Fatalf("expected 2 non-unique users nodes (email, status), got %d: %+v", len(nRes.Nodes), nRes.Nodes)
+	}
+	for _, nd := range nRes.Nodes {
+		if nd.IsUnique {
+			t.Fatalf("expected only unique=false nodes, got %+v", nd)
+		}
+	}
+
+	// 2. Match FK relations with to_node_is_unique=false
+	rResp, _, _ := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":97,"method":"tools/call","params":{"name":"songkey_manage_relation","arguments":{"action":"match","type":"FK","to_node_is_unique":false}}}`)
+	var rTool CallToolResult
+	if rResp.Error != nil || json.Unmarshal(rResp.Result, &rTool) != nil || rTool.IsError {
+		t.Fatalf("match to_node_is_unique=false FK relations failed: %+v %+v", rResp, rTool)
+	}
+	var rRes domain.Result
+	if err := json.Unmarshal([]byte(rTool.Content[0].Text), &rRes); err != nil {
+		t.Fatalf("unmarshal relation match result: %v", err)
+	}
+	if len(rRes.Relations) == 0 {
+		t.Fatalf("expected non-empty to_node_is_unique=false FK relations")
+	}
+	for _, rel := range rRes.Relations {
+		if rel.ToNodeIsUnique {
+			t.Fatalf("expected only to_node_is_unique=false relations, got %+v", rel)
+		}
+	}
+}

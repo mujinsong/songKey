@@ -767,7 +767,7 @@ func buildNodeFilter(idPtr *int64, label, name string, uniquePtr *bool, degreePt
 	nd.Label = label
 	nd.Name = name
 	if uniquePtr != nil {
-		nd.IsUnique = *uniquePtr
+		nd.SetExplicitUnique(*uniquePtr)
 	}
 	if degreePtr != nil {
 		nd.Degree = *degreePtr
@@ -787,7 +787,7 @@ func buildRelationFilter(idPtr, fromIDPtr, toIDPtr *int64, fromField, toField, r
 	}
 	rel.Type = strings.TrimSpace(relType)
 	if toUniquePtr != nil {
-		rel.ToNodeIsUnique = *toUniquePtr
+		rel.SetFilterToUnique(*toUniquePtr)
 	}
 	rel.Properties = copyStringMap(props)
 

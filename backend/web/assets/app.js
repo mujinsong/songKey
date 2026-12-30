@@ -343,6 +343,7 @@
     state.lastQueryResult = null;
     $("sql-output").textContent = "-- 选择起点和终点字段后点击查询";
     $("sql-warnings").innerHTML = "";
+    $("sql-warnings").style.display = "";
     $("btn-show-combined-sql").style.display = "none";
     $("path-count").textContent = "0";
     const list = $("path-list");
@@ -360,6 +361,7 @@
 
     const warnEl = $("sql-warnings");
     warnEl.innerHTML = "";
+    warnEl.style.display = "";
     for (const w of sqlObj.warnings || []) {
       const div = document.createElement("div");
       div.textContent = "⚠ " + w;
@@ -397,6 +399,7 @@
           card.classList.remove("active");
           $("btn-show-combined-sql").style.display = "none";
           $("sql-output").textContent = sqlObj.sql || "-- 未能生成 SQL（当前起点无法满足路径入度要求）";
+          $("sql-warnings").style.display = "";
           syncHighlights();
           return;
         }
@@ -405,9 +408,11 @@
         if (p.sql) {
           $("sql-output").textContent = p.sql;
           $("btn-show-combined-sql").style.display = "inline-block";
+          $("sql-warnings").style.display = "none";
         } else {
           $("sql-output").textContent = sqlObj.sql || "-- 未能生成 SQL（当前起点无法满足路径入度要求）";
           $("btn-show-combined-sql").style.display = "none";
+          $("sql-warnings").style.display = "";
         }
         syncHighlights(p);
       };
@@ -552,6 +557,7 @@
     if (state.lastQueryResult && state.lastQueryResult.sql && combinedBtn.style.display !== "none") {
       $("sql-output").textContent = state.lastQueryResult.sql.sql || "-- 未能生成 SQL";
     }
+    $("sql-warnings").style.display = "";
     combinedBtn.style.display = "none";
     const impactBox = $("impact-summary-box");
     if (impactBox) {
@@ -654,6 +660,7 @@
     $("btn-show-combined-sql").onclick = () => {
       document.querySelectorAll(".path-card").forEach((c) => c.classList.remove("active"));
       $("btn-show-combined-sql").style.display = "none";
+      $("sql-warnings").style.display = "";
       if (state.lastQueryResult && state.lastQueryResult.sql) {
         $("sql-output").textContent = state.lastQueryResult.sql.sql || "-- 未能生成 SQL";
       }

@@ -135,6 +135,10 @@ func (cypher *CypherStruct) SetNode(name string, node *domain.Node, mp map[strin
 	if node == nil {
 		return cypher
 	}
+	if node.Degree < 0 {
+		cypher.setErr(fmt.Errorf("node degree must be >= 1 (got %d)", node.Degree))
+		return cypher
+	}
 	node.Normalize()
 	conjunction := ","
 
@@ -245,15 +249,19 @@ func (cypher *CypherStruct) WhereRelation(name string, relation *domain.Relation
 		cypher.WhereCypher.WriteString(fmt.Sprintf(" type(%s)=%s", name, p))
 		cypher.whereHasCond = true
 	}
-	if relation.ToNodeIsUnique && (mp["unique"] || mp["all"]) {
+	if (relation.ToNodeIsUnique || relation.HasFilterToUnique()) && (mp["unique"] || mp["all"]) {
 		cypher.tryAddWhereConjunction(conjunction)
-		p := cypher.addParam(true)
-		cypher.WhereCypher.WriteString(fmt.Sprintf(" %s.unique=%s", name, p))
+		p := cypher.addParam(relation.ToNodeIsUnique)
+		if relation.ToNodeIsUnique {
+			cypher.WhereCypher.WriteString(fmt.Sprintf(" %s.unique=%s", name, p))
+		} else {
+			cypher.WhereCypher.WriteString(fmt.Sprintf(" COALESCE(%s.unique, false)=%s", name, p))
+		}
 		cypher.whereHasCond = true
 	} else if !relation.ToNodeIsUnique && mp["unique"] && !mp["all"] {
 		cypher.tryAddWhereConjunction(conjunction)
 		p := cypher.addParam(false)
-		cypher.WhereCypher.WriteString(fmt.Sprintf(" %s.unique=%s", name, p))
+		cypher.WhereCypher.WriteString(fmt.Sprintf(" COALESCE(%s.unique, false)=%s", name, p))
 		cypher.whereHasCond = true
 	}
 	if relation.Id >= 0 && (mp["id"] || mp["all"]) {
@@ -285,6 +293,10 @@ func (cypher *CypherStruct) WhereNode(name string, node *domain.Node, conjunctio
 	if node == nil {
 		return cypher
 	}
+	if node.Degree < 0 {
+		cypher.setErr(fmt.Errorf("node degree must be >= 1 (got %d)", node.Degree))
+		return cypher
+	}
 	node.Normalize()
 
 	if len(node.Label) > 0 && (element["label"] || element["all"]) {
@@ -297,15 +309,19 @@ func (cypher *CypherStruct) WhereNode(name string, node *domain.Node, conjunctio
 		cypher.WhereCypher.WriteString(fmt.Sprintf(" %s IN labels(%s)", p, name))
 		cypher.whereHasCond = true
 	}
-	if node.IsUnique && (element["unique"] || element["all"]) {
+	if (node.IsUnique || node.HasExplicitUnique()) && (element["unique"] || element["all"]) {
 		cypher.tryAddWhereConjunction(conjunction)
-		p := cypher.addParam(true)
-		cypher.WhereCypher.WriteString(fmt.Sprintf(" %s.unique=%s", name, p))
+		p := cypher.addParam(node.IsUnique)
+		if node.IsUnique {
+			cypher.WhereCypher.WriteString(fmt.Sprintf(" %s.unique=%s", name, p))
+		} else {
+			cypher.WhereCypher.WriteString(fmt.Sprintf(" COALESCE(%s.unique, false)=%s", name, p))
+		}
 		cypher.whereHasCond = true
 	} else if !node.IsUnique && element["unique"] && !element["all"] {
 		cypher.tryAddWhereConjunction(conjunction)
 		p := cypher.addParam(false)
-		cypher.WhereCypher.WriteString(fmt.Sprintf(" %s.unique=%s", name, p))
+		cypher.WhereCypher.WriteString(fmt.Sprintf(" COALESCE(%s.unique, false)=%s", name, p))
 		cypher.whereHasCond = true
 	}
 	if node.Id >= 0 && (element["id"] || element["all"]) {

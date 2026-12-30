@@ -1582,3 +1582,111 @@ ALTER TABLE widgets ADD PRIMARY KEY (code);`,
 		t.Fatalf("expected new SAME_TABLE edge widgets.code->widgets.label, got %+v", freshW.Relations)
 	}
 }
+
+func TestDDLDollarQuotesPartitionOfIndexesAndOrphanMaterialization(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Dollar-quoted & E'...' literals + PARTITION OF (forward-referenced) + double-paren functional / FULLTEXT indexes
+	ddl := `
+CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+CREATE TABLE events (
+  id BIGINT PRIMARY KEY,
+  email VARCHAR(128) DEFAULT E'none@example.com',
+  body TEXT COMMENT E'line1\nline2'
+);
+COMMENT ON COLUMN events.email IS $$user's primary email$$;
+COMMENT ON COLUMN events.body IS $doc$event body text$doc$;
+CREATE UNIQUE INDEX idx_events_email_lower ON events ((lower(email)));
+CREATE FULLTEXT INDEX ft_events_body ON events (body);
+`
+	tables, _, err := ParseMySQLDDL(ddl)
+	if err != nil {
+		t.Fatalf("ParseMySQLDDL failed: %v", err)
+	}
+	if len(tables) != 1 || tables[0].Table != "events" {
+		t.Fatalf("expected only parent table events (PARTITION OF skipped), got %+v", tables)
+	}
+	fm := make(map[string]domain.FieldInfo)
+	for _, f := range tables[0].Fields {
+		fm[f.Field] = f
+	}
+	if fm["email"].Default != "none@example.com" {
+		t.Fatalf("expected E'...' default unquoted, got %+v", fm["email"])
+	}
+	if fm["email"].Comment != "user's primary email" {
+		t.Fatalf("expected $$...$$ comment unquoted, got %+v", fm["email"])
+	}
+	if fm["body"].Comment != "event body text" {
+		t.Fatalf("expected $doc$...$doc$ comment unquoted, got %+v", fm["body"])
+	}
+	if fm["email"].Key != "" {
+		t.Fatalf("expected double-paren functional index not to mark email UNI/MUL, got %+v", fm["email"])
+	}
+	for _, f := range tables[0].Fields {
+		if f.Field == "(" {
+			t.Fatalf("functional index leaked '(' as column name")
+		}
+	}
+
+	// 2. Two-stage incremental PARTITION OF + standalone functional/FULLTEXT indexes succeed
+	store := memory.NewEmptyMemoryStore()
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `CREATE TABLE logs (id BIGINT PRIMARY KEY, payload TEXT);`,
+	}); err != nil {
+		t.Fatalf("stage 1 logs failed: %v", err)
+	}
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `CREATE TABLE logs_2026 PARTITION OF public.logs FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');`,
+	}); err != nil {
+		t.Fatalf("stage 2 PARTITION OF failed: %v", err)
+	}
+	logs2026Graph, err := GetGraphFilteredWithStore(ctx, store, "logs_2026")
+	if err != nil || len(logs2026Graph.Nodes) != 0 {
+		t.Fatalf("expected PARTITION OF logs_2026 skipped without adding nodes, got %+v (err=%v)", logs2026Graph, err)
+	}
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `CREATE UNIQUE INDEX idx_logs_expr ON logs ((lower(payload)));`,
+	}); err != nil {
+		t.Fatalf("standalone functional index should succeed as no-op recognized DDL, got %v", err)
+	}
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `CREATE FULLTEXT INDEX ft_logs_payload ON logs (payload);`,
+	}); err != nil {
+		t.Fatalf("standalone FULLTEXT index should succeed as no-op recognized DDL, got %v", err)
+	}
+
+	// 3. orphanIndexes + orphanComments applied to ALTER TABLE ADD COLUMN materialized tables (both ParseMySQLDDL and ClearExisting)
+	orphanDDL := `
+ALTER TABLE ghost_tbl ADD COLUMN id BIGINT PRIMARY KEY;
+ALTER TABLE ghost_tbl ADD COLUMN code VARCHAR(32);
+CREATE UNIQUE INDEX idx_ghost_code ON ghost_tbl (code);
+COMMENT ON COLUMN ghost_tbl.code IS 'orphan code comment';
+`
+	oTables, _, err := ParseMySQLDDL(orphanDDL)
+	if err != nil {
+		t.Fatalf("ParseMySQLDDL orphan DDL failed: %v", err)
+	}
+	if len(oTables) != 1 {
+		t.Fatalf("expected 1 materialized orphan table, got %+v", oTables)
+	}
+	ofm := make(map[string]domain.FieldInfo)
+	for _, f := range oTables[0].Fields {
+		ofm[f.Field] = f
+	}
+	if ofm["code"].Key != "UNI" || ofm["code"].Comment != "orphan code comment" {
+		t.Fatalf("expected orphan index UNI and comment applied in ParseMySQLDDL, got %+v", ofm["code"])
+	}
+
+	clearStore := memory.NewEmptyMemoryStore()
+	if _, err := ImportDDLWithStore(ctx, clearStore, &domain.ImportDDLRequest{
+		DDL:           orphanDDL,
+		ClearExisting: true,
+	}); err != nil {
+		t.Fatalf("ImportDDLWithStore ClearExisting orphan DDL failed: %v", err)
+	}
+	codeID := findDemoNodeID(t, clearStore, "ghost_tbl", "code")
+	codeRes, _ := clearStore.MatchNode(ctx, &domain.Node{Id: codeID})
+	if len(codeRes.Nodes) != 1 || !codeRes.Nodes[0].IsUnique || codeRes.Nodes[0].Properties["comment"] != "orphan code comment" {
+		t.Fatalf("expected ClearExisting orphan index+comment persisted, got %+v", codeRes.Nodes)
+	}
+}

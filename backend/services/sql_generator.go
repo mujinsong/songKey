@@ -239,7 +239,7 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 		Steps:    make([]string, 0),
 		Tables:   make([]string, 0),
 	}
-	if res == nil || (len(res.Paths) == 0 && len(res.Nodes) == 0) {
+	if res == nil || (len(res.Paths) == 0 && len(res.Nodes) == 0 && len(res.Relations) == 0) {
 		out.Warnings = append(out.Warnings, "未找到满足入度条件的可达路径，无法生成 SQL")
 		return out
 	}
@@ -248,14 +248,29 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 	pathsForSQL := SelectMinimalCoveringPaths(startIDs, res.Paths)
 
 	nodeMap := make(map[int64]domain.Node)
+	directNodes := make([]domain.Node, 0, len(res.Nodes)+2*len(res.Relations))
 	for _, n := range res.Nodes {
 		n.Normalize()
 		nodeMap[n.Id] = n
+		directNodes = append(directNodes, n)
 	}
 	for _, p := range res.Paths {
 		for _, n := range p.Nodes {
 			n.Normalize()
 			nodeMap[n.Id] = n
+		}
+	}
+	for _, rel := range res.Relations {
+		for _, ep := range []*domain.Node{rel.FromNode, rel.ToNode} {
+			if ep == nil || ep.Id < 0 {
+				continue
+			}
+			if _, exists := nodeMap[ep.Id]; !exists {
+				nd := *ep
+				nd.Normalize()
+				nodeMap[nd.Id] = nd
+				directNodes = append(directNodes, nd)
+			}
 		}
 	}
 
@@ -521,7 +536,7 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 			}
 		}
 		drainQueue()
-		for _, n := range res.Nodes {
+		for _, n := range directNodes {
 			if seedNode(n.Id, false) {
 				q = append(q, n.Id)
 				drainQueue()
@@ -536,7 +551,7 @@ func GenerateSQLWithDialect(startIDs, endIDs []int64, res *domain.PathQueryResul
 			startIDSet[sid] = true
 		}
 		bindRoleEndTargets := func(tbl, origKey, newKey string) {
-			for _, n := range res.Nodes {
+			for _, n := range directNodes {
 				if tableOf(n) == tbl && !startIDSet[n.Id] && (len(endSet) == 0 || endSet[n.Id]) {
 					addEndTarget(n, origKey)
 					addEndTarget(n, newKey)
@@ -942,6 +957,9 @@ func buildSelectColumns(
 			colAlias := nd.Label + "_" + col
 			if usedColAliases[colAlias] {
 				colAlias = nd.Label + "_" + alias + "_" + col
+				for suffix := 2; usedColAliases[colAlias]; suffix++ {
+					colAlias = fmt.Sprintf("%s_%s_%s_%d", nd.Label, alias, col, suffix)
+				}
 			}
 			usedColAliases[colAlias] = true
 			expr = fmt.Sprintf("%s AS %s", expr, quote(colAlias))

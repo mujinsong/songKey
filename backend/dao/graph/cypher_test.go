@@ -262,3 +262,47 @@ func TestCypherSetOmitsUniqueWhenUnmarshaledWithoutField(t *testing.T) {
 		t.Fatalf("expected r0.unique param to be bool false, got %+v", paramsRF)
 	}
 }
+
+func TestCypherWhereExplicitFalseUniqueAndNegativeDegreeGuard(t *testing.T) {
+	nd := &domain.Node{Id: -1, Label: "users"}
+	nd.SetExplicitUnique(false)
+	cyN := &CypherStruct{}
+	cyN.MatchNode(nd).WhereAnd("n0", nd, []string{"all"}).ReturnNode()
+	qN, paramsN, err := cyN.Build()
+	if err != nil || !strings.Contains(qN, "COALESCE(n0.unique, false)=") {
+		t.Fatalf("expected COALESCE(n0.unique, false)= in WhereNode, got q=%q err=%v", qN, err)
+	}
+	hasFalse := false
+	for _, v := range paramsN {
+		if b, ok := v.(bool); ok && !b {
+			hasFalse = true
+		}
+	}
+	if !hasFalse {
+		t.Fatalf("expected bool false param in WhereNode, got %+v", paramsN)
+	}
+
+	rel := &domain.Relation{Id: -1, Type: "FK"}
+	rel.SetFilterToUnique(false)
+	cyR := &CypherStruct{}
+	cyR.MatchRelation(rel).WhereAnd("r0", rel, []string{"all"}).ReturnAll()
+	qR, paramsR, err := cyR.Build()
+	if err != nil || !strings.Contains(qR, "COALESCE(r0.unique, false)=") {
+		t.Fatalf("expected COALESCE(r0.unique, false)= in WhereRelation, got q=%q err=%v", qR, err)
+	}
+	hasFalseRel := false
+	for _, v := range paramsR {
+		if b, ok := v.(bool); ok && !b {
+			hasFalseRel = true
+		}
+	}
+	if !hasFalseRel {
+		t.Fatalf("expected bool false param in WhereRelation, got %+v", paramsR)
+	}
+
+	cyNeg := &CypherStruct{}
+	cyNeg.MatchNode(&domain.Node{Id: -1, Label: "users"}).WhereAnd("n0", &domain.Node{Id: -1, Degree: -1}, []string{"all"})
+	if _, _, err := cyNeg.Build(); err == nil || !strings.Contains(err.Error(), "node degree must be >= 1") {
+		t.Fatalf("expected negative degree error in WhereNode, got %v", err)
+	}
+}

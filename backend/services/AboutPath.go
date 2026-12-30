@@ -172,6 +172,9 @@ func QueryPathWithStore(ctx context.Context, store dao.GraphStore, query *domain
 	} else {
 		remaining := limit
 		rawPaths = make([]domain.RawPath, 0, limit)
+		seenRaw := make(map[string]bool, limit)
+		quotas := make([]int, len(startIDs))
+		saturated := make([]bool, len(startIDs))
 		for i, sid := range startIDs {
 			remStarts := len(startIDs) - i
 			quota := 1
@@ -185,11 +188,69 @@ func QueryPathWithStore(ctx context.Context, store dao.GraphStore, query *domain
 			if err != nil {
 				return nil, err
 			}
-			rawPaths = append(rawPaths, part...)
-			if remaining > len(part) {
-				remaining -= len(part)
+			quotas[i] = quota
+			saturated[i] = len(part) == quota && quota < 1000
+			added := 0
+			for _, rp := range part {
+				sig := rawPathSignature(rp)
+				if !seenRaw[sig] {
+					seenRaw[sig] = true
+					rawPaths = append(rawPaths, rp)
+					added++
+				}
+			}
+			if remaining > added {
+				remaining -= added
 			} else {
 				remaining = 0
+			}
+		}
+		for remaining > 0 {
+			satCount := 0
+			for _, sat := range saturated {
+				if sat {
+					satCount++
+				}
+			}
+			if satCount == 0 {
+				break
+			}
+			addedAny := false
+			for i, sid := range startIDs {
+				if !saturated[i] || remaining <= 0 {
+					continue
+				}
+				extra := (remaining + satCount - 1) / satCount
+				satCount--
+				newQuota := quotas[i] + extra
+				if newQuota > 1000 {
+					newQuota = 1000
+				}
+				if newQuota <= quotas[i] {
+					saturated[i] = false
+					continue
+				}
+				part, err := store.QueryRawPaths(ctx, []int64{sid}, endIDs, minHops, maxHops, newQuota)
+				if err != nil {
+					return nil, err
+				}
+				quotas[i] = newQuota
+				saturated[i] = len(part) == newQuota && newQuota < 1000
+				for _, rp := range part {
+					if remaining == 0 {
+						break
+					}
+					sig := rawPathSignature(rp)
+					if !seenRaw[sig] {
+						seenRaw[sig] = true
+						rawPaths = append(rawPaths, rp)
+						remaining--
+						addedAny = true
+					}
+				}
+			}
+			if !addedAny {
+				break
 			}
 		}
 	}
@@ -319,6 +380,19 @@ func QueryPathWithStore(ctx context.Context, store dao.GraphStore, query *domain
 	}
 
 	return filtered, nil
+}
+
+func rawPathSignature(p domain.RawPath) string {
+	var b strings.Builder
+	for _, n := range p.Nodes {
+		b.WriteString(fmt.Sprintf("%d,", n.Id))
+	}
+	b.WriteByte('|')
+	for _, r := range p.Relations {
+		b.WriteString(edgeKey(r))
+		b.WriteByte(',')
+	}
+	return b.String()
 }
 
 func pathSignature(p domain.PathDetail) string {
@@ -559,17 +633,45 @@ func GenerateSQLWithStore(ctx context.Context, store dao.GraphStore, req *domain
 		return nil, fmt.Errorf("provide either start_node/end_node (or start_fields/end_fields) or nodes/relations")
 	}
 
-	startIDs, err := resolveFieldsFromNodesOrStore(ctx, store, req.Nodes, req.StartNode, req.StartFields)
+	combinedNodes := make([]domain.Node, 0, len(req.Nodes)+2*len(req.Relations))
+	seenNodeID := make(map[int64]bool, len(req.Nodes))
+	for _, n := range req.Nodes {
+		if n.Id >= 0 {
+			seenNodeID[n.Id] = true
+		}
+		combinedNodes = append(combinedNodes, n)
+	}
+	addEndpointNode := func(ep *domain.Node) {
+		if ep == nil || ep.Id < 0 || seenNodeID[ep.Id] {
+			return
+		}
+		nd := *ep
+		nd.Normalize()
+		if nd.Label == "" && store != nil {
+			if mRes, mErr := store.MatchNode(ctx, &domain.Node{Id: nd.Id}); mErr == nil && mRes != nil && len(mRes.Nodes) > 0 {
+				nd = mRes.Nodes[0]
+				nd.Normalize()
+			}
+		}
+		seenNodeID[nd.Id] = true
+		combinedNodes = append(combinedNodes, nd)
+	}
+	for _, rel := range req.Relations {
+		addEndpointNode(rel.FromNode)
+		addEndpointNode(rel.ToNode)
+	}
+
+	startIDs, err := resolveFieldsFromNodesOrStore(ctx, store, combinedNodes, req.StartNode, req.StartFields)
 	if err != nil {
 		return nil, err
 	}
-	endIDs, err := resolveFieldsFromNodesOrStore(ctx, store, req.Nodes, req.EndNode, req.EndFields)
+	endIDs, err := resolveFieldsFromNodesOrStore(ctx, store, combinedNodes, req.EndNode, req.EndFields)
 	if err != nil {
 		return nil, err
 	}
 
 	pqr := &domain.PathQueryResult{
-		Nodes:     req.Nodes,
+		Nodes:     combinedNodes,
 		Relations: req.Relations,
 	}
 	return GenerateSQLWithDialect(startIDs, endIDs, pqr, req.JoinType, req.Dialect), nil

@@ -160,7 +160,7 @@ func (h *Handler) MatchNode(ctx context.Context, c *app.RequestContext) {
 	result, err := services.MatchNodeWithStore(ctx, h.Graph, node)
 	if err != nil {
 		log.Println("MatchNode-err:", err)
-		if errors.Is(err, myUtils.ErrInvalidIdentifier) {
+		if errors.Is(err, myUtils.ErrInvalidIdentifier) || strings.Contains(err.Error(), "node degree must be >= 1") {
 			respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
 			return
 		}
@@ -184,7 +184,7 @@ func (h *Handler) DeleteNodes(ctx context.Context, c *app.RequestContext) {
 	result, err := services.DeleteNodesWithStore(ctx, h.Graph, nodes)
 	if err != nil {
 		log.Println("DeleteNodes-err:", err)
-		if errors.Is(err, domain.ErrEmptySelector) || errors.Is(err, myUtils.ErrInvalidIdentifier) {
+		if errors.Is(err, domain.ErrEmptySelector) || errors.Is(err, myUtils.ErrInvalidIdentifier) || strings.Contains(err.Error(), "node degree must be >= 1") {
 			respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
 			return
 		}

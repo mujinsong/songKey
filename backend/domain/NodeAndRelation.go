@@ -22,13 +22,28 @@ type Node struct {
 	Name              string            `json:"name,omitempty"`
 	Degree            int               `json:"degree,omitempty"`
 	Properties        map[string]string `json:"properties"`
-	ReplaceProperties bool              `json:"replace_properties,omitempty"`
-	uniqueOmitted     bool
+	ReplaceProperties    bool              `json:"replace_properties,omitempty"`
+	uniqueOmitted        bool
+	filterUniqueExplicit bool
 }
 
 // UniqueOmitted reports whether "unique" was omitted from JSON unmarshaling.
 func (n *Node) UniqueOmitted() bool {
 	return n != nil && n.uniqueOmitted
+}
+
+// HasExplicitUnique reports whether IsUnique was explicitly set as a match/delete filter.
+func (n *Node) HasExplicitUnique() bool {
+	return n != nil && n.filterUniqueExplicit
+}
+
+// SetExplicitUnique sets IsUnique and marks it as an explicit filter predicate (honoring false).
+func (n *Node) SetExplicitUnique(v bool) {
+	if n == nil {
+		return
+	}
+	n.IsUnique = v
+	n.filterUniqueExplicit = true
 }
 
 // NewNode constructs a Node with default Id=-1 and initialized Properties map.
@@ -105,6 +120,7 @@ func (n *Node) HasSelector() bool {
 		strings.TrimSpace(n.Label) != "" ||
 		strings.TrimSpace(n.Name) != "" ||
 		n.IsUnique ||
+		n.HasExplicitUnique() ||
 		n.Degree > 0 ||
 		len(n.Properties) > 0
 }
@@ -158,9 +174,10 @@ type Relation struct {
 	ToNodeIsUnique    bool              `json:"to_node_is_unique"`
 	Type              string            `json:"type"`
 	Properties        map[string]string `json:"properties"`
-	ReplaceProperties bool              `json:"replace_properties,omitempty"`
-	toUniqueOmitted   bool
-	toUniqueExplicit  bool
+	ReplaceProperties      bool              `json:"replace_properties,omitempty"`
+	toUniqueOmitted        bool
+	toUniqueExplicit       bool
+	filterToUniqueExplicit bool
 }
 
 // ToUniqueOmitted reports whether "to_node_is_unique" was omitted from JSON unmarshaling.
@@ -183,6 +200,20 @@ func (r *Relation) SetExplicitToUnique(v bool) {
 	r.toUniqueOmitted = false
 }
 
+// HasFilterToUnique reports whether ToNodeIsUnique was explicitly set as a match/delete filter.
+func (r *Relation) HasFilterToUnique() bool {
+	return r != nil && r.filterToUniqueExplicit
+}
+
+// SetFilterToUnique sets ToNodeIsUnique and marks it as an explicit filter predicate (honoring false).
+func (r *Relation) SetFilterToUnique(v bool) {
+	if r == nil {
+		return
+	}
+	r.ToNodeIsUnique = v
+	r.filterToUniqueExplicit = true
+}
+
 // NewRelation constructs a Relation with default Id=-1 and initialized Properties map.
 func NewRelation() *Relation {
 	return &Relation{
@@ -199,6 +230,7 @@ func (r *Relation) HasSelector() bool {
 	return r.Id >= 0 ||
 		strings.TrimSpace(r.Type) != "" ||
 		r.ToNodeIsUnique ||
+		r.HasFilterToUnique() ||
 		len(r.Properties) > 0 ||
 		(r.FromNode != nil && r.FromNode.HasSelector()) ||
 		(r.ToNode != nil && r.ToNode.HasSelector())

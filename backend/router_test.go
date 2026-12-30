@@ -662,4 +662,28 @@ func TestClearGraphAndReplaceImportHTTPEndpoints(t *testing.T) {
 	if code != http.StatusOK || srFalse["attach"].(map[string]any)["result"].(map[string]any)["Relations"].([]any)[0].(map[string]any)["to_node_is_unique"] != false {
 		t.Fatalf("expected explicit to_node_is_unique=false in POST /setRelation to set false, got %+v", srFalse)
 	}
+
+	// 6. Negative degree on /matchNode and /deleteNodes returns 400; /syncRdsToGraph with nil RDS returns 503
+	codeNegMatch, _ := performJSON(t, srv2, http.MethodPost, "/matchNode", map[string]any{
+		"label":  "orders",
+		"degree": -1,
+	})
+	if codeNegMatch != http.StatusBadRequest {
+		t.Fatalf("expected 400 on negative degree in POST /matchNode, got %d", codeNegMatch)
+	}
+	codeNegDel, _ := performJSON(t, srv2, http.MethodPost, "/deleteNodes", []map[string]any{
+		{"label": "orders", "degree": -1},
+	})
+	if codeNegDel != http.StatusBadRequest {
+		t.Fatalf("expected 400 on negative degree in POST /deleteNodes, got %d", codeNegDel)
+	}
+	srvNoRDS := NewServer(&Dependencies{
+		Config: &config.Config{StorageMode: config.StorageModeMemory, ServerAddr: ":0"},
+		Graph:  mem2,
+		RDS:    nil,
+	})
+	codeNoRDS, _ := performJSON(t, srvNoRDS, http.MethodPost, "/syncRdsToGraph", map[string]any{})
+	if codeNoRDS != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on POST /syncRdsToGraph when RDS is nil, got %d", codeNoRDS)
+	}
 }

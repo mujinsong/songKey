@@ -380,8 +380,8 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 				}
 			}
 		}
-	} else if req.ClearExisting && len(orphanAlters) > 0 {
-		tables, fks = materializeOrphanAddedTables(tables, fks, orphanAlters)
+	} else if req.ClearExisting && (len(orphanAlters) > 0 || len(orphanIndexes) > 0 || len(orphanComments) > 0) {
+		tables, fks = materializeOrphanAddedTables(tables, fks, orphanAlters, orphanIndexes, orphanComments)
 	}
 	nonEmptyTables := make([]schemaTableInput, 0, len(tables))
 	for _, ti := range tables {
@@ -410,13 +410,51 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 	return syncSchemaToGraph(ctx, graphStore, "ddl", tables, fks, importFK, linkTable, req.InferRelations)
 }
 
-func materializeOrphanAddedTables(tables []schemaTableInput, fks []domain.ForeignKeyInfo, orphanAlters []alterTableResult) ([]schemaTableInput, []domain.ForeignKeyInfo) {
+func materializeOrphanAddedTables(
+	tables []schemaTableInput,
+	fks []domain.ForeignKeyInfo,
+	orphanAlters []alterTableResult,
+	orphanIndexes []createIndexResult,
+	orphanComments []columnCommentResult,
+) ([]schemaTableInput, []domain.ForeignKeyInfo) {
 	idxByTable := make(map[string]int, len(tables))
 	for i, ti := range tables {
 		idxByTable[ti.Table] = i
 	}
+	tableRenameMap := make(map[string]string)
+	colRenameMap := make(map[string]string)
+	resolveTable := func(t string) string {
+		cur := t
+		for hop := 0; hop < 16; hop++ {
+			next, ok := tableRenameMap[cur]
+			if !ok || next == "" || next == cur {
+				break
+			}
+			cur = next
+		}
+		return cur
+	}
+	resolveCol := func(t, c string) string {
+		cur := c
+		for hop := 0; hop < 16; hop++ {
+			next, ok := colRenameMap[t+"\x00"+cur]
+			if !ok || next == "" || next == cur {
+				break
+			}
+			cur = next
+		}
+		return cur
+	}
 	for _, alterRes := range orphanAlters {
 		idx, exists := idxByTable[alterRes.table]
+		if !exists {
+			if mapped := resolveTable(alterRes.table); mapped != alterRes.table {
+				if mIdx, ok := idxByTable[mapped]; ok {
+					idx = mIdx
+					exists = true
+				}
+			}
+		}
 		if !exists && len(alterRes.addedFields) > 0 {
 			idx = len(tables)
 			idxByTable[alterRes.table] = idx
@@ -451,6 +489,7 @@ func materializeOrphanAddedTables(tables []schemaTableInput, fks []domain.Foreig
 			tables[idx].Fields = applyRenamedField(tables[idx].Fields, rf)
 			if rf.oldName != "" && rf.oldName != rf.field.Field {
 				rewriteFKColumnsOnRename(fks, tables[idx].Table, rf.oldName, rf.field.Field)
+				colRenameMap[tables[idx].Table+"\x00"+rf.oldName] = rf.field.Field
 			}
 		}
 		if len(alterRes.droppedCols) > 0 {
@@ -473,7 +512,51 @@ func materializeOrphanAddedTables(tables []schemaTableInput, fks []domain.Foreig
 			tables[idx].Table = newT
 			delete(idxByTable, oldT)
 			idxByTable[newT] = idx
+			tableRenameMap[oldT] = newT
+			prefix := oldT + "\x00"
+			var toCopy [][2]string
+			for k, v := range colRenameMap {
+				if strings.HasPrefix(k, prefix) {
+					toCopy = append(toCopy, [2]string{newT + "\x00" + strings.TrimPrefix(k, prefix), v})
+				}
+			}
+			for _, kv := range toCopy {
+				colRenameMap[kv[0]] = kv[1]
+			}
 			rewriteFKTableOnRename(fks, oldT, newT)
+		}
+	}
+	for _, idxRes := range orphanIndexes {
+		if idxRes.noOp {
+			continue
+		}
+		resolvedTbl := resolveTable(idxRes.table)
+		idx, exists := idxByTable[resolvedTbl]
+		if !exists {
+			continue
+		}
+		resolvedUni := make([]string, len(idxRes.uniqueCols))
+		for i, col := range idxRes.uniqueCols {
+			resolvedUni[i] = resolveCol(resolvedTbl, col)
+		}
+		resolvedMul := make([]string, len(idxRes.mulCols))
+		for i, col := range idxRes.mulCols {
+			resolvedMul[i] = resolveCol(resolvedTbl, col)
+		}
+		applyTableFieldKeys(tables[idx].Fields, nil, resolvedUni, resolvedMul)
+	}
+	for _, cmt := range orphanComments {
+		resolvedTbl := resolveTable(cmt.table)
+		idx, exists := idxByTable[resolvedTbl]
+		if !exists {
+			continue
+		}
+		resolvedCol := resolveCol(resolvedTbl, cmt.col)
+		for fi := range tables[idx].Fields {
+			if tables[idx].Fields[fi].Field == resolvedCol {
+				tables[idx].Fields[fi].Comment = cmt.comment
+				break
+			}
 		}
 	}
 	nonEmpty := make([]schemaTableInput, 0, len(tables))
@@ -487,12 +570,12 @@ func materializeOrphanAddedTables(tables []schemaTableInput, fks []domain.Foreig
 
 // ParseMySQLDDL parses CREATE TABLE statements (MySQL dialect) into table metadata and foreign keys.
 func ParseMySQLDDL(ddl string) ([]schemaTableInput, []domain.ForeignKeyInfo, error) {
-	tables, fks, orphanAlters, _, _, _, _, _, sawRecognizedDDL, err := parseMySQLDDLDetailed(ddl)
+	tables, fks, orphanAlters, orphanIndexes, orphanComments, _, _, _, sawRecognizedDDL, err := parseMySQLDDLDetailed(ddl)
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(orphanAlters) > 0 {
-		tables, fks = materializeOrphanAddedTables(tables, fks, orphanAlters)
+	if len(orphanAlters) > 0 || len(orphanIndexes) > 0 || len(orphanComments) > 0 {
+		tables, fks = materializeOrphanAddedTables(tables, fks, orphanAlters, orphanIndexes, orphanComments)
 	} else {
 		nonEmpty := make([]schemaTableInput, 0, len(tables))
 		for _, ti := range tables {
@@ -583,6 +666,58 @@ func parseCreateTableLikeStatement(stmt string) (newTable, srcTable string, ok b
 		return "", "", false
 	}
 	return newTable, srcTable, true
+}
+
+func parsePartitionOfStatement(stmt string) bool {
+	trimmed := strings.TrimSpace(stmt)
+	if trimmed == "" {
+		return false
+	}
+	pos := 0
+	tok, nextPos := readWordOrQuoted(trimmed, pos)
+	if isQuotedIdentToken(tok) || !strings.EqualFold(tok, "CREATE") {
+		return false
+	}
+	pos = nextPos
+	tok, nextPos = readWordOrQuoted(trimmed, pos)
+	for !isQuotedIdentToken(tok) &&
+		(strings.EqualFold(tok, "GLOBAL") ||
+			strings.EqualFold(tok, "LOCAL") ||
+			strings.EqualFold(tok, "TEMPORARY") ||
+			strings.EqualFold(tok, "TEMP") ||
+			strings.EqualFold(tok, "UNLOGGED")) {
+		pos = nextPos
+		tok, nextPos = readWordOrQuoted(trimmed, pos)
+	}
+	if isQuotedIdentToken(tok) || !strings.EqualFold(tok, "TABLE") {
+		return false
+	}
+	pos = nextPos
+	savePos := pos
+	t1, p1 := readWordOrQuoted(trimmed, pos)
+	t2, p2 := readWordOrQuoted(trimmed, p1)
+	t3, p3 := readWordOrQuoted(trimmed, p2)
+	if !isQuotedIdentToken(t1) && strings.EqualFold(t1, "IF") && strings.EqualFold(t2, "NOT") && strings.EqualFold(t3, "EXISTS") {
+		pos = p3
+	} else {
+		pos = savePos
+	}
+	rawChild, pos := readTableIdent(trimmed, pos)
+	childTbl := cleanTableIdent(rawChild)
+	if childTbl == "" || myUtils.ValidateIdentifier(childTbl) != nil {
+		return false
+	}
+	kw1, afterKW1 := readWordOrQuoted(trimmed, pos)
+	if isQuotedIdentToken(kw1) || !strings.EqualFold(kw1, "PARTITION") {
+		return false
+	}
+	kw2, afterOf := readWordOrQuoted(trimmed, afterKW1)
+	if isQuotedIdentToken(kw2) || !strings.EqualFold(kw2, "OF") {
+		return false
+	}
+	rawParent, _ := readTableIdent(trimmed, afterOf)
+	parentTbl := cleanTableIdent(rawParent)
+	return parentTbl != "" && myUtils.ValidateIdentifier(parentTbl) == nil
 }
 
 func parseDropIndexStatement(stmt string) bool {
@@ -776,6 +911,11 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 			continue
 		}
 
+		if parsePartitionOfStatement(stmt) {
+			sawRecognizedDDL = true
+			continue
+		}
+
 		if newTbl, srcTbl, okLike := parseCreateTableLikeStatement(stmt); okLike {
 			if !tableSeen[newTbl] {
 				srcTarget := srcTbl
@@ -839,6 +979,10 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 		}
 
 		if idxRes, okIdx := parseCreateIndexStatement(stmt); okIdx {
+			sawRecognizedDDL = true
+			if idxRes.noOp {
+				continue
+			}
 			if idx, exists := tableIdxByName[idxRes.table]; exists {
 				applyTableFieldKeys(tables[idx].Fields, nil, idxRes.uniqueCols, idxRes.mulCols)
 			} else {
@@ -848,6 +992,7 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 		}
 
 		if tbl, col, comment, okCmt := parseCommentOnColumnStatement(stmt); okCmt {
+			sawRecognizedDDL = true
 			if idx, exists := tableIdxByName[tbl]; exists {
 				for fi := range tables[idx].Fields {
 					if tables[idx].Fields[fi].Field == col {
@@ -1839,6 +1984,7 @@ type createIndexResult struct {
 	table      string
 	uniqueCols []string
 	mulCols    []string
+	noOp       bool
 }
 
 type columnCommentResult struct {
@@ -1905,9 +2051,9 @@ func parseCommentOnColumnStatement(stmt string) (table, col, comment string, ok 
 		return table, col, "", true
 	}
 	if strings.EqualFold(tokens[0].raw, "E") && len(tokens) > 1 && strings.HasPrefix(tokens[1].raw, "'") {
-		return table, col, unquoteStringLiteral(tokens[1].raw), true
+		return table, col, unquoteCommentLiteral(tokens[1].raw), true
 	}
-	return table, col, unquoteStringLiteral(tokens[0].raw), true
+	return table, col, unquoteCommentLiteral(tokens[0].raw), true
 }
 
 func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
@@ -2302,9 +2448,14 @@ func parseCreateIndexStatement(stmt string) (createIndexResult, bool) {
 	pos = nextPos
 
 	isUnique := false
+	isSpecial := false
 	tok, nextPos = readWordOrQuoted(trimmed, pos)
 	if strings.EqualFold(tok, "UNIQUE") {
 		isUnique = true
+		pos = nextPos
+		tok, nextPos = readWordOrQuoted(trimmed, pos)
+	} else if strings.EqualFold(tok, "FULLTEXT") || strings.EqualFold(tok, "SPATIAL") {
+		isSpecial = true
 		pos = nextPos
 		tok, nextPos = readWordOrQuoted(trimmed, pos)
 	}
@@ -2352,9 +2503,13 @@ func parseCreateIndexStatement(stmt string) (createIndexResult, bool) {
 		return createIndexResult{}, false
 	}
 
-	cols, afterCols := extractFirstParenIdentListWithPos(trimmed[pos:])
-	if len(cols) == 0 {
+	openIdx := strings.IndexByte(trimmed[pos:], '(')
+	if openIdx < 0 || findMatchingParen(trimmed[pos:], openIdx) < 0 {
 		return createIndexResult{}, false
+	}
+	cols, afterCols := extractFirstParenIdentListWithPos(trimmed[pos:])
+	if len(cols) == 0 || isSpecial {
+		return createIndexResult{table: tableName, noOp: true}, true
 	}
 	hasWhere := findKeywordOutsideQuotes(trimmed[pos+afterCols:], "WHERE") >= 0
 
@@ -2471,7 +2626,12 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 			}
 		case "COMMENT":
 			if i+1 < len(tokens) {
-				fi.Comment = unquoteStringLiteral(tokens[i+1].raw)
+				if strings.EqualFold(tokens[i+1].raw, "E") && i+2 < len(tokens) && strings.HasPrefix(tokens[i+2].raw, "'") {
+					fi.Comment = unquoteCommentLiteral(tokens[i+2].raw)
+					i += 3
+					continue
+				}
+				fi.Comment = unquoteCommentLiteral(tokens[i+1].raw)
 				i += 2
 				continue
 			}
@@ -2503,6 +2663,11 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 			continue
 		case "DEFAULT":
 			if i+1 < len(tokens) {
+				if strings.EqualFold(tokens[i+1].raw, "E") && i+2 < len(tokens) && strings.HasPrefix(tokens[i+2].raw, "'") {
+					fi.Default = unquoteStringLiteral(tokens[i+2].raw)
+					i += 3
+					continue
+				}
 				rawDefault := tokens[i+1].raw
 				val := unquoteStringLiteral(rawDefault)
 				step := 2
@@ -2744,6 +2909,14 @@ func unquoteStringLiteral(s string) string {
 	return s
 }
 
+func unquoteCommentLiteral(s string) string {
+	s = strings.TrimSpace(s)
+	if tag := matchDollarQuoteTag(s, 0); tag != "" && len(s) >= 2*len(tag) && strings.HasSuffix(s, tag) {
+		return s[len(tag) : len(s)-len(tag)]
+	}
+	return unquoteStringLiteral(s)
+}
+
 func findMatchingParen(s string, openIdx int) int {
 	n := len(s)
 	depth := 0
@@ -2942,7 +3115,7 @@ func extractFirstParenIdentListWithPos(s string) ([]string, int) {
 		trimmedPart := strings.TrimSpace(p)
 		tok, nextPos := readWordOrQuoted(trimmedPart, 0)
 		ident := unquoteIdent(tok)
-		if ident == "" {
+		if ident == "" || myUtils.ValidateIdentifier(ident) != nil {
 			continue
 		}
 		if !isQuotedIdentToken(tok) {

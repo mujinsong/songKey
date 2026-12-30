@@ -487,8 +487,13 @@ def cmd_delete_node(args):
     elif args.field:
         tbl, col = _split_field_arg(args.field, "--field")
         selector = {"label": tbl, "name": col}
+    elif args.table.strip():
+        tbl = args.table.strip()
+        if "." in tbl:
+            raise RuntimeError(f"--table must be a table label without '.' (got {args.table!r})")
+        selector = {"label": tbl}
     else:
-        raise RuntimeError("specify --field table.column or --id >= 0")
+        raise RuntimeError("specify --field table.column, --table table_name, or --id >= 0")
     res = request_json(args.url, "POST", "/deleteNodes", [selector])
     print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
 
@@ -625,8 +630,9 @@ def build_parser():
     p_upd_n.add_argument("--replace-props", action="store_true", help="Replace all existing custom properties instead of merging")
     p_upd_n.set_defaults(func=cmd_update_node)
 
-    p_del_n = sub.add_parser("delete-node", parents=[common], help="Delete a field node by table.column or numeric ID")
+    p_del_n = sub.add_parser("delete-node", parents=[common], help="Delete field node(s) by table.column, table label, or numeric ID")
     p_del_n.add_argument("--field", default="", help="Column formatted as table.column")
+    p_del_n.add_argument("--table", default="", help="Delete all field nodes belonging to this table label")
     p_del_n.add_argument("--id", type=int, default=-1, help="Numeric node ID")
     p_del_n.set_defaults(func=cmd_delete_node)
 

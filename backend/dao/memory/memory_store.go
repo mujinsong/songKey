@@ -331,6 +331,9 @@ func validateNodeFilter(n *domain.Node) error {
 	if n == nil {
 		return nil
 	}
+	if n.Degree < 0 {
+		return fmt.Errorf("node degree must be >= 1 (got %d)", n.Degree)
+	}
 	if n.Label != "" {
 		if err := myUtils.ValidateIdentifier(n.Label); err != nil {
 			return err
@@ -495,7 +498,7 @@ func matchesNodeFilter(candidate domain.Node, filter *domain.Node) bool {
 	if filter.Name != "" && candidate.DisplayName() != filter.Name {
 		return false
 	}
-	if filter.IsUnique && !candidate.IsUnique {
+	if (filter.IsUnique || filter.HasExplicitUnique()) && candidate.IsUnique != filter.IsUnique {
 		return false
 	}
 	if filter.Degree > 0 && candidate.EffectiveDegree() != filter.Degree {
@@ -701,7 +704,7 @@ func matchesRelationFilter(candidate domain.Relation, nodes map[int64]domain.Nod
 	if filter.Type != "" && candidate.Type != filter.Type {
 		return false
 	}
-	if filter.ToNodeIsUnique && !candidate.ToNodeIsUnique {
+	if (filter.ToNodeIsUnique || filter.HasFilterToUnique()) && candidate.ToNodeIsUnique != filter.ToNodeIsUnique {
 		return false
 	}
 	if filter.FromNode != nil && filter.FromNode.HasSelector() {

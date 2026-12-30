@@ -164,6 +164,13 @@ class SongKeyCLITests(unittest.TestCase):
         )
         self.assertEqual(len(calls[0][3]["relations"]), 2)
 
+        calls_del_tbl, _, _ = self._run_cli(
+            ["delete-node", "--table", "legacy_tbl"],
+            [{"attach": {"result": {"Nodes": [{"id": 99}]}}}],
+        )
+        self.assertEqual(calls_del_tbl[0][2], "/deleteNodes")
+        self.assertEqual(calls_del_tbl[0][3], [{"label": "legacy_tbl"}])
+
     def test_request_json_handles_non_200_status_code(self):
         class DummyResp:
             def __enter__(self):

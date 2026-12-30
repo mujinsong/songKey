@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"songKey/dao/memory"
 	"songKey/domain"
 	"strings"
@@ -1463,5 +1464,104 @@ CREATE TABLE transfers (
 		!strings.Contains(directRoleSQL.SQL, "`t1`.`username` AS `users_username`") ||
 		!strings.Contains(directRoleSQL.SQL, "`t2`.`username` AS `users_t2_username`") {
 		t.Fatalf("expected direct-subgraph role-playing aliases t1/t2 and aliased SELECT columns, got:\n%s", directRoleSQL.SQL)
+	}
+}
+
+func TestRelationsOnlyDirectSQLSelectAliasCollisionAndMultiStartTopUp(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Relations-only GenerateSQLWithStore with embedded endpoint metadata
+	uID := domain.Node{Id: 1, Label: "users", Name: "id", IsUnique: true}
+	oUID := domain.Node{Id: 2, Label: "orders", Name: "user_id"}
+	relOnlyRes, err := GenerateSQLWithStore(ctx, nil, &domain.GenerateSQLRequest{
+		StartNode: []int64{1},
+		EndNode:   []int64{2},
+		Relations: []domain.Relation{
+			{Id: 10, FromNode: &uID, ToNode: &oUID, Type: "FK"},
+		},
+	})
+	if err != nil || !strings.Contains(relOnlyRes.SQL, "FROM `users` AS `t0`") ||
+		!strings.Contains(relOnlyRes.SQL, "LEFT JOIN `orders` AS `t1` ON `t0`.`id` = `t1`.`user_id`") {
+		t.Fatalf("expected valid relations-only SQL with embedded nodes, got %+v (err=%v)", relOnlyRes, err)
+	}
+
+	// 2. Relations-only GenerateSQLWithStore with ID-only endpoints hydrated from store
+	demo := memory.NewMemoryStore()
+	demoUID := findDemoNodeID(t, demo, "users", "id")
+	demoOUID := findDemoNodeID(t, demo, "orders", "user_id")
+	hydratedRes, err := GenerateSQLWithStore(ctx, demo, &domain.GenerateSQLRequest{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"orders.user_id"},
+		Relations: []domain.Relation{
+			{Id: 99, FromNode: &domain.Node{Id: demoUID}, ToNode: &domain.Node{Id: demoOUID}, Type: "FK"},
+		},
+	})
+	if err != nil || !strings.Contains(hydratedRes.SQL, "FROM `users` AS `t0`") ||
+		!strings.Contains(hydratedRes.SQL, "LEFT JOIN `orders` AS `t1` ON `t0`.`id` = `t1`.`user_id`") {
+		t.Fatalf("expected valid hydrated relations-only SQL, got %+v (err=%v)", hydratedRes, err)
+	}
+
+	// 3. GenerateSQLFromPathResult with Relations only
+	fromPathRes := GenerateSQLFromPathResult([]int64{1}, []int64{2}, &domain.PathQueryResult{
+		Relations: []domain.Relation{
+			{Id: 10, FromNode: &uID, ToNode: &oUID, Type: "FK"},
+		},
+	}, "INNER")
+	if !strings.Contains(fromPathRes.SQL, "INNER JOIN `orders` AS `t1`") {
+		t.Fatalf("expected INNER JOIN for relations-only PathQueryResult, got:\n%s", fromPathRes.SQL)
+	}
+
+	// 4. Three-way SELECT column alias collision appends numeric suffix (_2)
+	exprs := buildSelectColumns(
+		[]boundNodeInstance{
+			{node: domain.Node{Id: 1, Label: "users", Name: "col"}, instKey: "users#0"},
+			{node: domain.Node{Id: 2, Label: "users", Name: "col"}, instKey: "users#1"},
+			{node: domain.Node{Id: 3, Label: "other", Name: "users_col"}, instKey: "other#0"},
+			{node: domain.Node{Id: 4, Label: "other", Name: "users_t1_col"}, instKey: "other#1"},
+		},
+		map[string]string{
+			"users#0": "t0",
+			"users#1": "t1",
+			"other#0": "t2",
+			"other#1": "t3",
+		},
+		[]tableInstance{
+			{key: "users#0", table: "users", alias: "t0"},
+			{key: "users#1", table: "users", alias: "t1"},
+			{key: "other#0", table: "other", alias: "t2"},
+			{key: "other#1", table: "other", alias: "t3"},
+		},
+		func(s string) string { return "`" + s + "`" },
+	)
+	joined := strings.Join(exprs, ", ")
+	if !strings.Contains(joined, "`users_t1_col_2`") {
+		t.Fatalf("expected collision-proof _2 alias suffix, got: %s", joined)
+	}
+
+	// 5. Multi-start budget top-up uses full Limit when one start has fewer paths than Limit/2
+	topStore := memory.NewEmptyMemoryStore()
+	s1, _ := topStore.MergeFieldNode(ctx, &domain.Node{Label: "s1", Name: "id", IsUnique: true})
+	s2, _ := topStore.MergeFieldNode(ctx, &domain.Node{Label: "s2", Name: "id", IsUnique: true})
+	dst, _ := topStore.MergeFieldNode(ctx, &domain.Node{Label: "dst", Name: "val"})
+	for i := 0; i < 10; i++ {
+		mid, _ := topStore.MergeFieldNode(ctx, &domain.Node{Label: "mid", Name: fmt.Sprintf("c%d", i)})
+		_, _ = topStore.MergeRelation(ctx, s1.Id, mid.Id, "FK", nil, false)
+		_, _ = topStore.MergeRelation(ctx, mid.Id, dst.Id, "FK", nil, false)
+	}
+	oneMid, _ := topStore.MergeFieldNode(ctx, &domain.Node{Label: "mid2", Name: "only"})
+	_, _ = topStore.MergeRelation(ctx, s2.Id, oneMid.Id, "FK", nil, false)
+	_, _ = topStore.MergeRelation(ctx, oneMid.Id, dst.Id, "FK", nil, false)
+
+	topRes, err := QueryPathWithStore(ctx, topStore, &domain.RelationQuery{
+		StartNode: []int64{s1.Id, s2.Id},
+		EndNode:   []int64{dst.Id},
+		Max:       4,
+		Limit:     10,
+	})
+	if err != nil {
+		t.Fatalf("multi-start top-up query failed: %v", err)
+	}
+	if len(topRes.Paths) != 10 {
+		t.Fatalf("expected full limit=10 paths via multi-start top-up (9 from s1 + 1 from s2), got %d", len(topRes.Paths))
 	}
 }
