@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"songKey/dao/memory"
@@ -1563,5 +1564,309 @@ func TestRelationsOnlyDirectSQLSelectAliasCollisionAndMultiStartTopUp(t *testing
 	}
 	if len(topRes.Paths) != 10 {
 		t.Fatalf("expected full limit=10 paths via multi-start top-up (9 from s1 + 1 from s2), got %d", len(topRes.Paths))
+	}
+}
+
+type mutableRDSStore struct {
+	db     string
+	tables []string
+	fields map[string][]domain.FieldInfo
+	fks    []domain.ForeignKeyInfo
+}
+
+func (m *mutableRDSStore) Ping(ctx context.Context) error  { return nil }
+func (m *mutableRDSStore) CurrentDB() string               { return m.db }
+func (m *mutableRDSStore) ChangeDB(ctx context.Context, db string) error {
+	m.db = db
+	return nil
+}
+func (m *mutableRDSStore) GetTables(ctx context.Context) ([]string, error) {
+	return append([]string(nil), m.tables...), nil
+}
+func (m *mutableRDSStore) GetFields(ctx context.Context, table string) ([]domain.FieldInfo, error) {
+	return append([]domain.FieldInfo(nil), m.fields[table]...), nil
+}
+func (m *mutableRDSStore) GetForeignKeys(ctx context.Context, tables []string) ([]domain.ForeignKeyInfo, error) {
+	return append([]domain.ForeignKeyInfo(nil), m.fks...), nil
+}
+
+func TestSyncRDSToGraphPrunesDroppedColumnsAndDroppedForeignKeys(t *testing.T) {
+	ctx := context.Background()
+	graphStore := memory.NewEmptyMemoryStore()
+	rds := &mutableRDSStore{
+		db:     "shop",
+		tables: []string{"users", "orders"},
+		fields: map[string][]domain.FieldInfo{
+			"users": {
+				{Field: "id", Type: "bigint", Key: "PRI"},
+			},
+			"orders": {
+				{Field: "id", Type: "bigint", Key: "PRI"},
+				{Field: "user_id", Type: "bigint", Key: "MUL"},
+				{Field: "legacy_col", Type: "varchar(32)"},
+				{Field: "note", Type: "text"},
+			},
+		},
+		fks: []domain.ForeignKeyInfo{
+			{TableName: "orders", ColumnName: "user_id", ReferencedTableName: "users", ReferencedColumnName: "id", ConstraintName: "fk_orders_user"},
+		},
+	}
+
+	if _, err := SyncRDSToGraphWithStore(ctx, rds, graphStore, &domain.SyncRDSRequest{}); err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+	// Add manual CUSTOM_LINK edge and custom degree=3 on orders.note
+	oNoteID := findDemoNodeID(t, graphStore, "orders", "note")
+	uID := findDemoNodeID(t, graphStore, "users", "id")
+	if _, err := graphStore.SetNode(ctx, &domain.Node{Id: oNoteID, Label: "orders", Name: "note", Degree: 3}); err != nil {
+		t.Fatalf("set custom degree failed: %v", err)
+	}
+	if _, err := graphStore.MergeRelation(ctx, oNoteID, uID, "CUSTOM_LINK", map[string]string{"owner": "team"}, true); err != nil {
+		t.Fatalf("create CUSTOM_LINK failed: %v", err)
+	}
+
+	// Drop legacy_col and fk_orders_user in RDS, then re-sync without InferRelations
+	rds.fields["orders"] = []domain.FieldInfo{
+		{Field: "id", Type: "bigint", Key: "PRI"},
+		{Field: "user_id", Type: "bigint", Key: "MUL"},
+		{Field: "note", Type: "text"},
+	}
+	rds.fks = nil
+	if _, err := SyncRDSToGraphWithStore(ctx, rds, graphStore, &domain.SyncRDSRequest{InferRelations: false}); err != nil {
+		t.Fatalf("second sync (prune) failed: %v", err)
+	}
+
+	legacyRes, _ := graphStore.MatchNode(ctx, &domain.Node{Id: -1, Label: "orders", Name: "legacy_col", Properties: map[string]string{"name": "legacy_col"}})
+	if len(legacyRes.Nodes) != 0 {
+		t.Fatalf("expected dropped orders.legacy_col pruned, got %+v", legacyRes.Nodes)
+	}
+	fkRes, _ := graphStore.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "FK"})
+	if len(fkRes.Relations) != 0 {
+		t.Fatalf("expected dropped fk_orders_user pruned, got %+v", fkRes.Relations)
+	}
+	customRelRes, _ := graphStore.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "CUSTOM_LINK"})
+	if len(customRelRes.Relations) != 1 {
+		t.Fatalf("expected manual CUSTOM_LINK preserved, got %+v", customRelRes.Relations)
+	}
+	noteRes, _ := graphStore.MatchNode(ctx, &domain.Node{Id: oNoteID})
+	if len(noteRes.Nodes) != 1 || noteRes.Nodes[0].Degree != 3 {
+		t.Fatalf("expected custom degree=3 preserved on orders.note, got %+v", noteRes.Nodes)
+	}
+
+	// Re-sync with InferRelations=true replaces dropped physical FK with INFERRED_FK
+	if _, err := SyncRDSToGraphWithStore(ctx, rds, graphStore, &domain.SyncRDSRequest{InferRelations: true}); err != nil {
+		t.Fatalf("third sync (infer) failed: %v", err)
+	}
+	infRes, _ := graphStore.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "INFERRED_FK"})
+	if len(infRes.Relations) != 2 {
+		t.Fatalf("expected bidirectional INFERRED_FK orders.user_id <-> users.id after physical FK drop, got %+v", infRes.Relations)
+	}
+}
+
+func TestParallelEdgesFromSinglePredecessorCannotBypassCompositeDegree(t *testing.T) {
+	ctx := context.Background()
+	store := memory.NewMemoryStore()
+	urUID := findDemoNodeID(t, store, "user_roles", "user_id")
+	urGranted := findDemoNodeID(t, store, "user_roles", "granted_at")
+
+	// Add a parallel CUSTOM_LINK edge alongside existing SAME_TABLE (user_roles.user_id -> user_roles.granted_at).
+	if _, err := store.MergeRelation(ctx, urUID, urGranted, "CUSTOM_LINK", map[string]string{"note": "parallel"}, false); err != nil {
+		t.Fatalf("failed to create parallel edge: %v", err)
+	}
+
+	// Single-start query must still fail because both edges come from the same predecessor node.
+	failRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"user_roles.granted_at"},
+		Min:         1,
+		Max:         6,
+	})
+	if err != nil {
+		t.Fatalf("single-start query failed unexpectedly: %v", err)
+	}
+	if len(failRes.Paths) != 0 {
+		t.Fatalf("expected parallel edges from single predecessor not to bypass degree=2, got %d paths", len(failRes.Paths))
+	}
+
+	// Both start columns together must still succeed.
+	okRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"users.id", "roles.id"},
+		EndFields:   []string{"user_roles.granted_at"},
+		Min:         1,
+		Max:         6,
+	})
+	if err != nil {
+		t.Fatalf("dual-start query failed unexpectedly: %v", err)
+	}
+	if len(okRes.Paths) == 0 {
+		t.Fatalf("expected dual-start query to succeed")
+	}
+
+	// Direct FilterPathsByDegree check with parallel edges between identical (fromID, toID).
+	nS := domain.Node{Id: 1, Label: "s", Name: "id", Degree: 1}
+	nU := domain.Node{Id: 2, Label: "u", Name: "a", Degree: 1}
+	nG := domain.Node{Id: 3, Label: "u", Name: "g", Degree: 2}
+	nT := domain.Node{Id: 4, Label: "t", Name: "v", Degree: 1}
+	nR := domain.Node{Id: 5, Label: "r", Name: "b", Degree: 1}
+	parallelRaw := []domain.RawPath{
+		{
+			Nodes: []domain.Node{nS, nU, nG},
+			Relations: []domain.Relation{
+				{Id: 10, FromNode: &nS, ToNode: &nU, Type: "FK"},
+				{Id: 11, FromNode: &nU, ToNode: &nG, Type: "SAME_TABLE"},
+			},
+		},
+		{
+			Nodes: []domain.Node{nS, nU, nG},
+			Relations: []domain.Relation{
+				{Id: 10, FromNode: &nS, ToNode: &nU, Type: "FK"},
+				{Id: 12, FromNode: &nU, ToNode: &nG, Type: "CUSTOM_LINK"},
+			},
+		},
+	}
+	if filtered := FilterPathsByDegree([]int64{1}, parallelRaw); len(filtered.Paths) != 0 {
+		t.Fatalf("FilterPathsByDegree allowed parallel edges to satisfy degree=2: %+v", filtered.Paths)
+	}
+
+	// SelectMinimalCoveringPaths Pass 2 must skip the parallel edge path and pick the distinct predecessor path.
+	p1 := domain.PathDetail{
+		Nodes: []domain.Node{nS, nU, nG, nT},
+		Relations: []domain.Relation{
+			{Id: 10, FromNode: &nS, ToNode: &nU, Type: "FK"},
+			{Id: 11, FromNode: &nU, ToNode: &nG, Type: "SAME_TABLE"},
+			{Id: 13, FromNode: &nG, ToNode: &nT, Type: "FK"},
+		},
+	}
+	p2 := domain.PathDetail{
+		Nodes: []domain.Node{nS, nU, nG, nT},
+		Relations: []domain.Relation{
+			{Id: 10, FromNode: &nS, ToNode: &nU, Type: "FK"},
+			{Id: 12, FromNode: &nU, ToNode: &nG, Type: "CUSTOM_LINK"},
+			{Id: 13, FromNode: &nG, ToNode: &nT, Type: "FK"},
+		},
+	}
+	p3 := domain.PathDetail{
+		Nodes: []domain.Node{nS, nR, nG, nT},
+		Relations: []domain.Relation{
+			{Id: 14, FromNode: &nS, ToNode: &nR, Type: "FK"},
+			{Id: 15, FromNode: &nR, ToNode: &nG, Type: "SAME_TABLE"},
+			{Id: 13, FromNode: &nG, ToNode: &nT, Type: "FK"},
+		},
+	}
+	picked := SelectMinimalCoveringPaths([]int64{1}, []domain.PathDetail{p1, p2, p3})
+	if len(picked) != 2 {
+		t.Fatalf("expected 2 covering paths (p1 + p3), got %d", len(picked))
+	}
+	hasR := false
+	for _, p := range picked {
+		for _, nd := range p.Nodes {
+			if nd.Id == nR.Id {
+				hasR = true
+			}
+		}
+	}
+	if !hasR {
+		t.Fatalf("expected SelectMinimalCoveringPaths to select distinct-predecessor path with node r (id=5), got %+v", picked)
+	}
+}
+
+func TestSyncRDSToGraphDeduplicatesTablesAndDeclaredFKPrunesInferredFK(t *testing.T) {
+	ctx := context.Background()
+	graphStore := memory.NewEmptyMemoryStore()
+	rds := &mutableRDSStore{
+		db:     "shop",
+		tables: []string{"users", "orders"},
+		fields: map[string][]domain.FieldInfo{
+			"users": {
+				{Field: "id", Type: "bigint", Key: "PRI"},
+			},
+			"orders": {
+				{Field: "id", Type: "bigint", Key: "PRI"},
+				{Field: "user_id", Type: "bigint", Key: "MUL"},
+			},
+		},
+		fks: nil,
+	}
+
+	// GetFieldMesWithStore deduplicates repeated table names.
+	fieldMap, err := GetFieldMesWithStore(ctx, rds, []string{"users", " users ", "orders"})
+	if err != nil {
+		t.Fatalf("GetFieldMesWithStore failed: %v", err)
+	}
+	if len(fieldMap) != 2 {
+		t.Fatalf("expected 2 entries in fieldMap, got %d", len(fieldMap))
+	}
+
+	// Initial sync with InferRelations=true and duplicate table names in request.
+	res1, err := SyncRDSToGraphWithStore(ctx, rds, graphStore, &domain.SyncRDSRequest{
+		Tables:         []string{"users", " orders ", "users"},
+		InferRelations: true,
+	})
+	if err != nil {
+		t.Fatalf("initial dedup sync failed: %v", err)
+	}
+	if len(res1.SyncedTables) != 2 || res1.SyncedTables[0] != "users" || res1.SyncedTables[1] != "orders" {
+		t.Fatalf("expected deduplicated SyncedTables [users orders], got %+v", res1.SyncedTables)
+	}
+	if len(res1.Nodes) != 3 {
+		t.Fatalf("expected 3 unique synced nodes, got %d", len(res1.Nodes))
+	}
+	infBefore, _ := graphStore.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "INFERRED_FK"})
+	if len(infBefore.Relations) != 2 {
+		t.Fatalf("expected 2 INFERRED_FK edges before declared FK, got %+v", infBefore.Relations)
+	}
+
+	// Add physical FK and re-sync; declared FK must supersede and prune INFERRED_FK edges.
+	rds.fks = []domain.ForeignKeyInfo{
+		{TableName: "orders", ColumnName: "user_id", ReferencedTableName: "users", ReferencedColumnName: "id", ConstraintName: "fk_orders_user"},
+	}
+	if _, err := SyncRDSToGraphWithStore(ctx, rds, graphStore, &domain.SyncRDSRequest{
+		Tables:         []string{"users", "orders"},
+		InferRelations: false,
+	}); err != nil {
+		t.Fatalf("second sync with declared FK failed: %v", err)
+	}
+	fkAfter, _ := graphStore.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "FK"})
+	if len(fkAfter.Relations) != 2 {
+		t.Fatalf("expected 2 declared FK edges after re-sync, got %+v", fkAfter.Relations)
+	}
+	infAfter, _ := graphStore.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "INFERRED_FK"})
+	if len(infAfter.Relations) != 0 {
+		t.Fatalf("expected superseded INFERRED_FK edges pruned, got %+v", infAfter.Relations)
+	}
+}
+
+func TestImportGraphJSONOmittedToNodeIsUniqueInheritsTargetUniqueness(t *testing.T) {
+	ctx := context.Background()
+	store := memory.NewEmptyMemoryStore()
+
+	rawJSON := `{
+		"version": "1.0",
+		"mode": "replace",
+		"nodes": [
+			{"id": 1, "label": "users", "name": "id", "unique": true, "degree": 1, "properties": {"name": "id"}},
+			{"id": 2, "label": "orders", "name": "user_id", "unique": false, "degree": 1, "properties": {"name": "user_id"}},
+			{"id": 3, "label": "invoices", "name": "user_id", "unique": false, "degree": 1, "properties": {"name": "user_id"}}
+		],
+		"relations": [
+			{"from_node": {"id": 2}, "to_node": {"id": 1}, "type": "FK", "properties": {}},
+			{"from_node": {"id": 3}, "to_node": {"id": 1}, "type": "CUSTOM_REF", "to_node_is_unique": false, "properties": {}}
+		]
+	}`
+	var snap domain.GraphSnapshot
+	if err := json.Unmarshal([]byte(rawJSON), &snap); err != nil {
+		t.Fatalf("unmarshal snapshot failed: %v", err)
+	}
+	if _, err := ImportGraphWithStore(ctx, store, &snap); err != nil {
+		t.Fatalf("ImportGraphWithStore failed: %v", err)
+	}
+
+	fkRes, _ := store.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "FK"})
+	if len(fkRes.Relations) != 1 || !fkRes.Relations[0].ToNodeIsUnique {
+		t.Fatalf("expected omitted to_node_is_unique to inherit target unique=true, got %+v", fkRes.Relations)
+	}
+	customRes, _ := store.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "CUSTOM_REF"})
+	if len(customRes.Relations) != 1 || customRes.Relations[0].ToNodeIsUnique {
+		t.Fatalf("expected explicit to_node_is_unique=false to be preserved, got %+v", customRes.Relations)
 	}
 }

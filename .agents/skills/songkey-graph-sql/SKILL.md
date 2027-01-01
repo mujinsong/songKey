@@ -23,7 +23,7 @@ Use songKey as an application-layer schema graph engine instead of guessing JOIN
 ### 1. Discover & Ingest Schema
 - **Inspect existing graph first**: Call `songkey_get_graph` with `{"summary_only": true}` (or read resource `songkey://graph/summary`; CLI: `python3 scripts/songkey_cli.py graph --summary`) to see loaded tables, columns, `unique` keys, `degree >= 2` requirements, and cross-table links.
 - **Offline SQL DDL**: Call `songkey_import_ddl` (`import-ddl --file schema.sql [--infer] [--replace]`) to parse `CREATE TABLE`, `DROP TABLE [IF EXISTS]`, inline `REFERENCES`, `ALTER TABLE ... ADD / MODIFY / CHANGE / RENAME / DROP [COLUMN / FOREIGN KEY / CONSTRAINT]`, `RENAME TABLE`, `CREATE [UNIQUE] INDEX`, `COMMENT ON COLUMN`, and composite-PK degrees idempotently (pass `clear_existing: true` / `--replace` to clear existing graph after DDL parses cleanly).
-- **Live MySQL / RDS**: Call `songkey_inspect_rds` first, then `songkey_sync_rds` (`sync-rds [--tables ...] [--infer] [--replace]`).
+- **Live MySQL / RDS**: Call `songkey_inspect_rds` (CLI: `inspect-rds [--database ...] [--tables ...]`) first, then `songkey_sync_rds` (`sync-rds [--tables ...] [--infer] [--replace]`).
 
 ### 2. Compute JOIN Paths & Executable SQL
 1. Choose exact `table.column` names for `start_fields` and `end_fields`.

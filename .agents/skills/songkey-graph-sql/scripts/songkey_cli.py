@@ -132,10 +132,12 @@ def summarize_graph(graph_obj):
 
 def split_csv_args(values):
     out = []
+    seen = set()
     for v in values or []:
         for part in v.split(","):
             s = part.strip()
-            if s:
+            if s and s not in seen:
+                seen.add(s)
                 out.append(s)
     return out
 
@@ -243,6 +245,22 @@ def cmd_impact(args):
     }
     res = request_json(args.url, "POST", "/impactAnalysis", payload)
     print(json.dumps((res.get("attach") or {}).get("result", {}), ensure_ascii=False, indent=2))
+
+
+def cmd_inspect_rds(args):
+    if args.database:
+        request_json(args.url, "GET", "/changeRdsDb?" + urllib.parse.urlencode({"dbName": args.database}))
+    tbl_res = request_json(args.url, "GET", "/getTableMessage")
+    attach = tbl_res.get("attach") or {}
+    out = {
+        "database": attach.get("database", ""),
+        "tables": attach.get("result") or [],
+    }
+    req_tables = split_csv_args(args.tables)
+    if req_tables:
+        f_res = request_json(args.url, "POST", "/getFieldMessage", req_tables)
+        out["fields"] = (f_res.get("attach") or {}).get("result") or {}
+    print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
 def cmd_sync_rds(args):
@@ -554,6 +572,11 @@ def build_parser():
     p_imp.add_argument("--max-depth", type=int, default=3)
     p_imp.add_argument("--no-same-table", action="store_true", help="Exclude SAME_TABLE links during trace")
     p_imp.set_defaults(func=cmd_impact)
+
+    p_insp = sub.add_parser("inspect-rds", parents=[common], help="List active RDS tables and optionally inspect column metadata")
+    p_insp.add_argument("--database", default="", help="Switch RDS database before inspecting")
+    p_insp.add_argument("--tables", action="append", help="Specific table names to fetch columns for (comma-separated or repeatable)")
+    p_insp.set_defaults(func=cmd_inspect_rds)
 
     p_sync = sub.add_parser("sync-rds", parents=[common], help="Sync connected MySQL/RDS schema into graph")
     p_sync.add_argument("--database", default="", help="Switch RDS database before syncing")

@@ -99,7 +99,7 @@ func SelectMinimalCoveringPaths(startIDs []int64, paths []domain.PathDetail) []d
 	// greedily pull in the shortest unused paths that satisfy under-satisfied nodes or missing pairs.
 	for len(selectedIdx) < len(paths) {
 		rawSub := make([]domain.RawPath, 0, len(selectedIdx))
-		seenEdges := make(map[string]bool)
+		seenPairs := make(map[string]bool)
 		inCount := make(map[int64]int)
 		selectedNodes := make(map[int64]domain.Node)
 		for _, idx := range selectedIdx {
@@ -127,11 +127,11 @@ func SelectMinimalCoveringPaths(startIDs []int64, paths []domain.PathDetail) []d
 				if fromID < 0 || toID < 0 {
 					continue
 				}
-				k := edgeKey(rel)
-				if seenEdges[k] {
+				pairKey := fmt.Sprintf("%d->%d", fromID, toID)
+				if seenPairs[pairKey] {
 					continue
 				}
-				seenEdges[k] = true
+				seenPairs[pairKey] = true
 				inCount[toID]++
 			}
 		}
@@ -162,16 +162,18 @@ func SelectMinimalCoveringPaths(startIDs []int64, paths []domain.PathDetail) []d
 					continue
 				}
 				for idx, rel := range paths[i].Relations {
-					if seenEdges[edgeKey(rel)] {
-						continue
+					var fromID, toID int64 = -1, -1
+					if rel.FromNode != nil {
+						fromID = rel.FromNode.Id
+					} else if idx < len(paths[i].Nodes) {
+						fromID = paths[i].Nodes[idx].Id
 					}
-					var toID int64 = -1
 					if rel.ToNode != nil {
 						toID = rel.ToNode.Id
 					} else if idx+1 < len(paths[i].Nodes) {
 						toID = paths[i].Nodes[idx+1].Id
 					}
-					if toID >= 0 && underSatisfied[toID] {
+					if fromID >= 0 && toID >= 0 && !seenPairs[fmt.Sprintf("%d->%d", fromID, toID)] && underSatisfied[toID] {
 						chosen = i
 						break
 					}

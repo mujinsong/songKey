@@ -37,6 +37,9 @@ func GetFieldMesWithStore(ctx context.Context, rdsStore dao.RDSStore, tables []s
 		if t == "" {
 			continue
 		}
+		if _, exists := result[t]; exists {
+			continue
+		}
 		fields, err := rdsStore.GetFields(ctx, t)
 		if err != nil {
 			return nil, err
@@ -69,13 +72,17 @@ func SyncRDSToGraphWithStore(ctx context.Context, rdsStore dao.RDSStore, graphSt
 	}
 
 	tables := make([]string, 0, len(req.Tables))
+	seenTables := make(map[string]bool, len(req.Tables))
 	for _, t := range req.Tables {
 		trimmed := strings.TrimSpace(t)
 		if trimmed != "" {
 			if err := myUtils.ValidateIdentifier(trimmed); err != nil {
 				return nil, err
 			}
-			tables = append(tables, trimmed)
+			if !seenTables[trimmed] {
+				seenTables[trimmed] = true
+				tables = append(tables, trimmed)
+			}
 		}
 	}
 	if len(tables) == 0 {
@@ -110,9 +117,36 @@ func SyncRDSToGraphWithStore(ctx context.Context, rdsStore dao.RDSStore, graphSt
 		if err := graphStore.ClearGraph(ctx); err != nil {
 			return nil, fmt.Errorf("clear graph before RDS sync: %w", err)
 		}
+	} else if len(tableInputs) > 0 {
+		if preSyncGraph, gErr := graphStore.GetAllGraph(ctx); gErr == nil && preSyncGraph != nil {
+			liveColsByTable := make(map[string]map[string]bool, len(tableInputs))
+			for _, ti := range tableInputs {
+				cols := make(map[string]bool, len(ti.Fields))
+				for _, f := range ti.Fields {
+					cols[f.Field] = true
+				}
+				liveColsByTable[ti.Table] = cols
+			}
+			var staleColNodes []*domain.Node
+			for _, nd := range preSyncGraph.Nodes {
+				nd.Normalize()
+				liveCols, synced := liveColsByTable[nd.Label]
+				if !synced {
+					continue
+				}
+				if col := nd.DisplayName(); col != "" && !liveCols[col] {
+					staleColNodes = append(staleColNodes, &domain.Node{Id: nd.Id})
+				}
+			}
+			if len(staleColNodes) > 0 {
+				if _, err := graphStore.DeleteNodes(ctx, staleColNodes); err != nil {
+					return nil, fmt.Errorf("prune dropped RDS columns: %w", err)
+				}
+			}
+		}
 	}
 
-	return syncSchemaToGraph(ctx, graphStore, rdsStore.CurrentDB(), tableInputs, fks, importFK, linkTable, req.InferRelations)
+	return syncSchemaToGraph(ctx, graphStore, rdsStore.CurrentDB(), tableInputs, fks, importFK, linkTable, req.InferRelations, !req.ClearExisting)
 }
 
 func syncSchemaToGraph(
@@ -124,6 +158,7 @@ func syncSchemaToGraph(
 	importFK bool,
 	linkTable bool,
 	inferRelations bool,
+	pruneStaleRDSFKs bool,
 ) (*domain.SyncRDSResult, error) {
 	if graphStore == nil {
 		return nil, fmt.Errorf("graph store is not initialized")
@@ -284,6 +319,9 @@ func syncSchemaToGraph(
 			}
 		}
 	}
+	if !needExisting && importFK && pruneStaleRDSFKs && preGraph != nil {
+		needExisting = true
+	}
 	if !needExisting && linkTable {
 		if preGraph != nil {
 			needExisting = true
@@ -427,6 +465,7 @@ func syncSchemaToGraph(
 
 	// 3. Import declared foreign keys
 	if importFK {
+		activeDeclaredFKPairs := make(map[string]bool)
 		ordByConstraint := make(map[string]int)
 		for _, fk := range fks {
 			refCol := fk.ReferencedColumnName
@@ -463,8 +502,63 @@ func syncSchemaToGraph(
 				return nil, err
 			}
 			addRel(r2)
-			fkPairs[fmt.Sprintf("%d->%d", src.Id, dst.Id)] = true
-			fkPairs[fmt.Sprintf("%d->%d", dst.Id, src.Id)] = true
+			fwdPair := fmt.Sprintf("%d->%d", src.Id, dst.Id)
+			revPair := fmt.Sprintf("%d->%d", dst.Id, src.Id)
+			fkPairs[fwdPair] = true
+			fkPairs[revPair] = true
+			activeDeclaredFKPairs[fwdPair] = true
+			activeDeclaredFKPairs[revPair] = true
+		}
+		if len(activeDeclaredFKPairs) > 0 && preGraph != nil {
+			var supersededIDs []int64
+			for _, r := range preGraph.Relations {
+				if r.Type != "INFERRED_FK" || r.FromNode == nil || r.ToNode == nil {
+					continue
+				}
+				if activeDeclaredFKPairs[fmt.Sprintf("%d->%d", r.FromNode.Id, r.ToNode.Id)] {
+					supersededIDs = append(supersededIDs, r.Id)
+				}
+			}
+			if len(supersededIDs) > 0 {
+				if _, err := graphStore.DeleteRelations(ctx, &domain.DeleteRelationsRequest{Ids: supersededIDs}); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if pruneStaleRDSFKs && existingGraph != nil {
+			knownNodeByID := make(map[int64]domain.Node, len(existingGraph.Nodes)+len(syncedNodes))
+			for _, nd := range existingGraph.Nodes {
+				nd.Normalize()
+				knownNodeByID[nd.Id] = nd
+			}
+			for _, nd := range syncedNodes {
+				nd.Normalize()
+				knownNodeByID[nd.Id] = nd
+			}
+			var staleFKIDs []int64
+			for _, r := range existingGraph.Relations {
+				if r.Type != "FK" || r.Properties["constraint"] == "" || r.FromNode == nil || r.ToNode == nil {
+					continue
+				}
+				fn, okF := knownNodeByID[r.FromNode.Id]
+				tn, okT := knownNodeByID[r.ToNode.Id]
+				if !okF || !okT {
+					continue
+				}
+				if !batchTableSet[fn.Label] && !batchTableSet[tn.Label] {
+					continue
+				}
+				pairKey := fmt.Sprintf("%d->%d", r.FromNode.Id, r.ToNode.Id)
+				if !activeDeclaredFKPairs[pairKey] {
+					staleFKIDs = append(staleFKIDs, r.Id)
+					delete(fkPairs, pairKey)
+				}
+			}
+			if len(staleFKIDs) > 0 {
+				if _, err := graphStore.DeleteRelations(ctx, &domain.DeleteRelationsRequest{Ids: staleFKIDs}); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 
@@ -576,6 +670,38 @@ func resolveTargetTable(prefix string, tableSet map[string]bool) (string, string
 		}
 		if strings.HasSuffix(p, "y") && len(p) > 1 {
 			candidates = append(candidates, strings.TrimSuffix(p, "y")+"ies")
+		}
+		switch {
+		case p == "person":
+			candidates = append(candidates, "people")
+		case strings.HasSuffix(p, "_person"):
+			candidates = append(candidates, strings.TrimSuffix(p, "_person")+"_people")
+		case p == "child":
+			candidates = append(candidates, "children")
+		case strings.HasSuffix(p, "_child"):
+			candidates = append(candidates, strings.TrimSuffix(p, "_child")+"_children")
+		case p == "man":
+			candidates = append(candidates, "men")
+		case strings.HasSuffix(p, "_man"):
+			candidates = append(candidates, strings.TrimSuffix(p, "_man")+"_men")
+		case p == "woman":
+			candidates = append(candidates, "women")
+		case strings.HasSuffix(p, "_woman"):
+			candidates = append(candidates, strings.TrimSuffix(p, "_woman")+"_women")
+		}
+		if strings.HasSuffix(p, "fe") && len(p) > 2 {
+			candidates = append(candidates, strings.TrimSuffix(p, "fe")+"ves")
+		} else if strings.HasSuffix(p, "f") && len(p) > 1 {
+			candidates = append(candidates, strings.TrimSuffix(p, "f")+"ves")
+		}
+		if strings.HasSuffix(p, "is") && len(p) > 2 {
+			candidates = append(candidates, strings.TrimSuffix(p, "is")+"es")
+		}
+		if (strings.HasSuffix(p, "ex") || strings.HasSuffix(p, "ix")) && len(p) > 2 {
+			candidates = append(candidates, p[:len(p)-2]+"ices")
+		}
+		if len(p) > 1 && strings.HasSuffix(p, "s") {
+			candidates = append(candidates, strings.TrimSuffix(p, "s"))
 		}
 		for _, cand := range candidates {
 			if tableSet[cand] {

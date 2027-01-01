@@ -1690,3 +1690,284 @@ COMMENT ON COLUMN ghost_tbl.code IS 'orphan code comment';
 		t.Fatalf("expected ClearExisting orphan index+comment persisted, got %+v", codeRes.Nodes)
 	}
 }
+
+func TestInferRelationsIrregularAndSuffixPlurals(t *testing.T) {
+	ctx := context.Background()
+	store := memory.NewEmptyMemoryStore()
+	ddl := `
+CREATE TABLE people (id BIGINT PRIMARY KEY);
+CREATE TABLE children (id BIGINT PRIMARY KEY);
+CREATE TABLE shelves (id BIGINT PRIMARY KEY);
+CREATE TABLE matrices (id BIGINT PRIMARY KEY);
+CREATE TABLE assignments (
+  id BIGINT PRIMARY KEY,
+  contact_person_id BIGINT,
+  parent_child_id BIGINT,
+  storage_shelf_id BIGINT,
+  weight_matrix_id BIGINT
+);
+`
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL:            ddl,
+		InferRelations: true,
+	}); err != nil {
+		t.Fatalf("ImportDDLWithStore plural inference failed: %v", err)
+	}
+	for _, pair := range [][2]string{
+		{"contact_person_id", "people"},
+		{"parent_child_id", "children"},
+		{"storage_shelf_id", "shelves"},
+		{"weight_matrix_id", "matrices"},
+	} {
+		srcID := findDemoNodeID(t, store, "assignments", pair[0])
+		dstID := findDemoNodeID(t, store, pair[1], "id")
+		relRes, err := store.MatchRelation(ctx, &domain.Relation{
+			Id:       -1,
+			Type:     "INFERRED_FK",
+			FromNode: &domain.Node{Id: srcID},
+			ToNode:   &domain.Node{Id: dstID},
+		})
+		if err != nil || len(relRes.Relations) != 1 {
+			t.Fatalf("expected INFERRED_FK assignments.%s -> %s.id, got %+v (err=%v)", pair[0], pair[1], relRes, err)
+		}
+	}
+}
+
+func TestImpactAnalysisExcludesBackwardCyclicEdges(t *testing.T) {
+	ctx := context.Background()
+	store := memory.NewMemoryStore()
+	uID := findDemoNodeID(t, store, "users", "id")
+	oUID := findDemoNodeID(t, store, "orders", "user_id")
+	uName := findDemoNodeID(t, store, "users", "username")
+	catID := findDemoNodeID(t, store, "categories", "id")
+	catName := findDemoNodeID(t, store, "categories", "name")
+
+	down, err := AnalyzeImpactWithStore(ctx, store, &domain.ImpactAnalysisRequest{
+		Field:     "users.id",
+		Direction: "downstream",
+		MaxDepth:  2,
+	})
+	if err != nil {
+		t.Fatalf("downstream impact failed: %v", err)
+	}
+	sawForward := false
+	for _, r := range down.Relations {
+		if r.FromNode != nil && r.ToNode != nil {
+			if r.FromNode.Id == uID && r.ToNode.Id == oUID {
+				sawForward = true
+			}
+			if r.ToNode.Id == uID && (r.FromNode.Id == oUID || r.FromNode.Id == uName) {
+				t.Fatalf("downstream impact leaked backward edge into origin users.id: %+v", r)
+			}
+		}
+	}
+	if !sawForward {
+		t.Fatalf("expected forward edge users.id -> orders.user_id in downstream impact")
+	}
+
+	up, err := AnalyzeImpactWithStore(ctx, store, &domain.ImpactAnalysisRequest{
+		Field:     "categories.name",
+		Direction: "upstream",
+		MaxDepth:  2,
+	})
+	if err != nil {
+		t.Fatalf("upstream impact failed: %v", err)
+	}
+	for _, r := range up.Relations {
+		if r.FromNode != nil && r.ToNode != nil && r.FromNode.Id == catName && r.ToNode.Id == catID {
+			t.Fatalf("upstream impact leaked opposite-direction edge categories.name -> categories.id: %+v", r)
+		}
+	}
+
+	both, err := AnalyzeImpactWithStore(ctx, store, &domain.ImpactAnalysisRequest{
+		Field:     "users.id",
+		Direction: "both",
+		MaxDepth:  1,
+	})
+	if err != nil {
+		t.Fatalf("both impact failed: %v", err)
+	}
+	sawInto, sawOutOf := false, false
+	for _, r := range both.Relations {
+		if r.FromNode != nil && r.ToNode != nil {
+			if r.FromNode.Id == uID && r.ToNode.Id == oUID {
+				sawOutOf = true
+			}
+			if r.FromNode.Id == oUID && r.ToNode.Id == uID {
+				sawInto = true
+			}
+		}
+	}
+	if !sawOutOf || !sawInto {
+		t.Fatalf("expected both directions in direction=both impact (out=%v, in=%v)", sawOutOf, sawInto)
+	}
+}
+
+func TestDDLRenameAsIndexAndConstraintMigrations(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Single-batch RENAME AS, shorthand RENAME, RENAME INDEX, ALTER INDEX RENAME TO, RENAME CONSTRAINT + DROP CONSTRAINT
+	ddl := `
+CREATE TABLE parents (id BIGINT PRIMARY KEY);
+CREATE TABLE items_v1 (
+  id BIGINT,
+  parent_id BIGINT,
+  CONSTRAINT old_items_pk PRIMARY KEY (id),
+  CONSTRAINT old_fk_parent FOREIGN KEY (parent_id) REFERENCES parents(id)
+);
+ALTER TABLE items_v1 RENAME AS items_v2;
+ALTER TABLE items_v2 RENAME items_v3;
+ALTER TABLE items_v3 RENAME INDEX idx_a TO idx_b;
+ALTER INDEX IF EXISTS idx_b RENAME TO idx_c;
+ALTER TABLE items_v3 RENAME CONSTRAINT old_fk_parent TO new_fk_parent;
+ALTER TABLE items_v3 RENAME CONSTRAINT old_items_pk TO new_items_pk;
+ALTER TABLE items_v3 DROP CONSTRAINT new_fk_parent;
+`
+	tables, fks, err := ParseMySQLDDL(ddl)
+	if err != nil {
+		t.Fatalf("ParseMySQLDDL rename migrations failed: %v", err)
+	}
+	if len(tables) != 2 || tables[1].Table != "items_v3" || tables[1].PKConstraint != "new_items_pk" {
+		t.Fatalf("expected renamed table items_v3 with PKConstraint=new_items_pk, got %+v", tables)
+	}
+	if len(fks) != 0 {
+		t.Fatalf("expected renamed then dropped FK removed, got %+v", fks)
+	}
+
+	// 2. Two-stage incremental RENAME CONSTRAINT on FK and PK followed by DROP CONSTRAINT <new_name>
+	store := memory.NewEmptyMemoryStore()
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `
+CREATE TABLE orgs (id BIGINT PRIMARY KEY);
+CREATE TABLE members (
+  member_id BIGINT,
+  org_id BIGINT,
+  label VARCHAR(32),
+  CONSTRAINT pk_members_old PRIMARY KEY (member_id),
+  CONSTRAINT fk_members_org_old FOREIGN KEY (org_id) REFERENCES orgs(id)
+);
+`,
+	}); err != nil {
+		t.Fatalf("stage 1 import failed: %v", err)
+	}
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `
+ALTER TABLE members RENAME CONSTRAINT fk_members_org_old TO fk_members_org_new;
+ALTER TABLE members RENAME CONSTRAINT pk_members_old TO pk_members_new;
+ALTER INDEX idx_members_old RENAME TO idx_members_new;
+`,
+	}); err != nil {
+		t.Fatalf("stage 2 rename constraint/index failed: %v", err)
+	}
+	fkRes, _ := store.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "FK"})
+	if len(fkRes.Relations) != 2 || fkRes.Relations[0].Properties["constraint"] != "fk_members_org_new" {
+		t.Fatalf("expected FK constraint renamed to fk_members_org_new, got %+v", fkRes.Relations)
+	}
+	pkID := findDemoNodeID(t, store, "members", "member_id")
+	pkRes, _ := store.MatchNode(ctx, &domain.Node{Id: pkID})
+	if pkRes.Nodes[0].Properties["pk_constraint"] != "pk_members_new" {
+		t.Fatalf("expected PK constraint renamed to pk_members_new, got %+v", pkRes.Nodes[0].Properties)
+	}
+
+	// Dropping renamed PK constraint demotes member_id
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `ALTER TABLE members DROP CONSTRAINT pk_members_new;`,
+	}); err != nil {
+		t.Fatalf("stage 3 drop renamed PK constraint failed: %v", err)
+	}
+	pkAfter, _ := store.MatchNode(ctx, &domain.Node{Id: pkID})
+	if pkAfter.Nodes[0].IsUnique || pkAfter.Nodes[0].Properties["key"] != "" {
+		t.Fatalf("expected members.member_id demoted after dropping renamed PK constraint, got %+v", pkAfter.Nodes[0])
+	}
+}
+
+func TestDDLStage2RenamePropagationPostAlterLikeGeneratedAndTruncate(t *testing.T) {
+	ctx := context.Background()
+	store := memory.NewEmptyMemoryStore()
+	linkFalse := false
+
+	// Stage 1: base table
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `CREATE TABLE users (id BIGINT PRIMARY KEY, email VARCHAR(128));`,
+	}); err != nil {
+		t.Fatalf("stage 1 import failed: %v", err)
+	}
+
+	// Stage 2: index + comment referencing old table/col names, column rename, table rename,
+	// post-rename LIKE, and shorthand generated column on the cloned table, with LinkTableFields=false.
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		LinkTableFields: &linkFalse,
+		DDL: `
+CREATE UNIQUE INDEX idx_users_email ON users (email);
+COMMENT ON COLUMN users.email IS 'Primary contact';
+ALTER TABLE users RENAME COLUMN email TO primary_email;
+ALTER TABLE users RENAME TO accounts;
+CREATE TABLE accounts_archive LIKE accounts;
+ALTER TABLE accounts_archive ADD COLUMN total AS (1 + 1) STORED;
+`,
+	}); err != nil {
+		t.Fatalf("stage 2 import failed: %v", err)
+	}
+
+	accEmailID := findDemoNodeID(t, store, "accounts", "primary_email")
+	accEmailRes, _ := store.MatchNode(ctx, &domain.Node{Id: accEmailID})
+	if len(accEmailRes.Nodes) != 1 || !accEmailRes.Nodes[0].IsUnique || accEmailRes.Nodes[0].Properties["comment"] != "Primary contact" {
+		t.Fatalf("expected accounts.primary_email unique with comment='Primary contact', got %+v", accEmailRes.Nodes)
+	}
+
+	sameRels, _ := store.MatchRelation(ctx, &domain.Relation{Id: -1, Type: "SAME_TABLE"})
+	if len(sameRels.Relations) == 0 {
+		t.Fatalf("expected existing SAME_TABLE relations preserved")
+	}
+	for _, r := range sameRels.Relations {
+		if r.Properties["table"] != "accounts" {
+			t.Fatalf("expected SAME_TABLE table property updated to 'accounts', got %+v", r)
+		}
+	}
+
+	archGraph, err := GetGraphFilteredWithStore(ctx, store, "accounts_archive")
+	if err != nil {
+		t.Fatalf("GetGraphFilteredWithStore accounts_archive failed: %v", err)
+	}
+	archCols := make(map[string]domain.Node)
+	for _, n := range archGraph.Nodes {
+		n.Normalize()
+		archCols[n.DisplayName()] = n
+	}
+	if _, ok := archCols["id"]; !ok {
+		t.Fatalf("expected accounts_archive.id cloned, got %+v", archCols)
+	}
+	if _, ok := archCols["primary_email"]; !ok {
+		t.Fatalf("expected accounts_archive.primary_email cloned from renamed accounts, got %+v", archCols)
+	}
+	if _, ok := archCols["total"]; !ok {
+		t.Fatalf("expected accounts_archive.total added, got %+v", archCols)
+	}
+
+	// Verify standalone TRUNCATE TABLE is accepted as a no-op DDL migration.
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `TRUNCATE TABLE accounts_archive RESTART IDENTITY CASCADE;`,
+	}); err != nil {
+		t.Fatalf("standalone TRUNCATE TABLE failed: %v", err)
+	}
+
+	// Verify single-batch SQLite typeless generated column and shorthand AS (...) STORED Extra parsing.
+	tables, _, err := ParseMySQLDDL(`
+CREATE TABLE items (id BIGINT PRIMARY KEY, qty INT);
+ALTER TABLE items ADD COLUMN computed GENERATED ALWAYS AS (qty * 2) VIRTUAL;
+ALTER TABLE items ADD COLUMN total AS (qty * 3) STORED;
+`)
+	if err != nil {
+		t.Fatalf("ParseMySQLDDL generated columns failed: %v", err)
+	}
+	fm := make(map[string]domain.FieldInfo)
+	for _, f := range tables[0].Fields {
+		fm[f.Field] = f
+	}
+	if fm["computed"].Extra != "virtual generated" {
+		t.Fatalf("expected computed Extra='virtual generated', got %+v", fm["computed"])
+	}
+	if fm["total"].Extra != "stored generated" {
+		t.Fatalf("expected total Extra='stored generated', got %+v", fm["total"])
+	}
+}

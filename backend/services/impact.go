@@ -170,7 +170,7 @@ func AnalyzeImpactWithStore(ctx context.Context, store dao.GraphStore, req *doma
 				}
 			}
 
-			if dist[nextID] <= maxDepth {
+			if dist[nextID] <= maxDepth && (direction == "both" || dist[nextID] > d) {
 				k := edgeKey(edge.rel)
 				if !relSeen[k] {
 					relSeen[k] = true

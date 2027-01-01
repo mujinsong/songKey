@@ -18,7 +18,7 @@ class SongKeyCLITests(unittest.TestCase):
         self.assertEqual(cli.parse_props_json('{"a": 1, "b": null}'), {"a": "1", "b": ""})
         with self.assertRaises(RuntimeError):
             cli.parse_props_json("[1, 2]")
-        self.assertEqual(cli.split_csv_args(["users.id, roles.id", " orders.id "]), ["users.id", "roles.id", "orders.id"])
+        self.assertEqual(cli.split_csv_args(["users.id, roles.id", " orders.id , users.id "]), ["users.id", "roles.id", "orders.id"])
 
         summary = cli.summarize_graph({
             "Nodes": [
@@ -170,6 +170,23 @@ class SongKeyCLITests(unittest.TestCase):
         )
         self.assertEqual(calls_del_tbl[0][2], "/deleteNodes")
         self.assertEqual(calls_del_tbl[0][3], [{"label": "legacy_tbl"}])
+
+    def test_inspect_rds_switches_db_and_dedups_tables(self):
+        calls, out, _ = self._run_cli(
+            ["inspect-rds", "--database", "analytics_demo", "--tables", "events,events", "--tables", "sessions"],
+            [
+                {"attach": {"result": "analytics_demo"}},
+                {"attach": {"database": "analytics_demo", "result": ["events", "sessions"]}},
+                {"attach": {"result": {"events": [{"Field": "id"}], "sessions": [{"Field": "id"}]}}},
+            ],
+        )
+        self.assertEqual(calls[0][2], "/changeRdsDb?dbName=analytics_demo")
+        self.assertEqual(calls[1][2], "/getTableMessage")
+        self.assertEqual(calls[2][1:4], ("POST", "/getFieldMessage", ["events", "sessions"]))
+        parsed = json.loads(out)
+        self.assertEqual(parsed["database"], "analytics_demo")
+        self.assertEqual(parsed["tables"], ["events", "sessions"])
+        self.assertIn("events", parsed["fields"])
 
     def test_request_json_handles_non_200_status_code(self):
         class DummyResp:

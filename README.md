@@ -279,8 +279,8 @@ cd backend && go run .
 | **RDS 与 DDL** | `GET /getTableMessage` | 获取当前 MySQL 数据库的全部表名 |
 | | `POST /getFieldMessage` | 查询指定表数组（如 `["users","orders"]`）的字段结构 |
 | | `GET /ChangeRdsDb?dbName=xxx` | 线程安全切换 MySQL 数据库（兼容别名 `/changeRdsDb`） |
-| | `POST /syncRdsToGraph` | 一键同步指定表或全库字段、表内连通、外键与逻辑推断边（支持 `clear_existing: true` 先清空再同步） |
-| | `POST /importDdl` | 离线解析 `CREATE TABLE`（含 `CREATE TABLE ... LIKE`）、`DROP TABLE [IF EXISTS]`、`DROP INDEX [IF EXISTS]`、`ALTER TABLE ADD / MODIFY / CHANGE / RENAME / DROP [COLUMN / PRIMARY KEY / FOREIGN KEY / CONSTRAINT / INDEX]`、PostgreSQL `ALTER COLUMN`（`SET/DROP NOT NULL`、`SET/DROP DEFAULT`、`ADD GENERATED ... AS IDENTITY`）、`RENAME TABLE`、`CREATE [UNIQUE] INDEX`、`COMMENT ON COLUMN` 与 SQLite `AUTOINCREMENT`（含行内 `REFERENCES`、PostgreSQL `pg_dump` dollar-quoted 语法、复合主键 `degree` 与函数索引过滤）并幂等导入图谱（支持 `clear_existing: true` 校验成功后清空再导入） |
+| | `POST /syncRdsToGraph` | 一键同步指定表或全库字段、表内连通、外键与逻辑推断边（增量重同步会自动清理已删除列与已移除声明外键，保留自定义属性/边；支持 `clear_existing: true` 先清空再同步） |
+| | `POST /importDdl` | 离线解析 `CREATE TABLE`（含 `CREATE TABLE ... LIKE`）、`CREATE TABLE ... PARTITION OF`（作为合法无操作跳过）、`DROP TABLE [IF EXISTS]`、`DROP INDEX [IF EXISTS]`、`ALTER INDEX [IF EXISTS] ... RENAME TO`、`TRUNCATE [TABLE]`（作为合法无操作跳过）、`ALTER TABLE ADD / MODIFY / CHANGE / RENAME [AS / INDEX / KEY / CONSTRAINT / COLUMN] / DROP [COLUMN / PRIMARY KEY / FOREIGN KEY / CONSTRAINT / INDEX]`、PostgreSQL `ALTER COLUMN`（`SET/DROP NOT NULL`、`SET/DROP DEFAULT`、`ADD GENERATED ... AS IDENTITY`）、`GENERATED ... AS (...)` 与简写 `AS (...)` 生成列、`RENAME TABLE`、`CREATE [UNIQUE / FULLTEXT / SPATIAL] INDEX`、`COMMENT ON COLUMN`（支持 `$$...$$` 与 `E'...'`）与 SQLite `AUTOINCREMENT`（含行内 `REFERENCES`、复合主键 `degree` 与函数索引过滤）并幂等导入图谱（支持 `clear_existing: true` 校验成功后清空再导入） |
 
 ### `curl` 实战示例
 
@@ -375,7 +375,10 @@ curl -s -X POST http://localhost:8090/importGraph \
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 impact orders.user_id --direction both
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 import-graph --file snapshot.json --replace
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 update-node --field orders.total_amount --degree 2 --comment "订单总额"
+  python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 link --from orders.user_id --to users.id --type FK --not-to-unique
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 update-relation --from orders.user_id --to users.id --type FK --props '{"note":"owner"}'
+  python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 delete-node --table legacy_tbl
+  python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 inspect-rds --database analytics_demo --tables events,sessions
   python3 .agents/skills/songkey-graph-sql/scripts/songkey_cli.py --url http://127.0.0.1:8090 clear-graph
   ```
 

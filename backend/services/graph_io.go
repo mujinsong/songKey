@@ -172,6 +172,7 @@ func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *d
 
 	oldToNewID := make(map[int64]int64, len(normNodes))
 	keyToNewID := make(map[string]int64, len(normNodes))
+	uniqueByNewID := make(map[int64]bool, len(normNodes))
 	nodeIdxByID := make(map[int64]int, len(normNodes))
 	importedNodes := make([]domain.Node, 0, len(normNodes))
 
@@ -184,6 +185,7 @@ func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *d
 			oldToNewID[nd.Id] = merged.Id
 		}
 		keyToNewID[nd.Label+"."+nd.DisplayName()] = merged.Id
+		uniqueByNewID[merged.Id] = merged.IsUnique
 		if idx, seen := nodeIdxByID[merged.Id]; seen {
 			importedNodes[idx] = *merged
 		} else {
@@ -217,6 +219,7 @@ func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *d
 					})
 					if mErr == nil && mRes != nil && len(mRes.Nodes) == 1 {
 						keyToNewID[ep.Label+"."+col] = mRes.Nodes[0].Id
+						uniqueByNewID[mRes.Nodes[0].Id] = mRes.Nodes[0].IsUnique
 						return mRes.Nodes[0].Id, true
 					}
 				}
@@ -236,7 +239,15 @@ func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *d
 			continue
 		}
 		relType := normRelTypes[i]
-		mergedRel, err := store.MergeRelation(ctx, fromID, toID, relType, rel.Properties, rel.ToNodeIsUnique)
+		toUnique := rel.ToNodeIsUnique
+		if rel.ToUniqueOmitted() && !rel.HasExplicitToUnique() {
+			if rel.ToNode != nil && !rel.ToNode.UniqueOmitted() && rel.ToNode.IsUnique {
+				toUnique = true
+			} else {
+				toUnique = uniqueByNewID[toID]
+			}
+		}
+		mergedRel, err := store.MergeRelation(ctx, fromID, toID, relType, rel.Properties, toUnique)
 		if err != nil {
 			return nil, fmt.Errorf("merge relation (%d)-[%s]->(%d): %w", fromID, relType, toID, err)
 		}

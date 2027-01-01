@@ -429,7 +429,7 @@ func supportingPathsForSingle(allStarts []int64, targetIdx int, allPaths []domai
 
 	for len(selected) < len(allPaths) {
 		rawSub := make([]domain.RawPath, 0, len(selected))
-		seenEdges := make(map[string]bool)
+		seenPairs := make(map[string]bool)
 		inCount := make(map[int64]int)
 		selectedNodes := make(map[int64]domain.Node)
 		for _, sp := range selected {
@@ -439,20 +439,26 @@ func supportingPathsForSingle(allStarts []int64, targetIdx int, allPaths []domai
 				selectedNodes[nd.Id] = nd
 			}
 			for idx, rel := range sp.Relations {
-				k := edgeKey(rel)
-				if seenEdges[k] {
-					continue
+				var fromID, toID int64 = -1, -1
+				if rel.FromNode != nil {
+					fromID = rel.FromNode.Id
+				} else if idx < len(sp.Nodes) {
+					fromID = sp.Nodes[idx].Id
 				}
-				seenEdges[k] = true
-				toID := int64(-1)
 				if rel.ToNode != nil {
 					toID = rel.ToNode.Id
 				} else if idx+1 < len(sp.Nodes) {
 					toID = sp.Nodes[idx+1].Id
 				}
-				if toID >= 0 {
-					inCount[toID]++
+				if fromID < 0 || toID < 0 {
+					continue
 				}
+				pairKey := fmt.Sprintf("%d->%d", fromID, toID)
+				if seenPairs[pairKey] {
+					continue
+				}
+				seenPairs[pairKey] = true
+				inCount[toID]++
 			}
 		}
 
@@ -482,16 +488,18 @@ func supportingPathsForSingle(allStarts []int64, targetIdx int, allPaths []domai
 					continue
 				}
 				for idx, rel := range cand.Relations {
-					if seenEdges[edgeKey(rel)] {
-						continue
+					var fromID, toID int64 = -1, -1
+					if rel.FromNode != nil {
+						fromID = rel.FromNode.Id
+					} else if idx < len(cand.Nodes) {
+						fromID = cand.Nodes[idx].Id
 					}
-					toID := int64(-1)
 					if rel.ToNode != nil {
 						toID = rel.ToNode.Id
 					} else if idx+1 < len(cand.Nodes) {
 						toID = cand.Nodes[idx+1].Id
 					}
-					if toID >= 0 && underSatisfied[toID] {
+					if fromID >= 0 && toID >= 0 && !seenPairs[fmt.Sprintf("%d->%d", fromID, toID)] && underSatisfied[toID] {
 						chosen = i
 						break
 					}

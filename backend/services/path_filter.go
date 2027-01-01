@@ -61,7 +61,7 @@ func FilterPathsByDegree(startIDs []int64, rawPaths []domain.RawPath) *domain.Pa
 
 	for len(active) > 0 {
 		nodeDegree := make(map[int64]int)
-		seenEdges := make(map[string]bool)
+		seenPairs := make(map[string]bool)
 		edges := make([]dirEdge, 0)
 
 		for _, p := range active {
@@ -86,11 +86,11 @@ func FilterPathsByDegree(startIDs []int64, rawPaths []domain.RawPath) *domain.Pa
 				if fromID < 0 || toID < 0 {
 					continue
 				}
-				k := edgeKey(rel)
-				if seenEdges[k] {
+				pairKey := fmt.Sprintf("%d->%d", fromID, toID)
+				if seenPairs[pairKey] {
 					continue
 				}
-				seenEdges[k] = true
+				seenPairs[pairKey] = true
 				edges = append(edges, dirEdge{fromID: fromID, toID: toID})
 			}
 		}
