@@ -672,12 +672,13 @@ func (s *Server) handleManageRelation(ctx context.Context, rawArgs json.RawMessa
 		if args.ToNodeIsUnique != nil {
 			toUnique = *args.ToNodeIsUnique
 		}
-		res, err := services.SetRelationWithStore(ctx, s.Graph, &domain.Relation{
+		upRel := &domain.Relation{
 			Id:                existingRel.Id,
-			ToNodeIsUnique:    toUnique,
 			Properties:        copyStringMap(args.Properties),
 			ReplaceProperties: args.ReplaceProperties,
-		})
+		}
+		upRel.SetExplicitToUnique(toUnique)
+		res, err := services.SetRelationWithStore(ctx, s.Graph, upRel)
 		if err != nil {
 			return toolError(err.Error()), nil
 		}

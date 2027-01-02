@@ -33,14 +33,19 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 		return nil, err
 	}
 	mutatedGraph := sawRecognizedDDL
+	var preAlterPKCount map[string]int
 	if !req.ClearExisting && (len(orphanDropTables) > 0 || len(orphanDropFKs) > 0 || len(orphanAlters) > 0 || len(orphanIndexes) > 0 || len(orphanComments) > 0 || len(orphanLikes) > 0) {
 		if eg, gErr := graphStore.GetAllGraph(ctx); gErr == nil && eg != nil {
+			preAlterPKCount = make(map[string]int)
 			nodesByTable := make(map[string][]domain.Node)
 			for _, nd := range eg.Nodes {
 				nd.Normalize()
 				col := nd.DisplayName()
 				if nd.Label == "" || col == "" {
 					continue
+				}
+				if nd.Properties["key"] == "PRI" {
+					preAlterPKCount[nd.Label]++
 				}
 				nodesByTable[nd.Label] = append(nodesByTable[nd.Label], nd)
 			}
@@ -78,6 +83,7 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 				}
 				delete(nodesByTable, dt)
 				delete(hydratedIdx, dt)
+				delete(preAlterPKCount, dt)
 				mutatedGraph = true
 			}
 			pendingLikes := orphanLikes
@@ -383,6 +389,9 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 						nodesByTable[curTbl][ni] = nd
 						mutatedGraph = true
 					}
+					if preAlterPKCount != nil {
+						preAlterPKCount[curTbl] = newPKCount
+					}
 				}
 				if alterRes.newTableName != "" && alterRes.newTableName != tables[idx].Table {
 					oldT := tables[idx].Table
@@ -417,6 +426,10 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 					delete(nodesByTable, oldT)
 					delete(hydratedIdx, oldT)
 					hydratedIdx[newT] = idx
+					if cnt, has := preAlterPKCount[oldT]; has {
+						preAlterPKCount[newT] = cnt
+						delete(preAlterPKCount, oldT)
+					}
 					stage2TableRename[oldT] = newT
 					prefix := oldT + "\x00"
 					var toCopy [][2]string
@@ -559,7 +572,7 @@ func ImportDDLWithStore(ctx context.Context, graphStore dao.GraphStore, req *dom
 		}
 	}
 
-	return syncSchemaToGraph(ctx, graphStore, "ddl", tables, fks, importFK, linkTable, req.InferRelations, false)
+	return syncSchemaToGraph(ctx, graphStore, "ddl", tables, fks, importFK, linkTable, req.InferRelations, false, preAlterPKCount)
 }
 
 func materializeOrphanAddedTables(
@@ -1200,18 +1213,20 @@ func parseMySQLDDLDetailed(ddl string) ([]schemaTableInput, []domain.ForeignKeyI
 			continue
 		}
 
-		if alterRes, okAlter := parseAlterTableConstraints(stmt); okAlter {
-			if alterRes.noOpDDL {
-				sawRecognizedDDL = true
-			}
-			fks = append(fks, alterRes.fks...)
-			if !applyAlter(alterRes, false) &&
-				(len(alterRes.pkCols) > 0 || len(alterRes.uniqueCols) > 0 || len(alterRes.mulCols) > 0 ||
-					len(alterRes.addedFields) > 0 || len(alterRes.modifiedFields) > 0 ||
-					len(alterRes.defaultClearedCols) > 0 ||
-					len(alterRes.renamedFields) > 0 || len(alterRes.renamedConstraints) > 0 || len(alterRes.droppedCols) > 0 ||
-					len(alterRes.droppedFKConstraints) > 0 || alterRes.dropPK || alterRes.newTableName != "") {
-				deferredAlters = append(deferredAlters, alterRes)
+		if alterList, okAlter := parseAlterTableStatements(stmt); okAlter {
+			for _, alterRes := range alterList {
+				if alterRes.noOpDDL {
+					sawRecognizedDDL = true
+				}
+				fks = append(fks, alterRes.fks...)
+				if !applyAlter(alterRes, false) &&
+					(len(alterRes.pkCols) > 0 || len(alterRes.uniqueCols) > 0 || len(alterRes.mulCols) > 0 ||
+						len(alterRes.addedFields) > 0 || len(alterRes.modifiedFields) > 0 ||
+						len(alterRes.defaultClearedCols) > 0 ||
+						len(alterRes.renamedFields) > 0 || len(alterRes.renamedConstraints) > 0 || len(alterRes.droppedCols) > 0 ||
+						len(alterRes.droppedFKConstraints) > 0 || alterRes.dropPK || alterRes.newTableName != "") {
+					deferredAlters = append(deferredAlters, alterRes)
+				}
 			}
 			continue
 		}
@@ -1727,8 +1742,8 @@ func parseCreateTableStatement(stmt string) (schemaTableInput, []domain.ForeignK
 			continue
 
 		case upper1 == "UNIQUE":
-			cols := extractFirstParenIdentList(work)
-			if len(cols) == 1 {
+			cols, totalItems, _ := extractParenIndexColumns(work)
+			if len(cols) == 1 && totalItems == 1 {
 				uniqueSet[cols[0]] = true
 			} else {
 				for _, c := range cols {
@@ -2340,21 +2355,37 @@ func parseCommentOnColumnStatement(stmt string) (table, col, comment string, ok 
 	return table, col, unquoteCommentLiteral(tokens[0].raw), true
 }
 
-func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
+func isNonEmptyAlterResult(out alterTableResult) bool {
+	return len(out.fks) > 0 || len(out.pkCols) > 0 || len(out.uniqueCols) > 0 || len(out.mulCols) > 0 ||
+		len(out.addedFields) > 0 || len(out.modifiedFields) > 0 || len(out.defaultClearedCols) > 0 ||
+		len(out.renamedFields) > 0 || len(out.renamedConstraints) > 0 || len(out.droppedCols) > 0 || len(out.droppedFKConstraints) > 0 ||
+		out.dropPK || out.noOpDDL || out.newTableName != ""
+}
+
+func isOnlyAddPKAlter(out alterTableResult) bool {
+	return len(out.pkCols) > 0 &&
+		len(out.fks) == 0 && len(out.uniqueCols) == 0 && len(out.mulCols) == 0 &&
+		len(out.addedFields) == 0 && len(out.modifiedFields) == 0 && len(out.defaultClearedCols) == 0 &&
+		len(out.renamedFields) == 0 && len(out.renamedConstraints) == 0 && len(out.droppedCols) == 0 &&
+		len(out.droppedFKConstraints) == 0 && len(out.droppedConstraints) == 0 &&
+		!out.dropPK && !out.noOpDDL && out.newTableName == ""
+}
+
+func parseAlterTableStatements(stmt string) ([]alterTableResult, bool) {
 	trimmed := strings.TrimSpace(stmt)
 	if trimmed == "" {
-		return alterTableResult{}, false
+		return nil, false
 	}
 
 	pos := 0
 	tok, nextPos := readWordOrQuoted(trimmed, pos)
 	if !strings.EqualFold(tok, "ALTER") {
-		return alterTableResult{}, false
+		return nil, false
 	}
 	pos = nextPos
 	tok, nextPos = readWordOrQuoted(trimmed, pos)
 	if !strings.EqualFold(tok, "TABLE") {
-		return alterTableResult{}, false
+		return nil, false
 	}
 	pos = nextPos
 
@@ -2380,29 +2411,87 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 	rawTable, pos := readTableIdent(trimmed, pos)
 	tableName := cleanTableIdent(rawTable)
 	if tableName == "" {
-		return alterTableResult{}, false
+		return nil, false
 	}
 	if err := myUtils.ValidateIdentifier(tableName); err != nil {
-		return alterTableResult{}, false
+		return nil, false
 	}
 
 	rest := strings.TrimSpace(trimmed[pos:])
 	if rest == "" {
-		return alterTableResult{}, false
+		return nil, false
 	}
 
 	actions := splitTopLevelComma(rest)
-	out := alterTableResult{table: tableName}
+	var results []alterTableResult
+	curTable := tableName
 	for _, act := range actions {
-		work := strings.TrimSpace(act)
-		w1, np1 := readWordOrQuoted(work, 0)
-		if strings.EqualFold(w1, "MODIFY") {
-			colWork := strings.TrimSpace(work[np1:])
-			cw, cp := readWordOrQuoted(colWork, 0)
-			if !strings.HasPrefix(cw, `"`) && !strings.HasPrefix(cw, "`") && strings.EqualFold(cw, "COLUMN") {
-				colWork = strings.TrimSpace(colWork[cp:])
+		out := parseAlterTableAction(curTable, act)
+		if !isNonEmptyAlterResult(out) {
+			continue
+		}
+		if len(results) > 0 && isOnlyAddPKAlter(out) {
+			prev := &results[len(results)-1]
+			if prev.table == out.table && (prev.dropPK || len(prev.droppedConstraints) > 0) && prev.newTableName == "" {
+				prev.pkCols = append(prev.pkCols, out.pkCols...)
+				if out.pkConstraint != "" {
+					prev.pkConstraint = out.pkConstraint
+				}
+				continue
 			}
-			fi, isPK, isUni, pkC, fk, okCol := parseAlterAddedColumn(tableName, colWork)
+		}
+		results = append(results, out)
+		if out.newTableName != "" {
+			curTable = out.newTableName
+		}
+	}
+	if len(results) == 0 {
+		return nil, false
+	}
+	return results, true
+}
+
+func parseAlterTableAction(tableName, act string) alterTableResult {
+	out := alterTableResult{table: tableName}
+	work := strings.TrimSpace(act)
+	w1, np1 := readWordOrQuoted(work, 0)
+	if strings.EqualFold(w1, "MODIFY") {
+		colWork := strings.TrimSpace(work[np1:])
+		cw, cp := readWordOrQuoted(colWork, 0)
+		if !strings.HasPrefix(cw, `"`) && !strings.HasPrefix(cw, "`") && strings.EqualFold(cw, "COLUMN") {
+			colWork = strings.TrimSpace(colWork[cp:])
+		}
+		fi, isPK, isUni, pkC, fk, okCol := parseAlterAddedColumn(tableName, colWork)
+		if okCol {
+			if isPK {
+				fi.Key = "PRI"
+				fi.Null = "NO"
+				out.pkCols = append(out.pkCols, fi.Field)
+				if pkC != "" {
+					out.pkConstraint = pkC
+				}
+			} else if isUni {
+				fi.Key = "UNI"
+				out.uniqueCols = append(out.uniqueCols, fi.Field)
+			}
+			if fk != nil {
+				out.fks = append(out.fks, *fk)
+				out.mulCols = append(out.mulCols, fi.Field)
+			}
+			out.modifiedFields = append(out.modifiedFields, fi)
+		}
+		return out
+	}
+	if strings.EqualFold(w1, "CHANGE") {
+		colWork := strings.TrimSpace(work[np1:])
+		cw, cp := readWordOrQuoted(colWork, 0)
+		if !strings.HasPrefix(cw, `"`) && !strings.HasPrefix(cw, "`") && strings.EqualFold(cw, "COLUMN") {
+			colWork = strings.TrimSpace(colWork[cp:])
+		}
+		oldTok, afterOld := readWordOrQuoted(colWork, 0)
+		oldName := unquoteIdent(oldTok)
+		if oldName != "" && myUtils.ValidateIdentifier(oldName) == nil {
+			fi, isPK, isUni, pkC, fk, okCol := parseAlterAddedColumn(tableName, strings.TrimSpace(colWork[afterOld:]))
 			if okCol {
 				if isPK {
 					fi.Key = "PRI"
@@ -2419,198 +2508,153 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 					out.fks = append(out.fks, *fk)
 					out.mulCols = append(out.mulCols, fi.Field)
 				}
-				out.modifiedFields = append(out.modifiedFields, fi)
+				out.renamedFields = append(out.renamedFields, renamedFieldSpec{oldName: oldName, field: fi})
 			}
-			continue
 		}
-		if strings.EqualFold(w1, "CHANGE") {
-			colWork := strings.TrimSpace(work[np1:])
-			cw, cp := readWordOrQuoted(colWork, 0)
-			if !strings.HasPrefix(cw, `"`) && !strings.HasPrefix(cw, "`") && strings.EqualFold(cw, "COLUMN") {
-				colWork = strings.TrimSpace(colWork[cp:])
-			}
-			oldTok, afterOld := readWordOrQuoted(colWork, 0)
-			oldName := unquoteIdent(oldTok)
-			if oldName != "" && myUtils.ValidateIdentifier(oldName) == nil {
-				fi, isPK, isUni, pkC, fk, okCol := parseAlterAddedColumn(tableName, strings.TrimSpace(colWork[afterOld:]))
-				if okCol {
-					if isPK {
-						fi.Key = "PRI"
-						fi.Null = "NO"
-						out.pkCols = append(out.pkCols, fi.Field)
-						if pkC != "" {
-							out.pkConstraint = pkC
-						}
-					} else if isUni {
-						fi.Key = "UNI"
-						out.uniqueCols = append(out.uniqueCols, fi.Field)
-					}
-					if fk != nil {
-						out.fks = append(out.fks, *fk)
-						out.mulCols = append(out.mulCols, fi.Field)
-					}
-					out.renamedFields = append(out.renamedFields, renamedFieldSpec{oldName: oldName, field: fi})
-				}
-			}
-			continue
+		return out
+	}
+	if strings.EqualFold(w1, "ALTER") {
+		colWork := strings.TrimSpace(work[np1:])
+		cw, cp := readWordOrQuoted(colWork, 0)
+		if !strings.HasPrefix(cw, `"`) && !strings.HasPrefix(cw, "`") && strings.EqualFold(cw, "COLUMN") {
+			colWork = strings.TrimSpace(colWork[cp:])
 		}
-		if strings.EqualFold(w1, "ALTER") {
-			colWork := strings.TrimSpace(work[np1:])
-			cw, cp := readWordOrQuoted(colWork, 0)
-			if !strings.HasPrefix(cw, `"`) && !strings.HasPrefix(cw, "`") && strings.EqualFold(cw, "COLUMN") {
-				colWork = strings.TrimSpace(colWork[cp:])
-			}
-			colTok, afterCol := readWordOrQuoted(colWork, 0)
-			colName := unquoteIdent(colTok)
-			if colName != "" && myUtils.ValidateIdentifier(colName) == nil {
-				tail := strings.TrimSpace(colWork[afterCol:])
-				wNext, npNext := readWordOrQuoted(tail, 0)
-				typeRest := ""
-				if strings.EqualFold(wNext, "TYPE") {
-					typeRest = strings.TrimSpace(tail[npNext:])
-				} else if strings.EqualFold(wNext, "SET") {
-					w2, np2 := readWordOrQuoted(tail, npNext)
-					w3, np3 := readWordOrQuoted(tail, np2)
-					if strings.EqualFold(w2, "DATA") && strings.EqualFold(w3, "TYPE") {
-						typeRest = strings.TrimSpace(tail[np3:])
-					} else if strings.EqualFold(w2, "NOT") && strings.EqualFold(w3, "NULL") {
-						out.modifiedFields = append(out.modifiedFields, domain.FieldInfo{Field: colName, Null: "NO"})
-					} else if strings.EqualFold(w2, "DEFAULT") {
-						defExpr := strings.TrimSpace(tail[np2:])
-						if defExpr != "" {
-							if strings.EqualFold(defExpr, "NULL") {
+		colTok, afterCol := readWordOrQuoted(colWork, 0)
+		colName := unquoteIdent(colTok)
+		if colName != "" && myUtils.ValidateIdentifier(colName) == nil {
+			tail := strings.TrimSpace(colWork[afterCol:])
+			wNext, npNext := readWordOrQuoted(tail, 0)
+			typeRest := ""
+			if strings.EqualFold(wNext, "TYPE") {
+				typeRest = strings.TrimSpace(tail[npNext:])
+			} else if strings.EqualFold(wNext, "SET") {
+				w2, np2 := readWordOrQuoted(tail, npNext)
+				w3, np3 := readWordOrQuoted(tail, np2)
+				if strings.EqualFold(w2, "DATA") && strings.EqualFold(w3, "TYPE") {
+					typeRest = strings.TrimSpace(tail[np3:])
+				} else if strings.EqualFold(w2, "NOT") && strings.EqualFold(w3, "NULL") {
+					out.modifiedFields = append(out.modifiedFields, domain.FieldInfo{Field: colName, Null: "NO"})
+				} else if strings.EqualFold(w2, "DEFAULT") {
+					defExpr := strings.TrimSpace(tail[np2:])
+					if defExpr != "" {
+						if strings.EqualFold(defExpr, "NULL") {
+							out.defaultClearedCols = append(out.defaultClearedCols, colName)
+						} else {
+							parsed, _, _, _, _ := parseColumnDefinition(tableName, colName, "TEXT DEFAULT "+defExpr)
+							if parsed.Default == "" {
 								out.defaultClearedCols = append(out.defaultClearedCols, colName)
 							} else {
-								parsed, _, _, _, _ := parseColumnDefinition(tableName, colName, "TEXT DEFAULT "+defExpr)
-								if parsed.Default == "" {
-									out.defaultClearedCols = append(out.defaultClearedCols, colName)
-								} else {
-									out.modifiedFields = append(out.modifiedFields, domain.FieldInfo{Field: colName, Default: parsed.Default})
-								}
+								out.modifiedFields = append(out.modifiedFields, domain.FieldInfo{Field: colName, Default: parsed.Default})
 							}
 						}
 					}
-				} else if strings.EqualFold(wNext, "DROP") {
-					w2, np2 := readWordOrQuoted(tail, npNext)
-					w3, _ := readWordOrQuoted(tail, np2)
-					if strings.EqualFold(w2, "NOT") && strings.EqualFold(w3, "NULL") {
-						out.modifiedFields = append(out.modifiedFields, domain.FieldInfo{Field: colName, Null: "YES"})
-					} else if strings.EqualFold(w2, "DEFAULT") {
-						out.defaultClearedCols = append(out.defaultClearedCols, colName)
-					}
-				} else if strings.EqualFold(wNext, "ADD") {
-					w2, _ := readWordOrQuoted(tail, npNext)
-					if strings.EqualFold(w2, "GENERATED") {
-						parsed, _, _, _, _ := parseColumnDefinition(tableName, colName, "BIGINT "+strings.TrimSpace(tail[npNext:]))
-						if parsed.Extra != "" {
-							out.modifiedFields = append(out.modifiedFields, domain.FieldInfo{Field: colName, Extra: parsed.Extra})
-						}
-					}
 				}
-				if typeRest != "" {
-					fi, _, _, _, _ := parseColumnDefinition(tableName, colName, typeRest)
-					fi.Null = ""
-					if fi.Type != "" {
-						out.modifiedFields = append(out.modifiedFields, fi)
+			} else if strings.EqualFold(wNext, "DROP") {
+				w2, np2 := readWordOrQuoted(tail, npNext)
+				w3, _ := readWordOrQuoted(tail, np2)
+				if strings.EqualFold(w2, "NOT") && strings.EqualFold(w3, "NULL") {
+					out.modifiedFields = append(out.modifiedFields, domain.FieldInfo{Field: colName, Null: "YES"})
+				} else if strings.EqualFold(w2, "DEFAULT") {
+					out.defaultClearedCols = append(out.defaultClearedCols, colName)
+				}
+			} else if strings.EqualFold(wNext, "ADD") {
+				w2, _ := readWordOrQuoted(tail, npNext)
+				if strings.EqualFold(w2, "GENERATED") {
+					parsed, _, _, _, _ := parseColumnDefinition(tableName, colName, "BIGINT "+strings.TrimSpace(tail[npNext:]))
+					if parsed.Extra != "" {
+						out.modifiedFields = append(out.modifiedFields, domain.FieldInfo{Field: colName, Extra: parsed.Extra})
 					}
 				}
 			}
-			continue
+			if typeRest != "" {
+				fi, _, _, _, _ := parseColumnDefinition(tableName, colName, typeRest)
+				fi.Null = ""
+				if fi.Type != "" {
+					out.modifiedFields = append(out.modifiedFields, fi)
+				}
+			}
 		}
-		if strings.EqualFold(w1, "RENAME") {
-			rem := strings.TrimSpace(work[np1:])
-			tok1, p1 := readWordOrQuoted(rem, 0)
-			if !isQuotedIdentToken(tok1) && (strings.EqualFold(tok1, "TO") || strings.EqualFold(tok1, "AS")) {
-				rawNewTbl, _ := readTableIdent(rem, p1)
+		return out
+	}
+	if strings.EqualFold(w1, "RENAME") {
+		rem := strings.TrimSpace(work[np1:])
+		tok1, p1 := readWordOrQuoted(rem, 0)
+		if !isQuotedIdentToken(tok1) && (strings.EqualFold(tok1, "TO") || strings.EqualFold(tok1, "AS")) {
+			rawNewTbl, _ := readTableIdent(rem, p1)
+			newTbl := cleanTableIdent(rawNewTbl)
+			if newTbl != "" && myUtils.ValidateIdentifier(newTbl) == nil {
+				out.newTableName = newTbl
+			}
+		} else if !isQuotedIdentToken(tok1) && (strings.EqualFold(tok1, "INDEX") || strings.EqualFold(tok1, "KEY")) {
+			oldTok, afterOld := readWordOrQuoted(rem, p1)
+			toTok, afterTo := readWordOrQuoted(rem, afterOld)
+			newTok, _ := readWordOrQuoted(rem, afterTo)
+			oldIdx := unquoteIdent(oldTok)
+			newIdx := unquoteIdent(newTok)
+			if strings.EqualFold(toTok, "TO") &&
+				oldIdx != "" && newIdx != "" &&
+				myUtils.ValidateIdentifier(oldIdx) == nil &&
+				myUtils.ValidateIdentifier(newIdx) == nil {
+				out.noOpDDL = true
+			}
+		} else if !isQuotedIdentToken(tok1) && strings.EqualFold(tok1, "CONSTRAINT") {
+			oldTok, afterOld := readWordOrQuoted(rem, p1)
+			toTok, afterTo := readWordOrQuoted(rem, afterOld)
+			newTok, _ := readWordOrQuoted(rem, afterTo)
+			oldC := unquoteIdent(oldTok)
+			newC := unquoteIdent(newTok)
+			if strings.EqualFold(toTok, "TO") &&
+				oldC != "" && newC != "" && oldC != newC &&
+				myUtils.ValidateIdentifier(oldC) == nil &&
+				myUtils.ValidateIdentifier(newC) == nil {
+				out.renamedConstraints = append(out.renamedConstraints, [2]string{oldC, newC})
+			}
+		} else if !isQuotedIdentToken(tok1) && strings.EqualFold(tok1, "COLUMN") {
+			oldTok, afterOld := readWordOrQuoted(rem, p1)
+			toTok, afterTo := readWordOrQuoted(rem, afterOld)
+			if strings.EqualFold(toTok, "TO") {
+				newTok, _ := readWordOrQuoted(rem, afterTo)
+				oldName := unquoteIdent(oldTok)
+				newName := unquoteIdent(newTok)
+				if oldName != "" && newName != "" &&
+					myUtils.ValidateIdentifier(oldName) == nil && myUtils.ValidateIdentifier(newName) == nil {
+					out.renamedFields = append(out.renamedFields, renamedFieldSpec{
+						oldName: oldName,
+						field:   domain.FieldInfo{Field: newName},
+					})
+				}
+			}
+		} else {
+			toTok, afterTo := readWordOrQuoted(rem, p1)
+			if strings.EqualFold(toTok, "TO") {
+				newTok, _ := readWordOrQuoted(rem, afterTo)
+				oldName := unquoteIdent(tok1)
+				newName := unquoteIdent(newTok)
+				if oldName != "" && newName != "" &&
+					myUtils.ValidateIdentifier(oldName) == nil && myUtils.ValidateIdentifier(newName) == nil {
+					out.renamedFields = append(out.renamedFields, renamedFieldSpec{
+						oldName: oldName,
+						field:   domain.FieldInfo{Field: newName},
+					})
+				}
+			} else if toTok == "" || toTok == "." {
+				rawNewTbl, _ := readTableIdent(rem, 0)
 				newTbl := cleanTableIdent(rawNewTbl)
 				if newTbl != "" && myUtils.ValidateIdentifier(newTbl) == nil {
 					out.newTableName = newTbl
 				}
-			} else if !isQuotedIdentToken(tok1) && (strings.EqualFold(tok1, "INDEX") || strings.EqualFold(tok1, "KEY")) {
-				oldTok, afterOld := readWordOrQuoted(rem, p1)
-				toTok, afterTo := readWordOrQuoted(rem, afterOld)
-				newTok, _ := readWordOrQuoted(rem, afterTo)
-				oldIdx := unquoteIdent(oldTok)
-				newIdx := unquoteIdent(newTok)
-				if strings.EqualFold(toTok, "TO") &&
-					oldIdx != "" && newIdx != "" &&
-					myUtils.ValidateIdentifier(oldIdx) == nil &&
-					myUtils.ValidateIdentifier(newIdx) == nil {
-					out.noOpDDL = true
-				}
-			} else if !isQuotedIdentToken(tok1) && strings.EqualFold(tok1, "CONSTRAINT") {
-				oldTok, afterOld := readWordOrQuoted(rem, p1)
-				toTok, afterTo := readWordOrQuoted(rem, afterOld)
-				newTok, _ := readWordOrQuoted(rem, afterTo)
-				oldC := unquoteIdent(oldTok)
-				newC := unquoteIdent(newTok)
-				if strings.EqualFold(toTok, "TO") &&
-					oldC != "" && newC != "" && oldC != newC &&
-					myUtils.ValidateIdentifier(oldC) == nil &&
-					myUtils.ValidateIdentifier(newC) == nil {
-					out.renamedConstraints = append(out.renamedConstraints, [2]string{oldC, newC})
-				}
-			} else if !isQuotedIdentToken(tok1) && strings.EqualFold(tok1, "COLUMN") {
-				oldTok, afterOld := readWordOrQuoted(rem, p1)
-				toTok, afterTo := readWordOrQuoted(rem, afterOld)
-				if strings.EqualFold(toTok, "TO") {
-					newTok, _ := readWordOrQuoted(rem, afterTo)
-					oldName := unquoteIdent(oldTok)
-					newName := unquoteIdent(newTok)
-					if oldName != "" && newName != "" &&
-						myUtils.ValidateIdentifier(oldName) == nil && myUtils.ValidateIdentifier(newName) == nil {
-						out.renamedFields = append(out.renamedFields, renamedFieldSpec{
-							oldName: oldName,
-							field:   domain.FieldInfo{Field: newName},
-						})
-					}
-				}
-			} else {
-				toTok, afterTo := readWordOrQuoted(rem, p1)
-				if strings.EqualFold(toTok, "TO") {
-					newTok, _ := readWordOrQuoted(rem, afterTo)
-					oldName := unquoteIdent(tok1)
-					newName := unquoteIdent(newTok)
-					if oldName != "" && newName != "" &&
-						myUtils.ValidateIdentifier(oldName) == nil && myUtils.ValidateIdentifier(newName) == nil {
-						out.renamedFields = append(out.renamedFields, renamedFieldSpec{
-							oldName: oldName,
-							field:   domain.FieldInfo{Field: newName},
-						})
-					}
-				} else if toTok == "" || toTok == "." {
-					rawNewTbl, _ := readTableIdent(rem, 0)
-					newTbl := cleanTableIdent(rawNewTbl)
-					if newTbl != "" && myUtils.ValidateIdentifier(newTbl) == nil {
-						out.newTableName = newTbl
-					}
-				}
 			}
-			continue
 		}
-		if strings.EqualFold(w1, "DROP") {
-			rem := strings.TrimSpace(work[np1:])
-			kw1, kwEnd1 := readWordOrQuoted(rem, 0)
-			upper1 := strings.ToUpper(kw1)
-			if !isQuotedIdentToken(kw1) && upper1 == "FOREIGN" {
-				kw2, kwEnd2 := readWordOrQuoted(rem, kwEnd1)
-				if !isQuotedIdentToken(kw2) && strings.EqualFold(kw2, "KEY") {
-					cWork := strings.TrimSpace(rem[kwEnd2:])
-					tA, pA := readWordOrQuoted(cWork, 0)
-					tB, pB := readWordOrQuoted(cWork, pA)
-					if !isQuotedIdentToken(tA) && strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "EXISTS") {
-						cWork = strings.TrimSpace(cWork[pB:])
-					}
-					cTok, _ := readWordOrQuoted(cWork, 0)
-					cName := unquoteIdent(cTok)
-					if cName != "" && myUtils.ValidateIdentifier(cName) == nil {
-						out.droppedFKConstraints = append(out.droppedFKConstraints, cName)
-					}
-				}
-				continue
-			}
-			if !isQuotedIdentToken(kw1) && upper1 == "CONSTRAINT" {
-				cWork := strings.TrimSpace(rem[kwEnd1:])
+		return out
+	}
+	if strings.EqualFold(w1, "DROP") {
+		rem := strings.TrimSpace(work[np1:])
+		kw1, kwEnd1 := readWordOrQuoted(rem, 0)
+		upper1 := strings.ToUpper(kw1)
+		if !isQuotedIdentToken(kw1) && upper1 == "FOREIGN" {
+			kw2, kwEnd2 := readWordOrQuoted(rem, kwEnd1)
+			if !isQuotedIdentToken(kw2) && strings.EqualFold(kw2, "KEY") {
+				cWork := strings.TrimSpace(rem[kwEnd2:])
 				tA, pA := readWordOrQuoted(cWork, 0)
 				tB, pB := readWordOrQuoted(cWork, pA)
 				if !isQuotedIdentToken(tA) && strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "EXISTS") {
@@ -2620,143 +2664,150 @@ func parseAlterTableConstraints(stmt string) (alterTableResult, bool) {
 				cName := unquoteIdent(cTok)
 				if cName != "" && myUtils.ValidateIdentifier(cName) == nil {
 					out.droppedFKConstraints = append(out.droppedFKConstraints, cName)
-					out.droppedConstraints = append(out.droppedConstraints, cName)
 				}
-				continue
 			}
-			if !isQuotedIdentToken(kw1) && upper1 == "PRIMARY" {
-				kw2, _ := readWordOrQuoted(rem, kwEnd1)
-				if !isQuotedIdentToken(kw2) && strings.EqualFold(kw2, "KEY") {
-					out.dropPK = true
-				}
-				continue
-			}
-			if !isQuotedIdentToken(kw1) &&
-				(upper1 == "INDEX" || upper1 == "KEY" || upper1 == "CHECK") {
-				cWork := strings.TrimSpace(rem[kwEnd1:])
-				tA, pA := readWordOrQuoted(cWork, 0)
-				tB, pB := readWordOrQuoted(cWork, pA)
-				if !isQuotedIdentToken(tA) && strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "EXISTS") {
-					cWork = strings.TrimSpace(cWork[pB:])
-				}
-				cTok, _ := readWordOrQuoted(cWork, 0)
-				if name := unquoteIdent(cTok); name != "" && myUtils.ValidateIdentifier(name) == nil {
-					out.noOpDDL = true
-				}
-				continue
-			}
-			if !isQuotedIdentToken(kw1) && upper1 == "PARTITION" {
-				continue
-			}
-			colWork := rem
-			if !isQuotedIdentToken(kw1) && upper1 == "COLUMN" {
-				colWork = strings.TrimSpace(rem[kwEnd1:])
-			}
-			tA, pA := readWordOrQuoted(colWork, 0)
-			tB, pB := readWordOrQuoted(colWork, pA)
+			return out
+		}
+		if !isQuotedIdentToken(kw1) && upper1 == "CONSTRAINT" {
+			cWork := strings.TrimSpace(rem[kwEnd1:])
+			tA, pA := readWordOrQuoted(cWork, 0)
+			tB, pB := readWordOrQuoted(cWork, pA)
 			if !isQuotedIdentToken(tA) && strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "EXISTS") {
-				colWork = strings.TrimSpace(colWork[pB:])
+				cWork = strings.TrimSpace(cWork[pB:])
 			}
-			colTok, _ := readWordOrQuoted(colWork, 0)
-			colName := unquoteIdent(colTok)
-			if colName != "" && myUtils.ValidateIdentifier(colName) == nil {
-				out.droppedCols = append(out.droppedCols, colName)
+			cTok, _ := readWordOrQuoted(cWork, 0)
+			cName := unquoteIdent(cTok)
+			if cName != "" && myUtils.ValidateIdentifier(cName) == nil {
+				out.droppedFKConstraints = append(out.droppedFKConstraints, cName)
+				out.droppedConstraints = append(out.droppedConstraints, cName)
 			}
-			continue
+			return out
 		}
-		if !strings.EqualFold(w1, "ADD") {
-			continue
-		}
-		rem := strings.TrimSpace(work[np1:])
-		constraintName := ""
-		cw, cp1 := readWordOrQuoted(rem, 0)
-		if strings.EqualFold(cw, "CONSTRAINT") {
-			cNameTok, cp2 := readWordOrQuoted(rem, cp1)
-			constraintName = unquoteIdent(cNameTok)
-			rem = strings.TrimSpace(rem[cp2:])
-		}
-		kw1, kwEnd1 := readWordOrQuoted(rem, 0)
-		kw2, _ := readWordOrQuoted(rem, kwEnd1)
-		upper1 := strings.ToUpper(kw1)
-		upper2 := strings.ToUpper(kw2)
-
-		switch {
-		case upper1 == "FOREIGN" && upper2 == "KEY":
-			parsedFKs, localCols := parseForeignKeyClause(tableName, constraintName, rem)
-			out.fks = append(out.fks, parsedFKs...)
-			out.mulCols = append(out.mulCols, localCols...)
-
-		case upper1 == "PRIMARY" && upper2 == "KEY":
-			if constraintName != "" {
-				out.pkConstraint = constraintName
+		if !isQuotedIdentToken(kw1) && upper1 == "PRIMARY" {
+			kw2, _ := readWordOrQuoted(rem, kwEnd1)
+			if !isQuotedIdentToken(kw2) && strings.EqualFold(kw2, "KEY") {
+				out.dropPK = true
 			}
-			cols := extractFirstParenIdentList(rem)
-			out.pkCols = append(out.pkCols, cols...)
-
-		case upper1 == "UNIQUE":
-			cols := extractFirstParenIdentList(rem)
-			if len(cols) == 1 {
-				out.uniqueCols = append(out.uniqueCols, cols[0])
-			} else if len(cols) > 1 {
-				out.mulCols = append(out.mulCols, cols...)
+			return out
+		}
+		if !isQuotedIdentToken(kw1) &&
+			(upper1 == "INDEX" || upper1 == "KEY" || upper1 == "CHECK") {
+			cWork := strings.TrimSpace(rem[kwEnd1:])
+			tA, pA := readWordOrQuoted(cWork, 0)
+			tB, pB := readWordOrQuoted(cWork, pA)
+			if !isQuotedIdentToken(tA) && strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "EXISTS") {
+				cWork = strings.TrimSpace(cWork[pB:])
 			}
+			cTok, _ := readWordOrQuoted(cWork, 0)
+			if name := unquoteIdent(cTok); name != "" && myUtils.ValidateIdentifier(name) == nil {
+				out.noOpDDL = true
+			}
+			return out
+		}
+		if !isQuotedIdentToken(kw1) && upper1 == "PARTITION" {
+			return out
+		}
+		colWork := rem
+		if !isQuotedIdentToken(kw1) && upper1 == "COLUMN" {
+			colWork = strings.TrimSpace(rem[kwEnd1:])
+		}
+		tA, pA := readWordOrQuoted(colWork, 0)
+		tB, pB := readWordOrQuoted(colWork, pA)
+		if !isQuotedIdentToken(tA) && strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "EXISTS") {
+			colWork = strings.TrimSpace(colWork[pB:])
+		}
+		colTok, _ := readWordOrQuoted(colWork, 0)
+		colName := unquoteIdent(colTok)
+		if colName != "" && myUtils.ValidateIdentifier(colName) == nil {
+			out.droppedCols = append(out.droppedCols, colName)
+		}
+		return out
+	}
+	if !strings.EqualFold(w1, "ADD") {
+		return out
+	}
+	rem := strings.TrimSpace(work[np1:])
+	constraintName := ""
+	cw, cp1 := readWordOrQuoted(rem, 0)
+	if strings.EqualFold(cw, "CONSTRAINT") {
+		cNameTok, cp2 := readWordOrQuoted(rem, cp1)
+		constraintName = unquoteIdent(cNameTok)
+		rem = strings.TrimSpace(rem[cp2:])
+	}
+	kw1, kwEnd1 := readWordOrQuoted(rem, 0)
+	kw2, _ := readWordOrQuoted(rem, kwEnd1)
+	upper1 := strings.ToUpper(kw1)
+	upper2 := strings.ToUpper(kw2)
 
-		case upper1 == "KEY" || upper1 == "INDEX":
-			cols := extractFirstParenIdentList(rem)
+	switch {
+	case upper1 == "FOREIGN" && upper2 == "KEY":
+		parsedFKs, localCols := parseForeignKeyClause(tableName, constraintName, rem)
+		out.fks = append(out.fks, parsedFKs...)
+		out.mulCols = append(out.mulCols, localCols...)
+
+	case upper1 == "PRIMARY" && upper2 == "KEY":
+		if constraintName != "" {
+			out.pkConstraint = constraintName
+		}
+		cols := extractFirstParenIdentList(rem)
+		out.pkCols = append(out.pkCols, cols...)
+
+	case upper1 == "UNIQUE":
+		cols, totalItems, _ := extractParenIndexColumns(rem)
+		if len(cols) == 1 && totalItems == 1 {
+			out.uniqueCols = append(out.uniqueCols, cols[0])
+		} else if len(cols) > 0 {
 			out.mulCols = append(out.mulCols, cols...)
+		}
 
-		default:
-			if constraintName != "" || upper1 == "CHECK" || upper1 == "EXCLUDE" || upper1 == "FULLTEXT" || upper1 == "SPATIAL" || upper1 == "PARTITION" {
+	case upper1 == "KEY" || upper1 == "INDEX":
+		cols := extractFirstParenIdentList(rem)
+		out.mulCols = append(out.mulCols, cols...)
+
+	default:
+		if constraintName != "" || upper1 == "CHECK" || upper1 == "EXCLUDE" || upper1 == "FULLTEXT" || upper1 == "SPATIAL" || upper1 == "PARTITION" {
+			return out
+		}
+		colWork := rem
+		if !strings.HasPrefix(kw1, `"`) && !strings.HasPrefix(kw1, "`") && upper1 == "COLUMN" {
+			colWork = strings.TrimSpace(rem[kwEnd1:])
+		}
+		tA, pA := readWordOrQuoted(colWork, 0)
+		tB, pB := readWordOrQuoted(colWork, pA)
+		tC, pC := readWordOrQuoted(colWork, pB)
+		if strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "NOT") && strings.EqualFold(tC, "EXISTS") {
+			colWork = strings.TrimSpace(colWork[pC:])
+		}
+		var colClauses []string
+		if strings.HasPrefix(colWork, "(") {
+			if closeIdx := findMatchingParen(colWork, 0); closeIdx > 0 {
+				colClauses = splitTopLevelComma(colWork[1:closeIdx])
+			}
+		} else if colWork != "" {
+			colClauses = []string{colWork}
+		}
+		for _, cc := range colClauses {
+			fi, isPK, isUni, pkC, fk, okCol := parseAlterAddedColumn(tableName, strings.TrimSpace(cc))
+			if !okCol {
 				continue
 			}
-			colWork := rem
-			if !strings.HasPrefix(kw1, `"`) && !strings.HasPrefix(kw1, "`") && upper1 == "COLUMN" {
-				colWork = strings.TrimSpace(rem[kwEnd1:])
+			out.addedFields = append(out.addedFields, fi)
+			if isPK {
+				out.pkCols = append(out.pkCols, fi.Field)
+				if pkC != "" {
+					out.pkConstraint = pkC
+				}
 			}
-			tA, pA := readWordOrQuoted(colWork, 0)
-			tB, pB := readWordOrQuoted(colWork, pA)
-			tC, pC := readWordOrQuoted(colWork, pB)
-			if strings.EqualFold(tA, "IF") && strings.EqualFold(tB, "NOT") && strings.EqualFold(tC, "EXISTS") {
-				colWork = strings.TrimSpace(colWork[pC:])
+			if isUni {
+				out.uniqueCols = append(out.uniqueCols, fi.Field)
 			}
-			var colClauses []string
-			if strings.HasPrefix(colWork, "(") {
-				if closeIdx := findMatchingParen(colWork, 0); closeIdx > 0 {
-					colClauses = splitTopLevelComma(colWork[1:closeIdx])
-				}
-			} else if colWork != "" {
-				colClauses = []string{colWork}
-			}
-			for _, cc := range colClauses {
-				fi, isPK, isUni, pkC, fk, okCol := parseAlterAddedColumn(tableName, strings.TrimSpace(cc))
-				if !okCol {
-					continue
-				}
-				out.addedFields = append(out.addedFields, fi)
-				if isPK {
-					out.pkCols = append(out.pkCols, fi.Field)
-					if pkC != "" {
-						out.pkConstraint = pkC
-					}
-				}
-				if isUni {
-					out.uniqueCols = append(out.uniqueCols, fi.Field)
-				}
-				if fk != nil {
-					out.fks = append(out.fks, *fk)
-					out.mulCols = append(out.mulCols, fi.Field)
-				}
+			if fk != nil {
+				out.fks = append(out.fks, *fk)
+				out.mulCols = append(out.mulCols, fi.Field)
 			}
 		}
 	}
-
-	if len(out.fks) == 0 && len(out.pkCols) == 0 && len(out.uniqueCols) == 0 && len(out.mulCols) == 0 &&
-		len(out.addedFields) == 0 && len(out.modifiedFields) == 0 && len(out.defaultClearedCols) == 0 &&
-		len(out.renamedFields) == 0 && len(out.renamedConstraints) == 0 && len(out.droppedCols) == 0 && len(out.droppedFKConstraints) == 0 &&
-		!out.dropPK && !out.noOpDDL && out.newTableName == "" {
-		return alterTableResult{}, false
-	}
-	return out, true
+	return out
 }
 
 func parseCreateIndexStatement(stmt string) (createIndexResult, bool) {
@@ -2832,14 +2883,14 @@ func parseCreateIndexStatement(stmt string) (createIndexResult, bool) {
 	if openIdx < 0 || findMatchingParen(trimmed[pos:], openIdx) < 0 {
 		return createIndexResult{}, false
 	}
-	cols, afterCols := extractFirstParenIdentListWithPos(trimmed[pos:])
+	cols, totalItems, afterCols := extractParenIndexColumns(trimmed[pos:])
 	if len(cols) == 0 || isSpecial {
 		return createIndexResult{table: tableName, noOp: true}, true
 	}
 	hasWhere := findKeywordOutsideQuotes(trimmed[pos+afterCols:], "WHERE") >= 0
 
 	out := createIndexResult{table: tableName}
-	if isUnique && len(cols) == 1 && !hasWhere {
+	if isUnique && len(cols) == 1 && totalItems == 1 && !hasWhere {
 		out.uniqueCols = []string{cols[0]}
 	} else {
 		out.mulCols = cols
@@ -2885,6 +2936,8 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 		"CHARSET": true, "GENERATED": true, "AS": true,
 		"ON": true, "REFERENCES": true, "CHECK": true, "CONSTRAINT": true,
 		"FIRST": true, "AFTER": true, "USING": true,
+		"VISIBLE": true, "INVISIBLE": true, "STORAGE": true, "COLUMN_FORMAT": true,
+		"COMPRESSION": true, "SRID": true, "ENFORCED": true,
 	}
 
 	var typeParts []string
@@ -2944,6 +2997,18 @@ func parseColumnDefinition(tableName, colName, rest string) (fi domain.FieldInfo
 			}
 		case "AUTO_INCREMENT", "AUTOINCREMENT":
 			fi.Extra = "auto_increment"
+		case "ON":
+			if i+2 < len(tokens) && strings.EqualFold(tokens[i+1].raw, "UPDATE") && strings.HasPrefix(strings.ToUpper(tokens[i+2].raw), "CURRENT_TIMESTAMP") {
+				if fi.Extra == "" {
+					fi.Extra = "on update CURRENT_TIMESTAMP"
+				}
+				step := 3
+				if i+3 < len(tokens) && strings.HasPrefix(tokens[i+3].raw, "(") {
+					step = 4
+				}
+				i += step
+				continue
+			}
 		case "AFTER":
 			if i+1 < len(tokens) {
 				i += 2
@@ -3450,49 +3515,184 @@ func extractFirstParenIdentList(s string) []string {
 }
 
 func extractFirstParenIdentListWithPos(s string) ([]string, int) {
+	cols, _, after := extractParenIndexColumns(s)
+	return cols, after
+}
+
+func isValidIndexColumnModifierTail(rem string) bool {
+	if rem == "" {
+		return true
+	}
+	inSingle := false
+	inDouble := false
+	inBacktick := false
+	for i := 0; i < len(rem); i++ {
+		ch := rem[i]
+		if inSingle {
+			if ch == '\\' && i+1 < len(rem) {
+				i++
+			} else if ch == '\'' {
+				if i+1 < len(rem) && rem[i+1] == '\'' {
+					i++
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if inDouble {
+			if ch == '\\' && i+1 < len(rem) {
+				i++
+			} else if ch == '"' {
+				if i+1 < len(rem) && rem[i+1] == '"' {
+					i++
+				} else {
+					inDouble = false
+				}
+			}
+			continue
+		}
+		if inBacktick {
+			if ch == '`' {
+				if i+1 < len(rem) && rem[i+1] == '`' {
+					i++
+				} else {
+					inBacktick = false
+				}
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '`':
+			inBacktick = true
+		default:
+			if strings.IndexByte("+-*/%|&^=<>!:?~()", ch) >= 0 {
+				return false
+			}
+		}
+	}
+	if inSingle || inDouble || inBacktick {
+		return false
+	}
+
+	pos := 0
+	tokCount := 0
+	for pos < len(rem) {
+		for pos < len(rem) && isSpace(rem[pos]) {
+			pos++
+		}
+		if pos >= len(rem) {
+			break
+		}
+		if rem[pos] == '\'' {
+			pos++
+			closed := false
+			for pos < len(rem) {
+				if rem[pos] == '\\' && pos+1 < len(rem) {
+					pos += 2
+					continue
+				}
+				if rem[pos] == '\'' {
+					pos++
+					if pos < len(rem) && rem[pos] == '\'' {
+						pos++
+						continue
+					}
+					closed = true
+					break
+				}
+				pos++
+			}
+			if !closed {
+				return false
+			}
+			tokCount++
+			continue
+		}
+		tok, np := readWordOrQuoted(rem, pos)
+		if tok == "" || np <= pos {
+			return false
+		}
+		pos = np
+		if tok == "." {
+			if tokCount == 0 {
+				return false
+			}
+			continue
+		}
+		if isQuotedIdentToken(tok) {
+			if unquoteIdent(tok) == "" {
+				return false
+			}
+			tokCount++
+			continue
+		}
+		if myUtils.ValidateIdentifier(tok) != nil {
+			return false
+		}
+		tokCount++
+	}
+	return tokCount > 0
+}
+
+func extractParenIndexColumns(s string) ([]string, int, int) {
 	openIdx := strings.IndexByte(s, '(')
 	if openIdx < 0 {
-		return nil, len(s)
+		return nil, 0, len(s)
 	}
 	closeIdx := findMatchingParen(s, openIdx)
 	if closeIdx < 0 {
-		return nil, len(s)
+		return nil, 0, len(s)
 	}
 	inner := s[openIdx+1 : closeIdx]
 	rawParts := splitTopLevelComma(inner)
 	cols := make([]string, 0, len(rawParts))
+	totalItems := 0
 	for _, p := range rawParts {
 		trimmedPart := strings.TrimSpace(p)
+		if trimmedPart == "" {
+			continue
+		}
+		totalItems++
 		tok, nextPos := readWordOrQuoted(trimmedPart, 0)
 		ident := unquoteIdent(tok)
 		if ident == "" || myUtils.ValidateIdentifier(ident) != nil {
 			continue
 		}
-		if !isQuotedIdentToken(tok) {
-			rem := strings.TrimSpace(trimmedPart[nextPos:])
-			if strings.HasPrefix(rem, "(") {
-				closeP := findMatchingParen(rem, 0)
-				isPrefixLen := false
-				if closeP > 1 {
-					innerDigits := strings.TrimSpace(rem[1:closeP])
-					if innerDigits != "" {
-						isPrefixLen = true
-						for k := 0; k < len(innerDigits); k++ {
-							if innerDigits[k] < '0' || innerDigits[k] > '9' {
-								isPrefixLen = false
-								break
-							}
+		rem := strings.TrimSpace(trimmedPart[nextPos:])
+		if strings.HasPrefix(rem, "(") {
+			if isQuotedIdentToken(tok) {
+				continue
+			}
+			closeP := findMatchingParen(rem, 0)
+			isPrefixLen := false
+			if closeP > 1 {
+				innerDigits := strings.TrimSpace(rem[1:closeP])
+				if innerDigits != "" {
+					isPrefixLen = true
+					for k := 0; k < len(innerDigits); k++ {
+						if innerDigits[k] < '0' || innerDigits[k] > '9' {
+							isPrefixLen = false
+							break
 						}
 					}
 				}
-				if !isPrefixLen {
-					continue
-				}
 			}
+			if !isPrefixLen {
+				continue
+			}
+			rem = strings.TrimSpace(rem[closeP+1:])
+		}
+		if !isValidIndexColumnModifierTail(rem) {
+			continue
 		}
 		cols = append(cols, ident)
 	}
-	return cols, closeIdx + 1
+	return cols, totalItems, closeIdx + 1
 }
 
 func findKeywordOutsideQuotes(s, kw string) int {

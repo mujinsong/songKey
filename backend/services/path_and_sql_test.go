@@ -1870,3 +1870,124 @@ func TestImportGraphJSONOmittedToNodeIsUniqueInheritsTargetUniqueness(t *testing
 		t.Fatalf("expected explicit to_node_is_unique=false to be preserved, got %+v", customRes.Relations)
 	}
 }
+
+func TestSyncRDSDropCompositePKColumnResetsDegreeAndLabelNameDirectSQL(t *testing.T) {
+	ctx := context.Background()
+	graphStore := memory.NewEmptyMemoryStore()
+	rds := &mutableRDSStore{
+		db:     "auth",
+		tables: []string{"user_roles"},
+		fields: map[string][]domain.FieldInfo{
+			"user_roles": {
+				{Field: "user_id", Type: "bigint", Key: "PRI"},
+				{Field: "role_id", Type: "bigint", Key: "PRI"},
+				{Field: "granted_at", Type: "timestamp"},
+				{Field: "audit_note", Type: "text"},
+			},
+		},
+	}
+
+	if _, err := SyncRDSToGraphWithStore(ctx, rds, graphStore, &domain.SyncRDSRequest{}); err != nil {
+		t.Fatalf("initial composite PK sync failed: %v", err)
+	}
+	auditID := findDemoNodeID(t, graphStore, "user_roles", "audit_note")
+	if _, err := graphStore.SetNode(ctx, &domain.Node{Id: auditID, Label: "user_roles", Name: "audit_note", Degree: 4}); err != nil {
+		t.Fatalf("set custom degree=4 failed: %v", err)
+	}
+
+	// Drop role_id from RDS and re-sync; granted_at must reset from degree=2 to 1 while audit_note stays 4
+	rds.fields["user_roles"] = []domain.FieldInfo{
+		{Field: "user_id", Type: "bigint", Key: "PRI"},
+		{Field: "granted_at", Type: "timestamp"},
+		{Field: "audit_note", Type: "text"},
+	}
+	if _, err := SyncRDSToGraphWithStore(ctx, rds, graphStore, &domain.SyncRDSRequest{}); err != nil {
+		t.Fatalf("second sync after dropping role_id failed: %v", err)
+	}
+	grantedID := findDemoNodeID(t, graphStore, "user_roles", "granted_at")
+	grantedRes, _ := graphStore.MatchNode(ctx, &domain.Node{Id: grantedID})
+	if len(grantedRes.Nodes) != 1 || grantedRes.Nodes[0].Degree != 1 {
+		t.Fatalf("expected user_roles.granted_at degree reset from 2 to 1, got %+v", grantedRes.Nodes)
+	}
+	auditRes, _ := graphStore.MatchNode(ctx, &domain.Node{Id: auditID})
+	if len(auditRes.Nodes) != 1 || auditRes.Nodes[0].Degree != 4 {
+		t.Fatalf("expected user_roles.audit_note custom degree=4 preserved, got %+v", auditRes.Nodes)
+	}
+
+	// Direct-subgraph GenerateSQLWithStore with omitted-ID (Id=-1) label+name endpoints (store == nil)
+	noStoreSQL, err := GenerateSQLWithStore(ctx, nil, &domain.GenerateSQLRequest{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"orders.order_no"},
+		Relations: []domain.Relation{
+			{
+				Id:       -1,
+				FromNode: &domain.Node{Id: -1, Label: "users", Name: "id", IsUnique: true},
+				ToNode:   &domain.Node{Id: -1, Label: "orders", Name: "user_id"},
+				Type:     "FK",
+			},
+			{
+				Id:       -1,
+				FromNode: &domain.Node{Id: -1, Label: "orders", Name: "user_id"},
+				ToNode:   &domain.Node{Id: -1, Label: "orders", Name: "order_no"},
+				Type:     "SAME_TABLE",
+			},
+		},
+	})
+	if err != nil || !strings.Contains(noStoreSQL.SQL, "FROM `users` AS `t0`") ||
+		!strings.Contains(noStoreSQL.SQL, "LEFT JOIN `orders` AS `t1` ON `t0`.`id` = `t1`.`user_id`") ||
+		!strings.Contains(noStoreSQL.SQL, "`t1`.`order_no`") {
+		t.Fatalf("expected valid direct SQL with omitted-ID nodes (store=nil), got %+v (err=%v)", noStoreSQL, err)
+	}
+
+	// Direct-subgraph GenerateSQLWithStore with omitted-ID (Id=-1) label+name endpoints (store != nil)
+	demo := memory.NewMemoryStore()
+	withStoreSQL, err := GenerateSQLWithStore(ctx, demo, &domain.GenerateSQLRequest{
+		StartFields: []string{"users.id"},
+		EndFields:   []string{"orders.order_no"},
+		Relations: []domain.Relation{
+			{
+				Id:       -1,
+				FromNode: &domain.Node{Id: -1, Label: "users", Name: "id"},
+				ToNode:   &domain.Node{Id: -1, Label: "orders", Name: "user_id"},
+				Type:     "FK",
+			},
+		},
+	})
+	if err != nil || !strings.Contains(withStoreSQL.SQL, "FROM `users` AS `t0`") ||
+		!strings.Contains(withStoreSQL.SQL, "LEFT JOIN `orders` AS `t1` ON `t0`.`id` = `t1`.`user_id`") {
+		t.Fatalf("expected valid direct SQL with omitted-ID nodes (store!=nil), got %+v (err=%v)", withStoreSQL, err)
+	}
+}
+
+func TestImportGraphRejectsNegativeDegreeAtomically(t *testing.T) {
+	ctx := context.Background()
+	store := memory.NewMemoryStore()
+	before, err := store.GetAllGraph(ctx)
+	if err != nil || len(before.Nodes) == 0 || len(before.Relations) == 0 {
+		t.Fatalf("expected seeded demo graph, got err=%v nodes=%d rels=%d", err, len(before.Nodes), len(before.Relations))
+	}
+
+	if _, err := ImportGraphWithStore(ctx, store, &domain.GraphSnapshot{
+		Mode: "replace",
+		Nodes: []domain.Node{
+			{Id: 1, Label: "bad", Name: "col", Degree: -2},
+		},
+	}); err == nil {
+		t.Fatalf("expected error on replace import with negative Degree")
+	}
+
+	if _, err := ImportGraphWithStore(ctx, store, &domain.GraphSnapshot{
+		Mode: "replace",
+		Nodes: []domain.Node{
+			{Id: 1, Label: "bad", Name: "col", Properties: map[string]string{"degree": "-3"}},
+		},
+	}); err == nil {
+		t.Fatalf("expected error on replace import with negative properties.degree")
+	}
+
+	after, _ := store.GetAllGraph(ctx)
+	if len(after.Nodes) != len(before.Nodes) || len(after.Relations) != len(before.Relations) {
+		t.Fatalf("expected graph untouched after rejected replace import: before=%d/%d after=%d/%d",
+			len(before.Nodes), len(before.Relations), len(after.Nodes), len(after.Relations))
+	}
+}

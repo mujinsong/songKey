@@ -120,19 +120,30 @@
       state.relations = g.Relations || [];
 
       const nodeById = new Map(state.nodes.map((n) => [n.id, n]));
+      const relById = new Map(state.relations.map((r) => [r.id, r]));
       state.startIds = state.startIds.filter((id) => nodeById.has(id));
       state.endIds = state.endIds.filter((id) => nodeById.has(id));
       if (state.lastQueryResult) {
         const resultNodes = state.lastQueryResult.Nodes || [];
+        const resultRels = state.lastQueryResult.Relations || [];
         const isStaleNode = (n) => {
           const live = nodeById.get(n.id);
-          return !live || live.label !== n.label || nodeFieldName(live) !== nodeFieldName(n);
+          return (
+            !live ||
+            live.label !== n.label ||
+            nodeFieldName(live) !== nodeFieldName(n) ||
+            (live.degree || 1) !== (n.degree || 1)
+          );
         };
         const hasMissingResultNode = resultNodes.some(isStaleNode);
         const hasMissingPathNode = (state.lastQueryResult.paths || []).some((p) =>
           (p.nodes || []).some(isStaleNode)
         );
-        if (hasMissingResultNode || hasMissingPathNode) {
+        const hasMissingResultRel = resultRels.some((r) => !relById.has(r.id));
+        const hasMissingPathRel = (state.lastQueryResult.paths || []).some((p) =>
+          (p.relations || []).some((r) => !relById.has(r.id))
+        );
+        if (hasMissingResultNode || hasMissingPathNode || hasMissingResultRel || hasMissingPathRel) {
           resetQueryOutput();
         }
       }

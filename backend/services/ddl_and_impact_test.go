@@ -1971,3 +1971,206 @@ ALTER TABLE items ADD COLUMN total AS (qty * 3) STORED;
 		t.Fatalf("expected total Extra='stored generated', got %+v", fm["total"])
 	}
 }
+
+func TestDDLDropCompositePKColumnResetsInferredDegreeAndExpressionUniqueIndex(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Two-stage 2-col composite PK dropping one PK column resets inferred degree=2 -> 1 while preserving custom degree=4
+	store := memory.NewEmptyMemoryStore()
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `
+CREATE TABLE user_roles (
+  user_id BIGINT NOT NULL,
+  role_id BIGINT NOT NULL,
+  granted_at TIMESTAMP,
+  audit_note TEXT,
+  PRIMARY KEY (user_id, role_id)
+);`,
+	}); err != nil {
+		t.Fatalf("stage 1 import failed: %v", err)
+	}
+	auditID := findDemoNodeID(t, store, "user_roles", "audit_note")
+	if _, err := store.SetNode(ctx, &domain.Node{Id: auditID, Label: "user_roles", Name: "audit_note", Degree: 4}); err != nil {
+		t.Fatalf("set custom degree=4 failed: %v", err)
+	}
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `ALTER TABLE user_roles DROP COLUMN role_id;`,
+	}); err != nil {
+		t.Fatalf("stage 2 drop PK column failed: %v", err)
+	}
+	uidID := findDemoNodeID(t, store, "user_roles", "user_id")
+	uidRes, _ := store.MatchNode(ctx, &domain.Node{Id: uidID})
+	if len(uidRes.Nodes) != 1 || !uidRes.Nodes[0].IsUnique {
+		t.Fatalf("expected user_roles.user_id promoted to unique=true, got %+v", uidRes.Nodes)
+	}
+	grantedID := findDemoNodeID(t, store, "user_roles", "granted_at")
+	grantedRes, _ := store.MatchNode(ctx, &domain.Node{Id: grantedID})
+	if len(grantedRes.Nodes) != 1 || grantedRes.Nodes[0].Degree != 1 {
+		t.Fatalf("expected user_roles.granted_at degree reset to 1, got %+v", grantedRes.Nodes)
+	}
+	auditRes, _ := store.MatchNode(ctx, &domain.Node{Id: auditID})
+	if len(auditRes.Nodes) != 1 || auditRes.Nodes[0].Degree != 4 {
+		t.Fatalf("expected user_roles.audit_note custom degree=4 preserved, got %+v", auditRes.Nodes)
+	}
+	pathRes, err := QueryPathWithStore(ctx, store, &domain.RelationQuery{
+		StartFields: []string{"user_roles.user_id"},
+		EndFields:   []string{"user_roles.granted_at"},
+		Max:         4,
+	})
+	if err != nil || len(pathRes.Paths) == 0 {
+		t.Fatalf("expected user_roles.granted_at reachable from user_roles.user_id after dropping role_id, got %+v (err=%v)", pathRes, err)
+	}
+
+	// 2. Three-column composite PK (a, b, c) dropping c resets val from degree=3 to degree=2
+	store3 := memory.NewEmptyMemoryStore()
+	if _, err := ImportDDLWithStore(ctx, store3, &domain.ImportDDLRequest{
+		DDL: `CREATE TABLE tri (a INT NOT NULL, b INT NOT NULL, c INT NOT NULL, val TEXT, PRIMARY KEY (a, b, c));`,
+	}); err != nil {
+		t.Fatalf("tri stage 1 failed: %v", err)
+	}
+	if _, err := ImportDDLWithStore(ctx, store3, &domain.ImportDDLRequest{
+		DDL: `ALTER TABLE tri DROP COLUMN c;`,
+	}); err != nil {
+		t.Fatalf("tri stage 2 failed: %v", err)
+	}
+	valID := findDemoNodeID(t, store3, "tri", "val")
+	valRes, _ := store3.MatchNode(ctx, &domain.Node{Id: valID})
+	if len(valRes.Nodes) != 1 || valRes.Nodes[0].Degree != 2 {
+		t.Fatalf("expected tri.val degree reset from 3 to 2, got %+v", valRes.Nodes)
+	}
+
+	// 3. Composite expression unique index, operator expression unique indexes, quoted func call, and valid COLLATE modifier
+	idxDDL := `
+CREATE TABLE users (
+  id BIGINT PRIMARY KEY,
+  tenant_id BIGINT NOT NULL,
+  email VARCHAR(128),
+  first_name VARCHAR(64),
+  last_name VARCHAR(64)
+);
+CREATE TABLE orders (
+  id BIGINT PRIMARY KEY,
+  total_amount DECIMAL(10,2),
+  tax_amount DECIMAL(10,2)
+);
+CREATE UNIQUE INDEX uk_users_tenant_email ON users (tenant_id, lower(email));
+CREATE UNIQUE INDEX uk_users_fullname ON users ("first_name" || ' ' || "last_name");
+CREATE UNIQUE INDEX uk_users_quoted_fn ON users ("lower"(email));
+CREATE UNIQUE INDEX uk_email_coll ON users (email COLLATE "C" DESC NULLS LAST);
+CREATE UNIQUE INDEX idx_orders_expr ON orders (total_amount + tax_amount);
+`
+	tables, _, err := ParseMySQLDDL(idxDDL)
+	if err != nil {
+		t.Fatalf("ParseMySQLDDL expression unique indexes failed: %v", err)
+	}
+	if len(tables) != 2 {
+		t.Fatalf("expected 2 tables, got %+v", tables)
+	}
+	uf := make(map[string]domain.FieldInfo)
+	for _, f := range tables[0].Fields {
+		uf[f.Field] = f
+	}
+	of := make(map[string]domain.FieldInfo)
+	for _, f := range tables[1].Fields {
+		of[f.Field] = f
+	}
+	if uf["tenant_id"].Key != "MUL" {
+		t.Fatalf("expected tenant_id in (tenant_id, lower(email)) marked MUL (not UNI), got %+v", uf["tenant_id"])
+	}
+	if uf["first_name"].Key == "UNI" {
+		t.Fatalf("expected concat expression index not to mark first_name UNI, got %+v", uf["first_name"])
+	}
+	if uf["email"].Key != "UNI" {
+		t.Fatalf("expected valid COLLATE/DESC/NULLS LAST unique index to mark email UNI, got %+v", uf["email"])
+	}
+	if of["total_amount"].Key == "UNI" {
+		t.Fatalf("expected arithmetic expression index not to mark total_amount UNI, got %+v", of["total_amount"])
+	}
+}
+
+func TestDDLSequentialMultiActionAlterAndColumnStorageModifiers(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Single-batch sequential multi-action ALTER TABLE + storage/visibility options + ON UPDATE CURRENT_TIMESTAMP
+	ddl := `
+CREATE TABLE users (
+  id BIGINT PRIMARY KEY,
+  email VARCHAR(128),
+  nick VARCHAR(64)
+);
+ALTER TABLE users DROP COLUMN email, ADD COLUMN email TEXT NOT NULL;
+ALTER TABLE users RENAME COLUMN nick TO display_name, MODIFY COLUMN display_name VARCHAR(128) UNIQUE;
+ALTER TABLE users
+  RENAME TO accounts,
+  ADD COLUMN secret VARCHAR(64) INVISIBLE,
+  ADD COLUMN payload JSONB COMPRESSION lz4,
+  ADD COLUMN updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP;
+`
+	tables, _, err := ParseMySQLDDL(ddl)
+	if err != nil {
+		t.Fatalf("ParseMySQLDDL sequential ALTER failed: %v", err)
+	}
+	if len(tables) != 1 || tables[0].Table != "accounts" {
+		t.Fatalf("expected single renamed table accounts, got %+v", tables)
+	}
+	fm := make(map[string]domain.FieldInfo, len(tables[0].Fields))
+	for _, f := range tables[0].Fields {
+		fm[f.Field] = f
+	}
+	if fm["email"].Type != "text" || fm["email"].Null != "NO" {
+		t.Fatalf("expected re-added email TEXT NOT NULL, got %+v", fm["email"])
+	}
+	if _, hasNick := fm["nick"]; hasNick {
+		t.Fatalf("expected nick renamed to display_name, got %+v", fm)
+	}
+	if fm["display_name"].Type != "varchar(128)" || fm["display_name"].Key != "UNI" {
+		t.Fatalf("expected display_name varchar(128) UNI, got %+v", fm["display_name"])
+	}
+	if fm["secret"].Type != "varchar(64)" {
+		t.Fatalf("expected secret type varchar(64) without INVISIBLE leak, got %+v", fm["secret"])
+	}
+	if fm["payload"].Type != "jsonb" {
+		t.Fatalf("expected payload type jsonb without COMPRESSION leak, got %+v", fm["payload"])
+	}
+	if fm["updated_at"].Extra != "on update CURRENT_TIMESTAMP" {
+		t.Fatalf("expected updated_at Extra='on update CURRENT_TIMESTAMP', got %+v", fm["updated_at"])
+	}
+
+	// 2. Two-stage sequential multi-action ALTER TABLE in ImportDDLWithStore
+	store := memory.NewEmptyMemoryStore()
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `CREATE TABLE users (id BIGINT PRIMARY KEY, email VARCHAR(128), nick VARCHAR(64));`,
+	}); err != nil {
+		t.Fatalf("stage 1 import failed: %v", err)
+	}
+	if _, err := ImportDDLWithStore(ctx, store, &domain.ImportDDLRequest{
+		DDL: `
+ALTER TABLE users DROP COLUMN email, ADD COLUMN email TEXT NOT NULL;
+ALTER TABLE users RENAME COLUMN nick TO display_name, MODIFY COLUMN display_name VARCHAR(128) UNIQUE;
+ALTER TABLE users RENAME TO accounts, ADD COLUMN secret VARCHAR(64) INVISIBLE;
+`,
+	}); err != nil {
+		t.Fatalf("stage 2 sequential ALTER import failed: %v", err)
+	}
+	accGraph, err := GetGraphFilteredWithStore(ctx, store, "accounts")
+	if err != nil {
+		t.Fatalf("GetGraphFilteredWithStore accounts failed: %v", err)
+	}
+	byCol := make(map[string]domain.Node, len(accGraph.Nodes))
+	for _, n := range accGraph.Nodes {
+		n.Normalize()
+		byCol[n.DisplayName()] = n
+	}
+	if len(byCol) != 4 {
+		t.Fatalf("expected 4 unique columns on accounts (id, email, display_name, secret), got %+v", byCol)
+	}
+	if byCol["email"].Properties["type"] != "text" {
+		t.Fatalf("expected accounts.email type=text, got %+v", byCol["email"])
+	}
+	if !byCol["display_name"].IsUnique || byCol["display_name"].Properties["type"] != "varchar(128)" {
+		t.Fatalf("expected accounts.display_name unique varchar(128), got %+v", byCol["display_name"])
+	}
+	if byCol["secret"].Properties["type"] != "varchar(64)" {
+		t.Fatalf("expected accounts.secret type=varchar(64), got %+v", byCol["secret"])
+	}
+}

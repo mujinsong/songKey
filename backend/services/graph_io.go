@@ -7,6 +7,7 @@ import (
 	"songKey/domain"
 	"songKey/myUtils"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -115,6 +116,14 @@ func ImportGraphWithStore(ctx context.Context, store dao.GraphStore, snapshot *d
 
 	normNodes := make([]domain.Node, len(snapshot.Nodes))
 	for i, nd := range snapshot.Nodes {
+		if nd.Degree < 0 {
+			return nil, fmt.Errorf("invalid imported node degree %d: node degree must be >= 1", nd.Degree)
+		}
+		if rawDeg := strings.TrimSpace(nd.Properties["degree"]); rawDeg != "" {
+			if parsedDeg, err := strconv.Atoi(rawDeg); err == nil && parsedDeg < 0 {
+				return nil, fmt.Errorf("invalid imported node degree %d: node degree must be >= 1", parsedDeg)
+			}
+		}
 		nd.Normalize()
 		if nd.Label == "" {
 			return nil, fmt.Errorf("imported node (id=%d) is missing label", nd.Id)

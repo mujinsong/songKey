@@ -113,12 +113,14 @@ func SyncRDSToGraphWithStore(ctx context.Context, rdsStore dao.RDSStore, graphSt
 			return nil, fmt.Errorf("fetch foreign keys: %w", err)
 		}
 	}
+	var preDeletePKCount map[string]int
 	if req.ClearExisting {
 		if err := graphStore.ClearGraph(ctx); err != nil {
 			return nil, fmt.Errorf("clear graph before RDS sync: %w", err)
 		}
 	} else if len(tableInputs) > 0 {
 		if preSyncGraph, gErr := graphStore.GetAllGraph(ctx); gErr == nil && preSyncGraph != nil {
+			preDeletePKCount = make(map[string]int)
 			liveColsByTable := make(map[string]map[string]bool, len(tableInputs))
 			for _, ti := range tableInputs {
 				cols := make(map[string]bool, len(ti.Fields))
@@ -130,6 +132,9 @@ func SyncRDSToGraphWithStore(ctx context.Context, rdsStore dao.RDSStore, graphSt
 			var staleColNodes []*domain.Node
 			for _, nd := range preSyncGraph.Nodes {
 				nd.Normalize()
+				if nd.Properties["key"] == "PRI" && nd.Label != "" {
+					preDeletePKCount[nd.Label]++
+				}
 				liveCols, synced := liveColsByTable[nd.Label]
 				if !synced {
 					continue
@@ -146,7 +151,7 @@ func SyncRDSToGraphWithStore(ctx context.Context, rdsStore dao.RDSStore, graphSt
 		}
 	}
 
-	return syncSchemaToGraph(ctx, graphStore, rdsStore.CurrentDB(), tableInputs, fks, importFK, linkTable, req.InferRelations, !req.ClearExisting)
+	return syncSchemaToGraph(ctx, graphStore, rdsStore.CurrentDB(), tableInputs, fks, importFK, linkTable, req.InferRelations, !req.ClearExisting, preDeletePKCount)
 }
 
 func syncSchemaToGraph(
@@ -159,6 +164,7 @@ func syncSchemaToGraph(
 	linkTable bool,
 	inferRelations bool,
 	pruneStaleRDSFKs bool,
+	priorPKCountOverride map[string]int,
 ) (*domain.SyncRDSResult, error) {
 	if graphStore == nil {
 		return nil, fmt.Errorf("graph store is not initialized")
@@ -198,6 +204,11 @@ func syncSchemaToGraph(
 			if nd.Properties["key"] == "PRI" {
 				priorPKCount[nd.Label]++
 			}
+		}
+	}
+	for tbl, cnt := range priorPKCountOverride {
+		if cnt > priorPKCount[tbl] {
+			priorPKCount[tbl] = cnt
 		}
 	}
 

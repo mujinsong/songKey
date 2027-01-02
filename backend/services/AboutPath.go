@@ -641,32 +641,115 @@ func GenerateSQLWithStore(ctx context.Context, store dao.GraphStore, req *domain
 		return nil, fmt.Errorf("provide either start_node/end_node (or start_fields/end_fields) or nodes/relations")
 	}
 
-	combinedNodes := make([]domain.Node, 0, len(req.Nodes)+2*len(req.Relations))
-	seenNodeID := make(map[int64]bool, len(req.Nodes))
+	maxID := int64(0)
 	for _, n := range req.Nodes {
-		if n.Id >= 0 {
-			seenNodeID[n.Id] = true
+		if n.Id > maxID {
+			maxID = n.Id
 		}
-		combinedNodes = append(combinedNodes, n)
-	}
-	addEndpointNode := func(ep *domain.Node) {
-		if ep == nil || ep.Id < 0 || seenNodeID[ep.Id] {
-			return
-		}
-		nd := *ep
-		nd.Normalize()
-		if nd.Label == "" && store != nil {
-			if mRes, mErr := store.MatchNode(ctx, &domain.Node{Id: nd.Id}); mErr == nil && mRes != nil && len(mRes.Nodes) > 0 {
-				nd = mRes.Nodes[0]
-				nd.Normalize()
-			}
-		}
-		seenNodeID[nd.Id] = true
-		combinedNodes = append(combinedNodes, nd)
 	}
 	for _, rel := range req.Relations {
-		addEndpointNode(rel.FromNode)
-		addEndpointNode(rel.ToNode)
+		if rel.FromNode != nil && rel.FromNode.Id > maxID {
+			maxID = rel.FromNode.Id
+		}
+		if rel.ToNode != nil && rel.ToNode.Id > maxID {
+			maxID = rel.ToNode.Id
+		}
+	}
+	nextSynthID := maxID + 1
+	allocSynth := func() int64 {
+		id := nextSynthID
+		nextSynthID++
+		return id
+	}
+
+	combinedNodes := make([]domain.Node, 0, len(req.Nodes)+2*len(req.Relations))
+	seenNodeID := make(map[int64]bool, len(req.Nodes))
+	idByTableCol := make(map[string]int64, len(req.Nodes))
+	ensureSubgraphNode := func(raw domain.Node) (domain.Node, bool) {
+		raw.Normalize()
+		lbl := strings.TrimSpace(raw.Label)
+		col := strings.TrimSpace(raw.DisplayName())
+		if raw.Id >= 0 {
+			if lbl == "" && store != nil {
+				if mRes, mErr := store.MatchNode(ctx, &domain.Node{Id: raw.Id}); mErr == nil && mRes != nil && len(mRes.Nodes) > 0 {
+					raw = mRes.Nodes[0]
+					raw.Normalize()
+					lbl = strings.TrimSpace(raw.Label)
+					col = strings.TrimSpace(raw.DisplayName())
+				}
+			}
+			if lbl != "" && col != "" {
+				idByTableCol[lbl+"\x00"+col] = raw.Id
+			}
+			if !seenNodeID[raw.Id] {
+				seenNodeID[raw.Id] = true
+				combinedNodes = append(combinedNodes, raw)
+			}
+			return raw, true
+		}
+		if lbl == "" || col == "" {
+			return raw, false
+		}
+		tcKey := lbl + "\x00" + col
+		if existingID, ok := idByTableCol[tcKey]; ok {
+			raw.Id = existingID
+			return raw, true
+		}
+		if store != nil && myUtils.ValidateIdentifier(lbl) == nil && myUtils.ValidateIdentifier(col) == nil {
+			mRes, mErr := store.MatchNode(ctx, &domain.Node{
+				Id:         -1,
+				Label:      lbl,
+				Name:       col,
+				Properties: map[string]string{"name": col},
+			})
+			if mErr == nil && mRes != nil && len(mRes.Nodes) == 1 {
+				matched := mRes.Nodes[0]
+				matched.Normalize()
+				raw.Id = matched.Id
+				if !raw.IsUnique {
+					raw.IsUnique = matched.IsUnique
+				}
+				if raw.Degree <= 0 {
+					raw.Degree = matched.Degree
+				}
+				for k, v := range matched.Properties {
+					if _, has := raw.Properties[k]; !has {
+						raw.Properties[k] = v
+					}
+				}
+				raw.Normalize()
+			}
+		}
+		if raw.Id < 0 {
+			raw.Id = allocSynth()
+		}
+		idByTableCol[tcKey] = raw.Id
+		if !seenNodeID[raw.Id] {
+			seenNodeID[raw.Id] = true
+			combinedNodes = append(combinedNodes, raw)
+		}
+		return raw, true
+	}
+
+	for _, n := range req.Nodes {
+		_, _ = ensureSubgraphNode(n)
+	}
+	hydratedRels := make([]domain.Relation, 0, len(req.Relations))
+	for _, rel := range req.Relations {
+		rCopy := rel
+		if rel.FromNode != nil {
+			if fn, ok := ensureSubgraphNode(*rel.FromNode); ok {
+				fnCopy := fn
+				rCopy.FromNode = &fnCopy
+			}
+		}
+		if rel.ToNode != nil {
+			if tn, ok := ensureSubgraphNode(*rel.ToNode); ok {
+				tnCopy := tn
+				rCopy.ToNode = &tnCopy
+			}
+		}
+		hydratedRels = append(hydratedRels, rCopy)
 	}
 
 	startIDs, err := resolveFieldsFromNodesOrStore(ctx, store, combinedNodes, req.StartNode, req.StartFields)
@@ -677,10 +760,22 @@ func GenerateSQLWithStore(ctx context.Context, store dao.GraphStore, req *domain
 	if err != nil {
 		return nil, err
 	}
+	if store != nil {
+		for _, id := range append(append([]int64(nil), startIDs...), endIDs...) {
+			if id >= 0 && !seenNodeID[id] {
+				if mRes, mErr := store.MatchNode(ctx, &domain.Node{Id: id}); mErr == nil && mRes != nil && len(mRes.Nodes) > 0 {
+					nd := mRes.Nodes[0]
+					nd.Normalize()
+					seenNodeID[nd.Id] = true
+					combinedNodes = append(combinedNodes, nd)
+				}
+			}
+		}
+	}
 
 	pqr := &domain.PathQueryResult{
 		Nodes:     combinedNodes,
-		Relations: req.Relations,
+		Relations: hydratedRels,
 	}
 	return GenerateSQLWithDialect(startIDs, endIDs, pqr, req.JoinType, req.Dialect), nil
 }

@@ -393,8 +393,10 @@ def cmd_unlink(args):
 
 
 def cmd_update_relation(args):
+    if args.id is not None and args.id < 0:
+        raise RuntimeError(f"--id must be >= 0 (got {args.id})")
     selector = {}
-    if args.id >= 0:
+    if args.id is not None:
         selector["id"] = args.id
     if args.from_field:
         ft, fc = _split_field_arg(args.from_field, "--from")
@@ -450,9 +452,11 @@ def cmd_add_node(args):
 
 
 def cmd_update_node(args):
+    if args.id is not None and args.id < 0:
+        raise RuntimeError(f"--id must be >= 0 (got {args.id})")
     if args.degree != 0 and args.degree < 1:
         raise RuntimeError(f"--degree must be >= 1 (got {args.degree})")
-    if args.id >= 0:
+    if args.id is not None:
         selector = {"id": args.id}
     elif args.field:
         tbl, col = _split_field_arg(args.field, "--field")
@@ -500,7 +504,9 @@ def cmd_update_node(args):
 
 
 def cmd_delete_node(args):
-    if args.id >= 0:
+    if args.id is not None and args.id < 0:
+        raise RuntimeError(f"--id must be >= 0 (got {args.id})")
+    if args.id is not None:
         selector = {"id": args.id}
     elif args.field:
         tbl, col = _split_field_arg(args.field, "--field")
@@ -618,7 +624,7 @@ def build_parser():
     p_unlink.set_defaults(func=cmd_unlink)
 
     p_upd_r = sub.add_parser("update-relation", parents=[common], help="Update a relation by ID or table.column selector")
-    p_upd_r.add_argument("--id", type=int, default=-1, help="Numeric relation ID selector")
+    p_upd_r.add_argument("--id", type=int, default=None, help="Numeric relation ID selector")
     p_upd_r.add_argument("--from", dest="from_field", default="", help="Start column formatted as table.column")
     p_upd_r.add_argument("--to", dest="to_field", default="", help="Target column formatted as table.column")
     p_upd_r.add_argument("--type", default="", help="Relationship type filter")
@@ -640,7 +646,7 @@ def build_parser():
 
     p_upd_n = sub.add_parser("update-node", parents=[common], help="Update an existing field node by table.column or numeric ID")
     p_upd_n.add_argument("--field", default="", help="Column selector formatted as table.column")
-    p_upd_n.add_argument("--id", type=int, default=-1, help="Numeric node ID selector")
+    p_upd_n.add_argument("--id", type=int, default=None, help="Numeric node ID selector")
     p_upd_n.add_argument("--label", default="", help="Optional new table label")
     p_upd_n.add_argument("--name", default="", help="Optional new column name")
     p_upd_n.add_argument("--degree", type=int, default=0, help="Optional new required incoming degree (>= 1)")
@@ -656,7 +662,7 @@ def build_parser():
     p_del_n = sub.add_parser("delete-node", parents=[common], help="Delete field node(s) by table.column, table label, or numeric ID")
     p_del_n.add_argument("--field", default="", help="Column formatted as table.column")
     p_del_n.add_argument("--table", default="", help="Delete all field nodes belonging to this table label")
-    p_del_n.add_argument("--id", type=int, default=-1, help="Numeric node ID")
+    p_del_n.add_argument("--id", type=int, default=None, help="Numeric node ID")
     p_del_n.set_defaults(func=cmd_delete_node)
 
     return parser

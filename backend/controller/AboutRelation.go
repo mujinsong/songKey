@@ -48,7 +48,7 @@ func (h *Handler) MatchRelation(ctx context.Context, c *app.RequestContext) {
 	res, err := services.MatchRelationWithStore(ctx, h.Graph, rel)
 	if err != nil {
 		log.Println("MatchRelation-Fail:", err)
-		if errors.Is(err, myUtils.ErrInvalidIdentifier) {
+		if errors.Is(err, myUtils.ErrInvalidIdentifier) || strings.Contains(err.Error(), "node degree must be >= 1") {
 			respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
 			return
 		}
@@ -73,7 +73,8 @@ func (h *Handler) SetRelation(ctx context.Context, c *app.RequestContext) {
 			strings.Contains(msg, "selector") ||
 			strings.Contains(msg, "not found") ||
 			strings.Contains(msg, "matched multiple") ||
-			strings.Contains(msg, "id >= 0") {
+			strings.Contains(msg, "id >= 0") ||
+			strings.Contains(msg, "node degree must be >= 1") {
 			respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, msg)
 			return
 		}
@@ -97,7 +98,7 @@ func (h *Handler) DeleteRelations(ctx context.Context, c *app.RequestContext) {
 	res, err := services.DeleteRelationsWithStore(ctx, h.Graph, req)
 	if err != nil {
 		log.Println("DeleteRelations-Fail:", err)
-		if errors.Is(err, domain.ErrEmptySelector) || errors.Is(err, myUtils.ErrInvalidIdentifier) {
+		if errors.Is(err, domain.ErrEmptySelector) || errors.Is(err, myUtils.ErrInvalidIdentifier) || strings.Contains(err.Error(), "node degree must be >= 1") {
 			respondErr(c, consts.StatusBadRequest, constants.INVALID_PARAMS, err.Error())
 			return
 		}

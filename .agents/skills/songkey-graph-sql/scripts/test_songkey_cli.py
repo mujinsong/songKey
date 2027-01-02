@@ -171,6 +171,14 @@ class SongKeyCLITests(unittest.TestCase):
         self.assertEqual(calls_del_tbl[0][2], "/deleteNodes")
         self.assertEqual(calls_del_tbl[0][3], [{"label": "legacy_tbl"}])
 
+        for bad_argv in [
+            ["update-node", "--id", "-2", "--field", "users.bio"],
+            ["delete-node", "--id", "-2", "--field", "users.bio"],
+            ["update-relation", "--id", "-2", "--from", "orders.user_id"],
+        ]:
+            with self.assertRaisesRegex(RuntimeError, "--id must be >= 0"):
+                self._run_cli(bad_argv, [])
+
     def test_inspect_rds_switches_db_and_dedups_tables(self):
         calls, out, _ = self._run_cli(
             ["inspect-rds", "--database", "analytics_demo", "--tables", "events,events", "--tables", "sessions"],

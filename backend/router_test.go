@@ -677,6 +677,27 @@ func TestClearGraphAndReplaceImportHTTPEndpoints(t *testing.T) {
 	if codeNegDel != http.StatusBadRequest {
 		t.Fatalf("expected 400 on negative degree in POST /deleteNodes, got %d", codeNegDel)
 	}
+	codeNegMatchRel, _ := performJSON(t, srv2, http.MethodPost, "/matchRelation", map[string]any{
+		"from_node": map[string]any{"label": "orders", "degree": -1},
+	})
+	if codeNegMatchRel != http.StatusBadRequest {
+		t.Fatalf("expected 400 on negative from_node degree in POST /matchRelation, got %d", codeNegMatchRel)
+	}
+	codeNegSetRel, _ := performJSON(t, srv2, http.MethodPost, "/setRelation", map[string]any{
+		"from_node":  map[string]any{"label": "orders", "degree": -1},
+		"properties": map[string]string{"note": "x"},
+	})
+	if codeNegSetRel != http.StatusBadRequest {
+		t.Fatalf("expected 400 on negative from_node degree in POST /setRelation, got %d", codeNegSetRel)
+	}
+	codeNegDelRel, _ := performJSON(t, srv2, http.MethodPost, "/deleteRelations", map[string]any{
+		"relations": []map[string]any{
+			{"from_node": map[string]any{"label": "orders", "degree": -1}},
+		},
+	})
+	if codeNegDelRel != http.StatusBadRequest {
+		t.Fatalf("expected 400 on negative from_node degree in POST /deleteRelations, got %d", codeNegDelRel)
+	}
 	srvNoRDS := NewServer(&Dependencies{
 		Config: &config.Config{StorageMode: config.StorageModeMemory, ServerAddr: ":0"},
 		Graph:  mem2,

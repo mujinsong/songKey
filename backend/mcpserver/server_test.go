@@ -909,3 +909,23 @@ func TestMCPMatchExplicitFalseUniqueFilters(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPPromptFieldValidationAndDedup(t *testing.T) {
+	mem := memory.NewMemoryStore()
+	srv := NewServer(mem, mem, "memory")
+
+	dupResp, _, _ := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":98,"method":"prompts/get","params":{"name":"join_tables_sql","arguments":{"start_fields":"users.id, users.id","end_fields":"orders.id"}}}`)
+	if dupResp.Error != nil || !strings.Contains(string(dupResp.Result), `[\"users.id\"]`) || strings.Contains(string(dupResp.Result), `[\"users.id\",\"users.id\"]`) {
+		t.Fatalf("expected deduplicated start_fields [\"users.id\"], got %s (err=%+v)", string(dupResp.Result), dupResp.Error)
+	}
+
+	badStartResp, _, badStartCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":99,"method":"prompts/get","params":{"name":"join_tables_sql","arguments":{"start_fields":"users","end_fields":"orders.id"}}}`)
+	if badStartCode != CodeInvalidParams || badStartResp.Error == nil {
+		t.Fatalf("expected -32602 for malformed start_fields 'users', got code=%d resp=%+v", badStartCode, badStartResp)
+	}
+
+	badFieldResp, _, badFieldCode := callRPCPayload(t, srv, `{"jsonrpc":"2.0","id":100,"method":"prompts/get","params":{"name":"analyze_column_change","arguments":{"field":"bad;col"}}}`)
+	if badFieldCode != CodeInvalidParams || badFieldResp.Error == nil {
+		t.Fatalf("expected -32602 for malformed field 'bad;col', got code=%d resp=%+v", badFieldCode, badFieldResp)
+	}
+}

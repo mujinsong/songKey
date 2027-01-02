@@ -186,8 +186,10 @@ func (s *Server) listPrompts() []Prompt {
 func parseCSVNonEmpty(csv string) ([]string, string) {
 	parts := strings.Split(csv, ",")
 	items := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
 	for _, p := range parts {
-		if s := strings.TrimSpace(p); s != "" {
+		if s := strings.TrimSpace(p); s != "" && !seen[s] {
+			seen[s] = true
 			items = append(items, s)
 		}
 	}
@@ -207,6 +209,16 @@ func (s *Server) getPrompt(name string, args map[string]string) (*GetPromptResul
 		endItems, endsJSON := parseCSVNonEmpty(ends)
 		if len(startItems) == 0 || len(endItems) == 0 {
 			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "start_fields and end_fields are required"}
+		}
+		for _, item := range startItems {
+			if _, _, err := splitFieldIdent(item); err != nil {
+				return nil, &JSONRPCError{Code: CodeInvalidParams, Message: err.Error()}
+			}
+		}
+		for _, item := range endItems {
+			if _, _, err := splitFieldIdent(item); err != nil {
+				return nil, &JSONRPCError{Code: CodeInvalidParams, Message: err.Error()}
+			}
 		}
 		dialect := strings.TrimSpace(args["dialect"])
 		if dialect == "" {
@@ -247,6 +259,9 @@ func (s *Server) getPrompt(name string, args map[string]string) (*GetPromptResul
 		field := strings.TrimSpace(args["field"])
 		if field == "" {
 			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: "field is required"}
+		}
+		if _, _, err := splitFieldIdent(field); err != nil {
+			return nil, &JSONRPCError{Code: CodeInvalidParams, Message: err.Error()}
 		}
 		direction := strings.TrimSpace(args["direction"])
 		if direction == "" {
